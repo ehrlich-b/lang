@@ -1,0 +1,6 @@
+include "std/core.lang"
+
+// The reader specializes a document to ordered, immutable HTML fragments.
+pub func commonmark_write(html *u8) void {
+    print(html);
+}

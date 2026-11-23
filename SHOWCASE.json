@@ -37,6 +37,13 @@
       "detail": "Pinned clox suite: 235/246, up from 58/246"
     },
     {
+      "name": "CommonMark 0.31.2 examples passing",
+      "value": 652,
+      "unit": "examples",
+      "direction": "higher",
+      "detail": "652/652 normalized HTML matches from native programs; zero crashes"
+    },
+    {
       "name": "Compiler functions executed by LLVM suite",
       "value": 966,
       "unit": "functions",

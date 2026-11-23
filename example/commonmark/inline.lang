@@ -1,0 +1,461 @@
+include "example/commonmark/links.lang"
+
+struct MdInline {
+    prev *MdInline;
+    next *MdInline;
+    html *u8;
+    plain *u8;
+    marker i64;
+    length i64;
+    original i64;
+    opens bool;
+    closes bool;
+}
+struct MdBracket {
+    previous *MdBracket;
+    node *MdInline;
+    start i64;
+    image bool;
+    active bool;
+}
+
+func md_node(html *u8, plain *u8) *MdInline {
+    var node *MdInline = alloc(8 * 9);
+    node.prev = nil;
+    node.next = nil;
+    node.html = html;
+    node.plain = plain;
+    node.marker = 0;
+    node.length = 0;
+    node.original = 0;
+    node.opens = false;
+    node.closes = false;
+    return node;
+}
+
+func md_insert(after *MdInline, node *MdInline) *MdInline {
+    node.prev = after;
+    node.next = after.next;
+    if node.next != nil { node.next.prev = node; }
+    after.next = node;
+    return node;
+}
+
+func md_literal(tail *MdInline, text *u8, n i64) *MdInline {
+    var out *StringBuilder = sb_new();
+    var i i64 = 0;
+    while i < n {
+        md_escape(out, *(text + i));
+        i = i + 1;
+    }
+    return md_insert(tail, md_node(sb_finish(out), str_dup_n(text, n)));
+}
+
+func md_delimiter(tail *MdInline, text *u8, i i64, n i64) *MdInline {
+    var before i64 = 0;
+    if i > 0 {
+        var at i64 = i - 1;
+        while at > 0 && (*(text + at) & 192) == 128 { at = at - 1; }
+        before = md_codepoint(text + at);
+    }
+    var after i64 = md_codepoint(text + i + n);
+    var left bool = !md_unicode_space(after) &&
+        (!md_unicode_punct(after) || md_unicode_space(before) || md_unicode_punct(before));
+    var right bool = !md_unicode_space(before) &&
+        (!md_unicode_punct(before) || md_unicode_space(after) || md_unicode_punct(after));
+    var node *MdInline = md_node("", "");
+    node.marker = *(text + i);
+    node.length = n;
+    node.original = n;
+    node.opens = left && (node.marker == 42 || !right || md_unicode_punct(before));
+    node.closes = right && (node.marker == 42 || !left || md_unicode_punct(after));
+    return md_insert(tail, node);
+}
+
+// Process a completed bracket's interior separately. Unused delimiters
+// remain literal and cannot pair across that bracket's boundary.
+func md_emphasis(first *MdInline) void {
+    var closer *MdInline = first.next;
+    while closer != nil {
+        if closer.length > 0 && closer.closes {
+            var opener *MdInline = closer.prev;
+            while opener != first {
+                if opener.opens && opener.length > 0 && opener.marker == closer.marker {
+                    var multiple bool = (opener.original + closer.original) % 3 == 0 &&
+                        (opener.original % 3 != 0 || closer.original % 3 != 0);
+                    if !multiple || (!opener.closes && !closer.opens) { break; }
+                }
+                opener = opener.prev;
+            }
+            if opener != first {
+                var n i64 = 1;
+                if opener.length >= 2 && closer.length >= 2 { n = 2; }
+                var opening *u8 = "<em>";
+                var closing *u8 = "</em>";
+                if n == 2 { opening = "<strong>"; closing = "</strong>"; }
+                opener.length = opener.length - n;
+                closer.length = closer.length - n;
+                var inner *MdInline = opener.next;
+                while inner != closer {
+                    inner.opens = false;
+                    inner.closes = false;
+                    inner = inner.next;
+                }
+                md_insert(opener, md_node(opening, ""));
+                md_insert(closer.prev, md_node(closing, ""));
+                continue;
+            }
+        }
+        closer = closer.next;
+    }
+}
+
+func md_inline_text(out *StringBuilder, node *MdInline, plain bool) void {
+    if plain { sb_str(out, node.plain); }
+    else { sb_str(out, node.html); }
+    var i i64 = 0;
+    while i < node.length {
+        sb_char(out, node.marker);
+        i = i + 1;
+    }
+}
+
+func md_tag_name(c i64) bool {
+    return md_alpha(c) || md_digit(c) || c == 45;
+}
+func md_attr_first(c i64) bool { return md_alpha(c) || c == 95 || c == 58; }
+func md_attr_more(c i64) bool { return md_attr_first(c) || md_digit(c) || c == 46 || c == 45; }
+
+func md_inline_tag(s *u8) i64 {
+    var terminator *u8 = nil;
+    var start i64 = 0;
+    if md_prefix(s, "<!-->", false) { return 5; }
+    if md_prefix(s, "<!--->", false) { return 6; }
+    if md_prefix(s, "<!--", false) { terminator = "-->"; start = 4; }
+    else if md_prefix(s, "<?", false) { terminator = "?>"; start = 2; }
+    else if md_prefix(s, "<![CDATA[", false) { terminator = "]]>"; start = 9; }
+    else if *(s + 1) == 33 && md_alpha(*(s + 2)) { terminator = ">"; start = 2; }
+    if terminator != nil {
+        var end *u8 = md_find(s + start, terminator, false);
+        if end == nil { return 0; }
+        return end - s + strlen(terminator);
+    }
+    var i i64 = 1;
+    var closing bool = *(s + i) == 47;
+    if closing { i = i + 1; }
+    if !md_alpha(*(s + i)) { return 0; }
+    while md_tag_name(*(s + i)) { i = i + 1; }
+    if closing {
+        i = md_skip_white(s, i);
+        if *(s + i) == 62 { return i + 1; }
+        return 0;
+    }
+    while true {
+        var next i64 = md_skip_white(s, i);
+        var c i64 = *(s + next);
+        if c == 62 { return next + 1; }
+        if c == 47 && *(s + next + 1) == 62 { return next + 2; }
+        if next == i || !md_attr_first(c) { return 0; }
+        i = next + 1;
+        while md_attr_more(*(s + i)) { i = i + 1; }
+        next = md_skip_white(s, i);
+        if *(s + next) == 61 {
+            i = md_skip_white(s, next + 1);
+            c = *(s + i);
+            if c == 34 || c == 39 {
+                i = i + 1;
+                while *(s + i) != c && *(s + i) != 0 { i = i + 1; }
+                if *(s + i) == 0 { return 0; }
+                i = i + 1;
+            } else {
+                var begin i64 = i;
+                var value i64 = *(s + i);
+                while value != 0 && !md_white(value) && value != 34 && value != 39 &&
+                    value != 61 && value != 60 && value != 62 && value != 96 {
+                    i = i + 1;
+                    value = *(s + i);
+                }
+                if i == begin { return 0; }
+            }
+        }
+    }
+    return 0;
+}
+
+func md_email_local(c i64) bool {
+    if md_alpha(c) || md_digit(c) { return true; }
+    var punctuation *u8 = ".!#$%&'*+/=?^`_{|}~-";
+    while *punctuation != 0 && *punctuation != c { punctuation = punctuation + 1; }
+    return *punctuation != 0;
+}
+func md_email(s *u8, n i64) bool {
+    var i i64 = 0;
+    while i < n && md_email_local(*(s + i)) { i = i + 1; }
+    if i == 0 || *(s + i) != 64 { return false; }
+    i = i + 1;
+    while i < n {
+        var c i64 = *(s + i);
+        if !md_alpha(c) && !md_digit(c) { return false; }
+        var start i64 = i;
+        while i < n && (md_alpha(*(s + i)) || md_digit(*(s + i)) || *(s + i) == 45) {
+            i = i + 1;
+        }
+        if i - start > 63 || *(s + i - 1) == 45 { return false; }
+        if i == n { return true; }
+        if *(s + i) != 46 { return false; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func md_link_html(link *MdLink, image bool, alt *u8) *u8 {
+    var out *StringBuilder = sb_new();
+    if image { sb_str(out, "<img src=\""); }
+    else { sb_str(out, "<a href=\""); }
+    md_uri(out, md_unescape(link.target));
+    sb_char(out, 34);
+    if image {
+        sb_str(out, " alt=\"");
+        md_html(out, alt);
+        sb_char(out, 34);
+    }
+    if link.title != nil {
+        sb_str(out, " title=\"");
+        md_html(out, md_unescape(link.title));
+        sb_char(out, 34);
+    }
+    if image { sb_str(out, " />"); }
+    else { sb_char(out, 62); }
+    return sb_finish(out);
+}
+
+func md_autolink(tail *MdInline, s *u8) i64 {
+    var end i64 = 1;
+    while *(s + end) > 32 && *(s + end) != 60 && *(s + end) != 62 && *(s + end) != 127 {
+        end = end + 1;
+    }
+    if end <= 1 || *(s + end) != 62 { return 0; }
+    var i i64 = 2;
+    while i <= 33 && (md_alpha(*(s + i)) || md_digit(*(s + i)) ||
+        *(s + i) == 43 || *(s + i) == 45 || *(s + i) == 46) {
+        i = i + 1;
+    }
+    var uri bool = md_alpha(*(s + 1)) && i >= 3 && i <= 33 && *(s + i) == 58;
+    var display *u8 = str_dup_n(s + 1, end - 1);
+    if !uri && !md_email(s + 1, end - 1) { return 0; }
+    var out *StringBuilder = sb_new();
+    sb_str(out, "<a href=\"");
+    if !uri { sb_str(out, "mailto:"); }
+    md_uri(out, display);
+    sb_str(out, "\">");
+    md_html(out, display);
+    sb_str(out, "</a>");
+    md_insert(tail, md_node(sb_finish(out), display));
+    return end + 1;
+}
+
+func md_codespan(tail *MdInline, s *u8, n i64) i64 {
+    var i i64 = n;
+    while *(s + i) != 0 {
+        if *(s + i) == 96 {
+            var close i64 = md_run(s + i, 96);
+            if close == n {
+                var start i64 = n;
+                var end i64 = i;
+                if (*(s + start) == 32 || *(s + start) == 10) &&
+                    (*(s + end - 1) == 32 || *(s + end - 1) == 10) {
+                    var j i64 = start;
+                    while j < end && (*(s + j) == 32 || *(s + j) == 10) { j = j + 1; }
+                    if j < end { start = start + 1; end = end - 1; }
+                }
+                var code *StringBuilder = sb_new();
+                while start < end {
+                    var c i64 = *(s + start);
+                    if c == 10 { c = 32; }
+                    sb_char(code, c);
+                    start = start + 1;
+                }
+                var plain *u8 = sb_finish(code);
+                var out *StringBuilder = sb_new();
+                sb_str(out, "<code>");
+                md_html(out, plain);
+                sb_str(out, "</code>");
+                md_insert(tail, md_node(sb_finish(out), plain));
+                return i + n;
+            }
+            i = i + close;
+        } else { i = i + 1; }
+    }
+    return 0;
+}
+
+func md_bracket_link(s *u8, close i64, opener *MdBracket, refs *u8) *MdLink {
+    if *(s + close + 1) == 40 {
+        var link *MdLink = md_inline_link(s, close + 1);
+        if link != nil { return link; }
+    }
+    var start i64 = opener.start;
+    var end i64 = close;
+    var used i64 = close + 1;
+    if *(s + used) == 91 {
+        var label_end i64 = md_label_end(s, used);
+        if label_end >= 0 {
+            if label_end > used + 1 { start = used + 1; end = label_end; }
+            used = label_end + 1;
+        } else if md_label_end(s, start - 1) != close { return nil; }
+    } else if md_label_end(s, start - 1) != close { return nil; }
+    if end - start > 999 { return nil; }
+    var ref *MdLink = md_ref_get(refs, md_label(s + start, end - start));
+    if ref == nil { return nil; }
+    return md_link(ref.target, ref.title, used);
+}
+
+func md_inline_boundary(c i64) bool {
+    return c == 0 || c == 10 || md_space(c) || c == 92 || c == 96 ||
+        c == 38 || c == 60 || c == 42 || c == 95 || c == 91 || c == 93 || c == 33;
+}
+
+func md_inline(text *u8, refs *u8) *u8 {
+    var root *MdInline = md_node("", "");
+    var tail *MdInline = root;
+    var bracket *MdBracket = nil;
+    var i i64 = 0;
+    while *(text + i) != 0 {
+        var s *u8 = text + i;
+        var c i64 = *s;
+        var next i64 = *(s + 1);
+        var n i64 = 0;
+        if c == 92 && md_punct(next) {
+            tail = md_literal(tail, s + 1, 1);
+            i = i + 2;
+            continue;
+        }
+        if c == 92 && next == 10 {
+            tail = md_insert(tail, md_node("<br />\n", "\n"));
+            i = i + 2;
+            continue;
+        }
+        if md_space(c) {
+            n = 1;
+            while md_space(*(s + n)) { n = n + 1; }
+            if *(s + n) == 10 {
+                var html *u8 = "\n";
+                if n - md_rtrim_spaces_only(s, n) >= 2 { html = "<br />\n"; }
+                tail = md_insert(tail, md_node(html, "\n"));
+                i = i + n + 1;
+                continue;
+            }
+        }
+        if c == 10 {
+            tail = md_insert(tail, md_node("\n", "\n"));
+            i = i + 1;
+            continue;
+        }
+        if c == 96 {
+            n = md_run(s, 96);
+            var length i64 = md_codespan(tail, s, n);
+            if length != 0 {
+                tail = tail.next;
+                i = i + length;
+                continue;
+            }
+        }
+        if c == 38 {
+            var decoded *StringBuilder = sb_new();
+            n = md_entity(decoded, s);
+            if n > 0 {
+                tail = md_literal(tail, sb_finish(decoded), decoded.len - 1);
+                i = i + n;
+                continue;
+            }
+        }
+        if c == 60 {
+            n = md_autolink(tail, s);
+            if n == 0 {
+                n = md_inline_tag(s);
+                if n > 0 { md_insert(tail, md_node(str_dup_n(s, n), "")); }
+            }
+            if n > 0 {
+                tail = tail.next;
+                i = i + n;
+                continue;
+            }
+        }
+        if c == 42 || c == 95 {
+            n = md_run(s, c);
+            tail = md_delimiter(tail, text, i, n);
+            i = i + n;
+            continue;
+        }
+        if c == 91 || (c == 33 && next == 91) {
+            n = 1;
+            if c == 33 { n = 2; }
+            tail = md_literal(tail, s, n);
+            var entry *MdBracket = alloc(8 * 5);
+            entry.previous = bracket;
+            entry.node = tail;
+            entry.start = i + n;
+            entry.image = c == 33;
+            entry.active = true;
+            bracket = entry;
+            i = i + n;
+            continue;
+        }
+        if c == 93 && bracket != nil {
+            var opener *MdBracket = bracket;
+            bracket = bracket.previous;
+            var link *MdLink = nil;
+            if opener.active { link = md_bracket_link(text, i, opener, refs); }
+            if link != nil {
+                md_emphasis(opener.node);
+                var child *MdInline = opener.node.next;
+                if opener.image {
+                    var alt *StringBuilder = sb_new();
+                    while child != nil {
+                        md_inline_text(alt, child, true);
+                        child = child.next;
+                    }
+                    opener.node.plain = sb_finish(alt);
+                    opener.node.html = md_link_html(link, true, opener.node.plain);
+                    opener.node.next = nil;
+                    tail = opener.node;
+                } else {
+                    opener.node.plain = "";
+                    opener.node.html = md_link_html(link, false, "");
+                    while child != nil {
+                        child.opens = false;
+                        child.closes = false;
+                        child = child.next;
+                    }
+                    tail = md_insert(tail, md_node("</a>", ""));
+                    var prior *MdBracket = bracket;
+                    while prior != nil {
+                        if !prior.image { prior.active = false; }
+                        prior = prior.previous;
+                    }
+                }
+                i = link.end;
+                continue;
+            }
+        }
+        if n == 0 {
+            n = 1;
+            while !md_inline_boundary(*(s + n)) { n = n + 1; }
+        }
+        tail = md_literal(tail, s, n);
+        i = i + n;
+    }
+    md_emphasis(root);
+    var out *StringBuilder = sb_new();
+    var node *MdInline = root.next;
+    while node != nil {
+        md_inline_text(out, node, false);
+        node = node.next;
+    }
+    return sb_finish(out);
+}
+
+func md_rtrim_spaces_only(s *u8, n i64) i64 {
+    while n > 0 && *(s + n - 1) == 32 { n = n - 1; }
+    return n;
+}

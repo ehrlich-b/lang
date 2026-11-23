@@ -1,0 +1,196 @@
+include "std/emit.lang"
+include "example/commonmark/entities.lang"
+include "example/commonmark/unicode.lang"
+
+func md_escape(out *StringBuilder, c i64) void {
+    if c == 38 { sb_str(out, "&amp;"); }
+    else if c == 60 { sb_str(out, "&lt;"); }
+    else if c == 62 { sb_str(out, "&gt;"); }
+    else if c == 34 { sb_str(out, "&quot;"); }
+    else { sb_char(out, c); }
+}
+func md_html(out *StringBuilder, s *u8) void {
+    while *s != 0 {
+        md_escape(out, *s);
+        s = s + 1;
+    }
+}
+
+func md_utf8(out *StringBuilder, c i64) void {
+    if c == 0 || c > 1114111 || (c >= 55296 && c <= 57343) { c = 65533; }
+    if c < 128 { sb_char(out, c); return; }
+    if c < 2048 { sb_char(out, 192 | (c >> 6)); }
+    else {
+        if c < 65536 { sb_char(out, 224 | (c >> 12)); }
+        else {
+            sb_char(out, 240 | (c >> 18));
+            sb_char(out, 128 | ((c >> 12) & 63));
+        }
+        sb_char(out, 128 | ((c >> 6) & 63));
+    }
+    sb_char(out, 128 | (c & 63));
+}
+
+func md_hex(c i64) i64 {
+    if md_digit(c) { return c - 48; }
+    c = md_lower(c);
+    if c >= 97 && c <= 102 { return c - 87; }
+    return -1;
+}
+
+// A decoded value is written only after the semicolon and full name match.
+func md_entity(out *StringBuilder, s *u8) i64 {
+    if *(s + 1) == 35 {
+        var i i64 = 2;
+        var radix i64 = 10;
+        var limit i64 = 7;
+        if md_lower(*(s + i)) == 120 {
+            radix = 16;
+            limit = 6;
+            i = i + 1;
+        }
+        var n i64 = 0;
+        var value i64 = 0;
+        var digit i64 = md_hex(*(s + i));
+        while n < limit && digit >= 0 && digit < radix {
+            value = value * radix + digit;
+            n = n + 1;
+            i = i + 1;
+            digit = md_hex(*(s + i));
+        }
+        if n == 0 || *(s + i) != 59 { return 0; }
+        md_utf8(out, value);
+        return i + 1;
+    }
+    if !md_alpha(*(s + 1)) { return 0; }
+    var n i64 = 1;
+    while md_alpha(*(s + n)) || md_digit(*(s + n)) { n = n + 1; }
+    if *(s + n) != 59 { return 0; }
+    var records *u8 = md_entity_records(*(s + 1));
+    while *records != 0 {
+        var j i64 = 0;
+        while j < n - 1 && *(records + j) == *(s + j + 1) { j = j + 1; }
+        if j == n - 1 && *(records + j) == 61 {
+            records = records + j + 1;
+            var value i64 = 0;
+            while *records != 10 {
+                if *records == 44 {
+                    md_utf8(out, value);
+                    value = 0;
+                } else {
+                    value = value * 16 + md_hex(*records);
+                }
+                records = records + 1;
+            }
+            md_utf8(out, value);
+            return n + 1;
+        }
+        while *records != 10 { records = records + 1; }
+        records = records + 1;
+    }
+    return 0;
+}
+
+func md_unescape(s *u8) *u8 {
+    var out *StringBuilder = sb_new();
+    while *s != 0 {
+        var n i64 = 0;
+        if *s == 38 { n = md_entity(out, s); }
+        if n > 0 { s = s + n; }
+        else {
+            if *s == 92 && md_punct(*(s + 1)) { s = s + 1; }
+            sb_char(out, *s);
+            s = s + 1;
+        }
+    }
+    return sb_finish(out);
+}
+
+func md_uri(out *StringBuilder, s *u8) void {
+    var hex *u8 = "0123456789ABCDEF";
+    var safe *u8 = "-._~:/?#@!$&'()*+,;=%";
+    while *s != 0 {
+        var c i64 = *s;
+        var p *u8 = safe;
+        while *p != 0 && *p != c { p = p + 1; }
+        if *p != 0 || md_digit(c) || md_alpha(c) {
+            md_escape(out, c);
+        } else {
+            sb_char(out, 37);
+            sb_char(out, *(hex + c / 16));
+            sb_char(out, *(hex + c % 16));
+        }
+        s = s + 1;
+    }
+}
+
+func md_utf8_width(c i64) i64 {
+    if c >= 240 { return 4; }
+    if c >= 224 { return 3; }
+    if c >= 192 { return 2; }
+    return 1;
+}
+func md_codepoint(s *u8) i64 {
+    var c i64 = *s;
+    var width i64 = md_utf8_width(c);
+    if width == 1 { return c; }
+    c = c & (127 >> width);
+    var i i64 = 1;
+    while i < width && (*(s + i) & 192) == 128 {
+        c = (c << 6) | (*(s + i) & 63);
+        i = i + 1;
+    }
+    if i != width { return *s; }
+    return c;
+}
+func md_unicode_space(c i64) bool {
+    return c == 0 || md_white(c) || c == 160 || c == 5760 ||
+        (c >= 8192 && c <= 8202) || c == 8239 || c == 8287 || c == 12288;
+}
+func md_record_value(record *u8) i64 {
+    var value i64 = 0;
+    var i i64 = 0;
+    while i < 6 {
+        value = value * 16 + md_hex(*(record + i));
+        i = i + 1;
+    }
+    return value;
+}
+
+func md_unicode_punct(c i64) bool {
+    if c < 128 { return md_punct(c); }
+    var lo i64 = 0;
+    var hi i64 = md_punctuation_count;
+    while lo < hi {
+        var mid i64 = (lo + hi) / 2;
+        var record *u8 = md_punctuation_record(mid);
+        if c < md_record_value(record) { hi = mid; }
+        else if c > md_record_value(record + 6) { lo = mid + 1; }
+        else { return true; }
+    }
+    return false;
+}
+
+func md_casefold(out *StringBuilder, c i64) void {
+    if c < 128 { sb_char(out, md_lower(c)); return; }
+    var lo i64 = 0;
+    var hi i64 = md_folding_count;
+    while lo < hi {
+        var mid i64 = (lo + hi) / 2;
+        var record *u8 = md_folding_record(mid);
+        var at i64 = md_record_value(record);
+        if c < at { hi = mid; }
+        else if c > at { lo = mid + 1; }
+        else {
+            var i i64 = 6;
+            while i < 24 {
+                var mapped i64 = md_record_value(record + i);
+                if mapped == 0 { return; }
+                md_utf8(out, mapped);
+                i = i + 6;
+            }
+            return;
+        }
+    }
+    md_utf8(out, c);
+}

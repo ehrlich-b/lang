@@ -1,0 +1,221 @@
+include "std/tok.lang"
+
+var MD_START_BLANK i64 = 1;
+var MD_START_INDENTED i64 = 2;
+var MD_START_QUOTE i64 = 3;
+var MD_START_ATX i64 = 4;
+var MD_START_RULE i64 = 5;
+var MD_START_FENCE i64 = 6;
+var MD_START_BULLET i64 = 7;
+var MD_START_ORDERED i64 = 8;
+var MD_START_TEXT i64 = 9;
+
+var TOK_MD_BLANK i64 = 100;
+var TOK_MD_INDENT i64 = 101;
+var TOK_MD_ANGLE i64 = 102;
+var TOK_MD_HASH_RUN i64 = 103;
+var TOK_MD_FENCE_RUN i64 = 104;
+var TOK_MD_BULLET_MARK i64 = 105;
+var TOK_MD_DIGITS i64 = 106;
+var TOK_MD_ORDER_MARK i64 = 107;
+var TOK_MD_RULE_TAIL i64 = 108;
+var TOK_MD_OTHER i64 = 109;
+
+struct MdLine {
+    text *u8;
+    column i64;
+    newline bool;
+    lazy bool;
+    shape *MdShape;
+    source_start i64;
+    source_end i64;
+}
+
+struct MdShape {
+    kind i64;
+    indent i64;
+    start i64;
+    end i64;
+}
+
+func md_line(text *u8, column i64, newline bool, lazy bool) *MdLine {
+    var line *MdLine = alloc(8 * 7);
+    line.text = text;
+    line.column = column;
+    line.newline = newline;
+    line.lazy = lazy;
+    line.shape = nil;
+    line.source_start = 0;
+    line.source_end = 0;
+    return line;
+}
+
+func md_space(c i64) bool { return c == 32 || c == 9; }
+func md_white(c i64) bool { return md_space(c) || c == 10 || c == 13 || c == 12; }
+func md_digit(c i64) bool { return c >= 48 && c <= 57; }
+func md_alpha(c i64) bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+func md_punct(c i64) bool {
+    return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+        (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+}
+func md_lower(c i64) i64 {
+    if c >= 65 && c <= 90 { return c + 32; }
+    return c;
+}
+func md_ltrim(s *u8) *u8 {
+    while md_space(*s) { s = s + 1; }
+    return s;
+}
+func md_rtrim(s *u8, n i64) i64 {
+    while n > 0 && md_space(*(s + n - 1)) { n = n - 1; }
+    return n;
+}
+func md_skip_white(s *u8, i i64) i64 {
+    while md_white(*(s + i)) { i = i + 1; }
+    return i;
+}
+func md_run(s *u8, c i64) i64 {
+    var n i64 = 0;
+    while *(s + n) == c { n = n + 1; }
+    return n;
+}
+func md_prefix(s *u8, prefix *u8, fold bool) bool {
+    while *prefix != 0 {
+        var c i64 = *s;
+        if fold { c = md_lower(c); }
+        if c != *prefix { return false; }
+        s = s + 1;
+        prefix = prefix + 1;
+    }
+    return true;
+}
+func md_find(s *u8, needle *u8, fold bool) *u8 {
+    while *s != 0 {
+        if md_prefix(s, needle, fold) { return s; }
+        s = s + 1;
+    }
+    return nil;
+}
+func md_advance(column i64, c i64) i64 {
+    if c == 9 { return column + 4 - column % 4; }
+    return column + 1;
+}
+func md_columns(s *u8, bytes i64, column i64) i64 {
+    var i i64 = 0;
+    while i < bytes {
+        column = md_advance(column, *(s + i));
+        i = i + 1;
+    }
+    return column;
+}
+
+// A cut through a tab keeps its unconsumed columns as literal spaces.
+func md_cut(line *MdLine, bytes i64, spaces i64) *MdLine {
+    var column i64 = md_columns(line.text, bytes, line.column);
+    var s *u8 = line.text + bytes;
+    var end i64 = column + spaces;
+    while column < end && md_space(*s) {
+        column = md_advance(column, *s);
+        s = s + 1;
+    }
+    if column > end {
+        var padding i64 = column - end;
+        var rest i64 = strlen(s);
+        var padded *u8 = alloc(padding + rest + 1);
+        var i i64 = 0;
+        while i < padding {
+            *(padded + i) = 32;
+            i = i + 1;
+        }
+        memcpy(padded + padding, s, rest + 1);
+        s = padded;
+        column = end;
+    }
+    var cut *MdLine = md_line(s, column, line.newline, line.lazy);
+    cut.source_start = line.source_start;
+    cut.source_end = line.source_end;
+    return cut;
+}
+
+func md_lazy_line(line *MdLine) *MdLine {
+    var copy *MdLine = md_cut(line, 0, 0);
+    copy.lazy = true;
+    return copy;
+}
+
+func md_lines(text *u8) *u8 {
+    var lines *u8 = vec_new(16);
+    var start *u8 = text;
+    var end *u8 = start;
+    while *start != 0 {
+        while *end != 0 && *end != 10 && *end != 13 { end = end + 1; }
+        var newline bool = *end != 0;
+        var line *MdLine = md_line(str_dup_n(start, end - start), 0, newline, false);
+        if *end == 13 && *(end + 1) == 10 { end = end + 1; }
+        if newline { end = end + 1; }
+        line.source_start = start - text;
+        line.source_end = end - text;
+        vec_push(lines, line);
+        start = end;
+    }
+    return lines;
+}
+
+func md_at(lines *u8, index i64) *MdLine {
+    return vec_get(lines, index);
+}
+
+// Physical lines and tab columns must survive lexing. Emit prefix tokens
+// with spans into the line, leaving the rest as raw bytes for the block parser.
+func md_scan(line *MdLine, shape *MdShape, stream *u8) void {
+    var text *u8 = line.text;
+    var content *u8 = md_ltrim(text);
+    shape.start = content - text;
+    shape.end = shape.start;
+    shape.indent = md_columns(text, shape.start, line.column) - line.column;
+    var c i64 = *content;
+    var kind i64 = TOK_MD_OTHER;
+    var width i64 = 0;
+    var tail i64 = 0;
+    if c == 0 { kind = TOK_MD_BLANK; }
+    else if shape.indent >= 4 { kind = TOK_MD_INDENT; }
+    else if c == 62 { kind = TOK_MD_ANGLE; width = 1; }
+    else if c == 35 {
+        var length i64 = md_run(content, c);
+        if length <= 6 && (*(content + length) == 0 || md_space(*(content + length))) {
+            kind = TOK_MD_HASH_RUN;
+            width = length;
+        }
+    } else if c == 96 || c == 126 {
+        var length i64 = md_run(content, c);
+        if length >= 3 && (c != 96 || md_find(content + length, "`", false) == nil) {
+            kind = TOK_MD_FENCE_RUN;
+            width = length;
+        }
+    } else if c == 42 || c == 45 || c == 95 || c == 43 {
+        var n i64 = 0;
+        var i i64 = 0;
+        while *(content + i) == c || md_space(*(content + i)) {
+            if *(content + i) == c { n = n + 1; }
+            i = i + 1;
+        }
+        if c != 43 && n >= 3 && *(content + i) == 0 { tail = i - 1; }
+        if tail > 0 || (c != 95 && (*(content + 1) == 0 || md_space(*(content + 1)))) {
+            kind = TOK_MD_BULLET_MARK;
+            width = 1;
+        }
+    } else if md_digit(c) {
+        var n i64 = 1;
+        while n < 10 && md_digit(*(content + n)) { n = n + 1; }
+        if n <= 9 && (*(content + n) == 46 || *(content + n) == 41) &&
+            (*(content + n + 1) == 0 || md_space(*(content + n + 1))) {
+            tok_stream_push(stream, TOK_MD_DIGITS, shape.start, n, nil);
+            tok_stream_push(stream, TOK_MD_ORDER_MARK, shape.start + n, 1, nil);
+            shape.end = shape.start + n + 1;
+            return;
+        }
+    }
+    shape.end = shape.start + width;
+    tok_stream_push(stream, kind, shape.start, width, nil);
+    if tail > 0 { tok_stream_push(stream, TOK_MD_RULE_TAIL, shape.end, tail, nil); }
+}

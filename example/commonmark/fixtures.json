@@ -1,0 +1,152 @@
+[
+  {
+    "section": "empty",
+    "markdown": "",
+    "html": ""
+  },
+  {
+    "section": "paragraphs",
+    "markdown": "Pebble beach\nunder fog.\n\nSandstone\n",
+    "html": "<p>Pebble beach\nunder fog.</p>\n<p>Sandstone</p>\n"
+  },
+  {
+    "section": "atx",
+    "markdown": "  ### Weather report ###\n",
+    "html": "<h3>Weather report</h3>\n"
+  },
+  {
+    "section": "setext",
+    "markdown": "Notes from the ridge\n====================\n",
+    "html": "<h1>Notes from the ridge</h1>\n"
+  },
+  {
+    "section": "thematic break",
+    "markdown": "_ _ _ _\n",
+    "html": "<hr />\n"
+  },
+  {
+    "section": "indented code",
+    "markdown": "    run <query>\n\n    log & exit\n",
+    "html": "<pre><code>run &lt;query&gt;\n\nlog &amp; exit\n</code></pre>\n"
+  },
+  {
+    "section": "fenced code",
+    "markdown": "  ~~~~lang attrs\n  let x = \"<>\"\n ~~~~\n",
+    "html": "<pre><code class=\"language-lang\">let x = &quot;&lt;&gt;&quot;\n</code></pre>\n"
+  },
+  {
+    "section": "unclosed code fence",
+    "markdown": "```sh\nprintf once",
+    "html": "<pre><code class=\"language-sh\">printf once\n</code></pre>\n"
+  },
+  {
+    "section": "raw HTML block",
+    "markdown": "<section>\nRaw *asterisks*.\n</section>\n\nBelow.\n",
+    "html": "<section>\nRaw *asterisks*.\n</section>\n<p>Below.</p>\n"
+  },
+  {
+    "section": "block quote and lazy line",
+    "markdown": "> The tide\nturns here.\n>\n> Come back soon.\n",
+    "html": "<blockquote>\n<p>The tide\nturns here.</p>\n<p>Come back soon.</p>\n</blockquote>\n"
+  },
+  {
+    "section": "tight nested lists",
+    "markdown": "- cedar\n  - branch\n- hemlock\n",
+    "html": "<ul>\n<li>cedar\n<ul>\n<li>branch</li>\n</ul>\n</li>\n<li>hemlock</li>\n</ul>\n"
+  },
+  {
+    "section": "loose ordered list",
+    "markdown": "7) silt\n\n8) clay\n",
+    "html": "<ol start=\"7\">\n<li>\n<p>silt</p>\n</li>\n<li>\n<p>clay</p>\n</li>\n</ol>\n"
+  },
+  {
+    "section": "empty list item",
+    "markdown": "+ first stop\n+\n+ final stop\n",
+    "html": "<ul>\n<li>first stop</li>\n<li></li>\n<li>final stop</li>\n</ul>\n"
+  },
+  {
+    "section": "forward reference",
+    "markdown": "Try [the route][MAP KEY].\n\n[map  key]: </maps/a b> \"North trail\"\n",
+    "html": "<p>Try <a href=\"/maps/a%20b\" title=\"North trail\">the route</a>.</p>\n"
+  },
+  {
+    "section": "collapsed and shortcut links",
+    "markdown": "[Quartz][] and [mica].\n\n[quartz]: /q\n[mica]: /m\n",
+    "html": "<p><a href=\"/q\">Quartz</a> and <a href=\"/m\">mica</a>.</p>\n"
+  },
+  {
+    "section": "inline link",
+    "markdown": "[Geology](</a b> \"Field guide\")\n",
+    "html": "<p><a href=\"/a%20b\" title=\"Field guide\">Geology</a></p>\n"
+  },
+  {
+    "section": "image alt",
+    "markdown": "![A **blue** jay](/bird.png \"Photo\")\n",
+    "html": "<p><img src=\"/bird.png\" alt=\"A blue jay\" title=\"Photo\" /></p>\n"
+  },
+  {
+    "section": "emphasis and strong",
+    "markdown": "*Wet **spring** morning*, then _sun_.\n",
+    "html": "<p><em>Wet <strong>spring</strong> morning</em>, then <em>sun</em>.</p>\n"
+  },
+  {
+    "section": "code spans",
+    "markdown": "Type `` `x` & y `` here.\n",
+    "html": "<p>Type <code>`x` &amp; y</code> here.</p>\n"
+  },
+  {
+    "section": "backslash escapes",
+    "markdown": "Use \\*literal\\* and \\[brackets\\].\n",
+    "html": "<p>Use *literal* and [brackets].</p>\n"
+  },
+  {
+    "section": "named and numeric entities",
+    "markdown": "Depth &hellip; &#x221E; &CounterClockwiseContourIntegral;\n",
+    "html": "<p>Depth … ∞ ∳</p>\n"
+  },
+  {
+    "section": "URI and email autolinks",
+    "markdown": "<https://example.test/a?one=1&two=2> or <crew@example.test>\n",
+    "html": "<p><a href=\"https://example.test/a?one=1&amp;two=2\">https://example.test/a?one=1&amp;two=2</a> or <a href=\"mailto:crew@example.test\">crew@example.test</a></p>\n"
+  },
+  {
+    "section": "raw inline HTML",
+    "markdown": "Log <kbd class=\"key\">F1</kbd> here.\n",
+    "html": "<p>Log <kbd class=\"key\">F1</kbd> here.</p>\n"
+  },
+  {
+    "section": "soft and hard breaks",
+    "markdown": "East  \nWest\\\nSouth\nNorth\n",
+    "html": "<p>East<br />\nWest<br />\nSouth\nNorth</p>\n"
+  },
+  {
+    "section": "tabs and CRLF",
+    "markdown": ">\t  frost\r\n\r\n\tice\r\n",
+    "html": "<blockquote>\n<pre><code>frost\n</code></pre>\n</blockquote>\n<pre><code>ice\n</code></pre>\n"
+  },
+  {
+    "section": "literal unmatched syntax",
+    "markdown": "A {brace, [unfinished link and `unclosed code.\n",
+    "html": "<p>A {brace, [unfinished link and `unclosed code.</p>\n"
+  },
+  {
+    "section": "Unicode reference folding",
+    "markdown": "[Σίσυφος]\n\n[ΣΊΣΥΦΟΣ]: /hill\n",
+    "html": "<p><a href=\"/hill\">Σίσυφος</a></p>\n"
+  },
+  {
+    "section": "Unicode symbol flanking",
+    "markdown": "*¥*coins and *snow*\n",
+    "html": "<p>*¥*coins and <em>snow</em></p>\n"
+  },
+  {
+    "section": "reference-only block loosens list",
+    "markdown": "- acorn\n- walnut\n\n  [tree]: /trees\n- [tree]\n",
+    "html": "<ul>\n<li>\n<p>acorn</p>\n</li>\n<li>\n<p>walnut</p>\n</li>\n<li>\n<p><a href=\"/trees\">tree</a></p>\n</li>\n</ul>\n"
+  },
+  {
+    "section": "URI bracket encoding",
+    "markdown": "<https://example.test/?range=[3,7]>\n",
+    "html": "<p><a href=\"https://example.test/?range=%5B3,7%5D\">https://example.test/?range=[3,7]</a></p>\n"
+  }
+]

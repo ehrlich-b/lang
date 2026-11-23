@@ -1,0 +1,159 @@
+include "example/commonmark/text.lang"
+
+struct MdLink {
+    target *u8;
+    title *u8;
+    end i64;
+}
+struct MdReference {
+    label *u8;
+    link *MdLink;
+}
+
+func md_link(target *u8, title *u8, end i64) *MdLink {
+    var link *MdLink = alloc(24);
+    link.target = target;
+    link.title = title;
+    link.end = end;
+    return link;
+}
+
+func md_destination(s *u8, i i64, inline bool) *MdLink {
+    var start i64 = i;
+    if *(s + i) == 60 {
+        start = i + 1;
+        i = start;
+        while *(s + i) != 0 && *(s + i) != 10 {
+            var c i64 = *(s + i);
+            if c == 62 { return md_link(str_dup_n(s + start, i - start), nil, i + 1); }
+            if c == 60 { return nil; }
+            if c == 92 && md_punct(*(s + i + 1)) { i = i + 1; }
+            i = i + 1;
+        }
+        return nil;
+    }
+    var nesting i64 = 0;
+    while *(s + i) != 0 && !md_white(*(s + i)) {
+        var c i64 = *(s + i);
+        if c == 92 && md_punct(*(s + i + 1)) { i = i + 1; }
+        else if c == 40 { nesting = nesting + 1; }
+        else if c == 41 {
+            if nesting == 0 { break; }
+            nesting = nesting - 1;
+        } else if c < 32 || c == 127 { return nil; }
+        i = i + 1;
+    }
+    if nesting != 0 || (i == start && !inline) { return nil; }
+    return md_link(str_dup_n(s + start, i - start), nil, i);
+}
+
+func md_title(s *u8, i i64) *MdLink {
+    var close i64 = *(s + i);
+    if close != 34 && close != 39 && close != 40 { return nil; }
+    if close == 40 { close = 41; }
+    var start i64 = i + 1;
+    i = start;
+    while *(s + i) != 0 {
+        var c i64 = *(s + i);
+        if c == close { return md_link(nil, str_dup_n(s + start, i - start), i + 1); }
+        if c == 40 && close == 41 { return nil; }
+        if c == 10 && *(s + md_skip_white(s, i + 1)) == 0 { return nil; }
+        if c == 92 && md_punct(*(s + i + 1)) { i = i + 1; }
+        i = i + 1;
+    }
+    return nil;
+}
+
+func md_inline_link(s *u8, open i64) *MdLink {
+    var start i64 = md_skip_white(s, open + 1);
+    var link *MdLink = md_destination(s, start, true);
+    if link == nil { return nil; }
+    var i i64 = md_skip_white(s, link.end);
+    if *(s + i) == 41 {
+        link.end = i + 1;
+        return link;
+    }
+    if i == link.end { return nil; }
+    var title *MdLink = md_title(s, i);
+    if title == nil { return nil; }
+    i = md_skip_white(s, title.end);
+    if *(s + i) != 41 { return nil; }
+    link.title = title.title;
+    link.end = i + 1;
+    return link;
+}
+
+func md_label_end(s *u8, open i64) i64 {
+    var i i64 = open + 1;
+    while i - open <= 999 && *(s + i) != 0 {
+        var c i64 = *(s + i);
+        if c == 91 { return -1; }
+        if c == 93 { return i; }
+        if c == 92 && md_punct(*(s + i + 1)) { i = i + 1; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func md_label(s *u8, n i64) *u8 {
+    var out *StringBuilder = sb_new();
+    var gap bool = false;
+    var i i64 = 0;
+    while i < n {
+        var c i64 = md_codepoint(s + i);
+        if md_unicode_space(c) {
+            gap = out.len > 0;
+        } else {
+            if gap { sb_char(out, 32); }
+            gap = false;
+            md_casefold(out, c);
+        }
+        i = i + md_utf8_width(*(s + i));
+    }
+    return sb_finish(out);
+}
+
+func md_ref_get(refs *u8, label *u8) *MdLink {
+    var i i64 = 0;
+    while i < vec_len(refs) {
+        var ref *MdReference = vec_get(refs, i);
+        if streq(ref.label, label) { return ref.link; }
+        i = i + 1;
+    }
+    return nil;
+}
+
+func md_ref_add(refs *u8, label *u8, link *MdLink) void {
+    if md_ref_get(refs, label) != nil { return; }
+    var ref *MdReference = alloc(16);
+    ref.label = label;
+    ref.link = link;
+    vec_push(refs, ref);
+}
+
+func md_definition(s *u8, refs *u8) i64 {
+    if *s != 91 { return 0; }
+    var label_end i64 = md_label_end(s, 0);
+    if label_end <= 1 || *(s + label_end + 1) != 58 { return 0; }
+    var label *u8 = md_label(s + 1, label_end - 1);
+    if *label == 0 { return 0; }
+    var start i64 = md_skip_white(s, label_end + 2);
+    var link *MdLink = md_destination(s, start, false);
+    if link == nil { return 0; }
+    var tail i64 = md_ltrim(s + link.end) - s;
+    var title_start i64 = md_skip_white(s, link.end);
+    if title_start > link.end {
+        var title *MdLink = md_title(s, title_start);
+        if title != nil {
+            var end i64 = md_ltrim(s + title.end) - s;
+            if *(s + end) == 0 || *(s + end) == 10 {
+                link.title = title.title;
+                tail = end;
+            }
+        }
+    }
+    if *(s + tail) != 10 && *(s + tail) != 0 { return 0; }
+    md_ref_add(refs, label, link);
+    if *(s + tail) == 10 { return tail + 1; }
+    return tail;
+}

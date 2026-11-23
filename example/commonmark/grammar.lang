@@ -1,0 +1,40 @@
+include "std/parser_reader.lang"
+include "example/commonmark/lex.lang"
+include "std/reader_diagnostics.lang"
+
+// These productions classify a block opening. The container parser decides
+// which openings can interrupt a paragraph and when a heading overrides a rule.
+#parser{
+    md_opening = blank:<md_blank> | code:<md_indent> | quote:<md_angle>
+               | atx:<md_hash_run> | fence:<md_fence_run> | rule:md_thematic
+               | bullet:<md_bullet_mark> | ordered:md_ordered | text:<md_other>
+    md_thematic = <md_bullet_mark> <md_rule_tail>
+    md_ordered = <md_digits> <md_order_mark>
+}
+
+func md_opening_kind(opening *PNode) i64 {
+    if pnode_is(opening, "blank") { return MD_START_BLANK; }
+    if pnode_is(opening, "code") { return MD_START_INDENTED; }
+    if pnode_is(opening, "quote") { return MD_START_QUOTE; }
+    if pnode_is(opening, "atx") { return MD_START_ATX; }
+    if pnode_is(opening, "rule") { return MD_START_RULE; }
+    if pnode_is(opening, "fence") { return MD_START_FENCE; }
+    if pnode_is(opening, "bullet") { return MD_START_BULLET; }
+    if pnode_is(opening, "ordered") { return MD_START_ORDERED; }
+    return MD_START_TEXT;
+}
+
+func md_shape(line *MdLine) *MdShape {
+    if line.shape != nil { return line.shape; }
+    var candidate *MdShape = alloc(8 * 4);
+    var stream *u8 = tok_stream_new();
+    md_scan(line, candidate, stream);
+    var tokens *Tokenizer = tok_new_stream(line.text, stream);
+    var opening *PNode = parse_md_opening(tokens);
+    if opening == nil || !tok_expect_end(tokens) {
+        reader_error("commonmark-token", "inconsistent block opening", "", line.text, 0, 0);
+        candidate.kind = MD_START_TEXT;
+    } else { candidate.kind = md_opening_kind(opening); }
+    line.shape = candidate;
+    return candidate;
+}

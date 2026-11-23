@@ -1,0 +1,95 @@
+include "std/ast.lang"
+include "example/commonmark/blocks.lang"
+
+func md_render(out *StringBuilder, blocks *u8, refs *u8, tight bool) void {
+    var i i64 = 0;
+    while i < vec_len(blocks) {
+        var block *MdBlock = vec_get(blocks, i);
+        md_render_block(out, block, refs, tight);
+        if tight && block.kind == MD_PARAGRAPH && i + 1 < vec_len(blocks) {
+            sb_char(out, 10);
+        }
+        i = i + 1;
+    }
+}
+
+func md_render_block(out *StringBuilder, block *MdBlock, refs *u8, tight bool) void {
+    if block.kind == MD_PARAGRAPH {
+        if !tight { sb_str(out, "<p>"); }
+        sb_str(out, md_inline(block.text, refs));
+        if !tight { sb_str(out, "</p>\n"); }
+    } else if block.kind == MD_HEADING {
+        sb_str(out, "<h");
+        sb_int(out, block.level);
+        sb_char(out, 62);
+        sb_str(out, md_inline(block.text, refs));
+        sb_str(out, "</h");
+        sb_int(out, block.level);
+        sb_str(out, ">\n");
+    } else if block.kind == MD_THEMATIC { sb_str(out, "<hr />\n"); }
+    else if block.kind == MD_CODE {
+        sb_str(out, "<pre><code");
+        if block.info != nil && *block.info != 0 {
+            var end i64 = 0;
+            while *(block.info + end) != 0 && !md_white(*(block.info + end)) { end = end + 1; }
+            if end > 0 {
+                sb_str(out, " class=\"language-");
+                md_html(out, str_dup_n(block.info, end));
+                sb_char(out, 34);
+            }
+        }
+        sb_char(out, 62);
+        md_html(out, block.text);
+        sb_str(out, "</code></pre>\n");
+    } else if block.kind == MD_HTML { sb_str(out, block.text); }
+    else if block.kind == MD_QUOTE {
+        sb_str(out, "<blockquote>\n");
+        md_render(out, block.children, refs, false);
+        sb_str(out, "</blockquote>\n");
+    } else if block.kind == MD_LIST { md_render_list(out, block, refs); }
+}
+
+func md_render_list(out *StringBuilder, list *MdBlock, refs *u8) void {
+    if list.level < 0 { sb_str(out, "<ul>\n"); }
+    else {
+        sb_str(out, "<ol");
+        if list.level != 1 {
+            sb_str(out, " start=\"");
+            sb_int(out, list.level);
+            sb_char(out, 34);
+        }
+        sb_str(out, ">\n");
+    }
+    var i i64 = 0;
+    while i < vec_len(list.children) {
+        var item *MdGroup = vec_get(list.children, i);
+        sb_str(out, "<li>");
+        if vec_len(item.children) > 0 {
+            var first *MdBlock = vec_get(item.children, 0);
+            if list.loose || first.kind != MD_PARAGRAPH { sb_char(out, 10); }
+            md_render(out, item.children, refs, !list.loose);
+        }
+        sb_str(out, "</li>\n");
+        i = i + 1;
+    }
+    if list.level < 0 { sb_str(out, "</ul>\n"); }
+    else { sb_str(out, "</ol>\n"); }
+}
+
+reader commonmark(text *u8) *u8 {
+    var refs *u8 = vec_new(8);
+    var document *MdGroup = md_blocks(md_lines(text), refs, 0);
+    var body *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(document.children) {
+        // One immutable fragment per top-level block keeps generated literals local.
+        var block *MdBlock = vec_get(document.children, i);
+        var out *StringBuilder = sb_new();
+        md_render_block(out, block, refs, false);
+        var write *u8 = ast_call1("commonmark_write", ast_string(sb_finish(out)));
+        ast_push(body, ast_span(ast_expr_stmt(write), block.start, block.end));
+        i = i + 1;
+    }
+    ast_push(body, ast_return(ast_int(0)));
+    return ast_program1(ast_func("main", ast_vec(), ast_type_i64(), ast_block(body)));
+}

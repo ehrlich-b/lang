@@ -556,6 +556,8 @@ verify:
 else ifeq ($(VERIFY_CASE),manifest)
 verify:
 	python3 -B test/reader_author/project.py --case manifest
+else ifeq ($(VERIFY_CASE),commonmark)
+verify: commonmark-test
 else ifeq ($(VERIFY_CASE),shipping)
 verify:
 	python3 -B test/reader_author/route.py --case shipping
@@ -575,6 +577,7 @@ verify: bootstrap-verify
 ifeq ($(PLATFORM)-$(BUILD_ARCH),linux-x86_64)
 	python3 -B example/zig/score.py --compiler $(BOOTSTRAP_VERIFY_DIR)/kernel2
 endif
+	$(MAKE) commonmark-test COMMONMARK_LANG="$(BOOTSTRAP_VERIFY_DIR)/kernel2"
 endif
 
 .PHONY: kaleidoscope-compiler kaleidoscope-verify kaleidoscope-score
@@ -602,6 +605,26 @@ kaleidoscope-score: kaleidoscope-compiler
 	@test -n "$(KALEIDOSCOPE_REF)" || { echo "Set KALEIDOSCOPE_REF to the LLVM Kaleidoscope tutorial directory"; exit 1; }
 	env CLANG="$(CLANG)" CXX="$(CLANGXX)" LLVM_CONFIG="$(LLVM_CONFIG)" python3 -B test/kaleidoscope/check.py score \
 		--compiler "$(KALEIDOSCOPE_BUILD)/kalc" --work "$(KALEIDOSCOPE_BUILD)" --reference "$(KALEIDOSCOPE_REF)" $(if $(filter regressions,$(KALEIDOSCOPE_CASE)),--regressions)
+
+.PHONY: commonmark-compiler commonmark-test commonmark-score
+COMMONMARK_LANG ?= out/lang_next
+COMMONMARK_DIR := example/commonmark
+COMMONMARK_COMPILER := out/commonmarkc
+COMMONMARK_JOBS = $(or $(JOBS),2)
+
+ifeq ($(COMMONMARK_LANG),out/lang_next)
+commonmark-compiler: build
+endif
+commonmark-compiler:
+	$(COMMONMARK_LANG) compiler commonmark $(COMMONMARK_DIR)/commonmark.lang --runtime $(COMMONMARK_DIR)/runtime.lang -o $(COMMONMARK_COMPILER)
+
+commonmark-test: commonmark-compiler
+	python3 -B $(COMMONMARK_DIR)/check.py $(COMMONMARK_COMPILER) --jobs "$(COMMONMARK_JOBS)"
+
+commonmark-score: commonmark-compiler
+	@test -n "$(COMMONMARK_SPEC)" || { echo "Set COMMONMARK_SPEC to the CommonMark 0.31.2 source directory"; exit 1; }
+	python3 -B $(COMMONMARK_DIR)/check.py $(COMMONMARK_COMPILER) --jobs "$(COMMONMARK_JOBS)" --spec "$(COMMONMARK_SPEC)"
+
 
 # Read local proof artifacts only; this target never promotes or publishes.
 .PHONY: release-check

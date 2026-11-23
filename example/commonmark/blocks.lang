@@ -1,0 +1,431 @@
+include "example/commonmark/grammar.lang"
+include "example/commonmark/inline.lang"
+
+var MD_PARAGRAPH i64 = 1;
+var MD_HEADING i64 = 2;
+var MD_THEMATIC i64 = 3;
+var MD_CODE i64 = 4;
+var MD_HTML i64 = 5;
+var MD_QUOTE i64 = 6;
+var MD_LIST i64 = 7;
+
+struct MdBlock {
+    kind i64;
+    text *u8;
+    info *u8;
+    children *u8;
+    level i64;
+    loose bool;
+    start i64;
+    end i64;
+}
+struct MdGroup {
+    children *u8;
+    separated bool;
+}
+struct MdHtml {
+    terminator *u8;
+    interrupts bool;
+    fold bool;
+}
+struct MdMarker {
+    symbol i64;
+    number i64;
+    padding i64;
+    width i64;
+    empty bool;
+}
+struct MdCursor {
+    lines *u8;
+    index i64;
+}
+
+func md_block(kind i64) *MdBlock {
+    var block *MdBlock = alloc(8 * 8);
+    block.kind = kind;
+    block.text = "";
+    block.info = nil;
+    block.children = nil;
+    block.level = 0;
+    block.loose = false;
+    return block;
+}
+
+func md_html_start(terminator *u8, interrupts bool, fold bool) *MdHtml {
+    var start *MdHtml = alloc(8 * 3);
+    start.terminator = terminator;
+    start.interrupts = interrupts;
+    start.fold = fold;
+    return start;
+}
+
+func md_html_boundary(c i64) bool {
+    return c == 0 || c == 62 || md_white(c);
+}
+
+func md_html_block(s *u8) *MdHtml {
+    if *s != 60 { return nil; }
+    if md_prefix(s, "<!--", false) { return md_html_start("-->", true, false); }
+    if md_prefix(s, "<?", false) { return md_html_start("?>", true, false); }
+    if md_prefix(s, "<![CDATA[", false) { return md_html_start("]]>", true, false); }
+    if *(s + 1) == 33 && md_alpha(*(s + 2)) { return md_html_start(">", true, false); }
+    if md_prefix(s, "<script", true) && md_html_boundary(*(s + 7)) {
+        return md_html_start("</script>", true, true);
+    }
+    if md_prefix(s, "<pre", true) && md_html_boundary(*(s + 4)) {
+        return md_html_start("</pre>", true, true);
+    }
+    if md_prefix(s, "<style", true) && md_html_boundary(*(s + 6)) {
+        return md_html_start("</style>", true, true);
+    }
+    if md_prefix(s, "<textarea", true) && md_html_boundary(*(s + 9)) {
+        return md_html_start("</textarea>", true, true);
+    }
+    var start *u8 = s + 1;
+    if *start == 47 { start = start + 1; }
+    var end *u8 = start;
+    while md_tag_name(*end) { end = end + 1; }
+    if end > start && (md_html_boundary(*end) || (*end == 47 && *(end + 1) == 62)) {
+        var names *u8 = "address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul";
+        var name *u8 = names;
+        while *name != 0 {
+            var after *u8 = name;
+            while *after != 0 && *after != 32 { after = after + 1; }
+            if after - name == end - start {
+                var i i64 = 0;
+                while md_lower(*(start + i)) == *(name + i) && name + i < after { i = i + 1; }
+                if name + i == after { return md_html_start(nil, true, false); }
+            }
+            name = after;
+            if *name == 32 { name = name + 1; }
+        }
+    }
+    var tag i64 = md_inline_tag(s);
+    if tag > 0 && *md_ltrim(s + tag) == 0 { return md_html_start(nil, false, false); }
+    return nil;
+}
+
+func md_marker(line *MdLine, shape *MdShape) *MdMarker {
+    var marker *MdMarker = alloc(40);
+    marker.symbol = *(line.text + shape.end - 1);
+    marker.number = 0;
+    if shape.kind == MD_START_ORDERED {
+        var i i64 = shape.start;
+        while i < shape.end - 1 {
+            marker.number = marker.number * 10 + *(line.text + i) - 48;
+            i = i + 1;
+        }
+    }
+    var after *u8 = line.text + shape.end;
+    var content *u8 = md_ltrim(after);
+    var column i64 = md_columns(line.text, shape.end, line.column);
+    marker.padding = md_columns(after, content - after, column) - column;
+    marker.empty = *content == 0;
+    if marker.padding > 4 || marker.empty { marker.padding = 1; }
+    marker.width = column - line.column + marker.padding;
+    return marker;
+}
+
+func md_setext(line *MdLine, shape *MdShape) i64 {
+    if shape.indent >= 4 || line.lazy { return 0; }
+    var s *u8 = line.text + shape.start;
+    var c i64 = *s;
+    if c != 61 && c != 45 { return 0; }
+    if *md_ltrim(s + md_run(s, c)) != 0 { return 0; }
+    if c == 61 { return 1; }
+    return 2;
+}
+
+func md_interrupts(line *MdLine) bool {
+    var shape *MdShape = md_shape(line);
+    var kind i64 = shape.kind;
+    if kind == MD_START_ATX || kind == MD_START_FENCE || kind == MD_START_QUOTE ||
+        kind == MD_START_RULE || kind == MD_START_BLANK { return true; }
+    if kind == MD_START_ORDERED || kind == MD_START_BULLET {
+        var marker *MdMarker = md_marker(line, shape);
+        return !marker.empty && (kind == MD_START_BULLET || marker.number == 1);
+    }
+    if kind == MD_START_TEXT {
+        var html *MdHtml = md_html_block(line.text + shape.start);
+        return html != nil && html.interrupts;
+    }
+    return false;
+}
+
+func md_lazy_open(line *MdLine, was_open bool) bool {
+    while true {
+        var shape *MdShape = md_shape(line);
+        if shape.kind == MD_START_QUOTE {
+            var padding i64 = 0;
+            if md_space(*(line.text + shape.end)) { padding = 1; }
+            line = md_cut(line, shape.end, padding);
+        } else if shape.kind == MD_START_BULLET || shape.kind == MD_START_ORDERED {
+            var marker *MdMarker = md_marker(line, shape);
+            if was_open && (marker.empty || (shape.kind == MD_START_ORDERED && marker.number != 1)) {
+                return true;
+            }
+            line = md_cut(line, shape.end, marker.padding);
+        } else {
+            if shape.kind == MD_START_INDENTED { return was_open; }
+            if shape.kind != MD_START_TEXT { return false; }
+            if was_open && md_setext(line, shape) != 0 { return false; }
+            var html *MdHtml = md_html_block(line.text + shape.start);
+            return html == nil || (was_open && !html.interrupts);
+        }
+        was_open = false;
+    }
+    return false;
+}
+
+func md_add_line(out *StringBuilder, line *MdLine, force_newline bool) void {
+    sb_str(out, line.text);
+    if line.newline || force_newline { sb_char(out, 10); }
+}
+
+func md_read_fence(cursor *MdCursor, line *MdLine, shape *MdShape) *MdBlock {
+    var block *MdBlock = md_block(MD_CODE);
+    var c i64 = *(line.text + shape.start);
+    var width i64 = shape.end - shape.start;
+    var info *u8 = md_ltrim(line.text + shape.end);
+    block.info = md_unescape(str_dup_n(info, md_rtrim(info, strlen(info))));
+    var out *StringBuilder = sb_new();
+    cursor.index = cursor.index + 1;
+    while cursor.index < vec_len(cursor.lines) {
+        var next *MdLine = md_at(cursor.lines, cursor.index);
+        var opening *MdShape = md_shape(next);
+        var text *u8 = next.text + opening.start;
+        var length i64 = md_run(text, c);
+        cursor.index = cursor.index + 1;
+        if opening.indent < 4 && length >= width && *md_ltrim(text + length) == 0 { break; }
+        md_add_line(out, md_cut(next, 0, shape.indent), true);
+    }
+    block.text = sb_finish(out);
+    return block;
+}
+
+func md_read_indented(cursor *MdCursor) *MdBlock {
+    var block *MdBlock = md_block(MD_CODE);
+    var out *StringBuilder = sb_new();
+    var pending *u8 = vec_new(4);
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        var shape *MdShape = md_shape(line);
+        if shape.kind == MD_START_BLANK {
+            vec_push(pending, line);
+        } else if shape.kind == MD_START_INDENTED {
+            var j i64 = 0;
+            while j < vec_len(pending) {
+                md_add_line(out, md_cut(md_at(pending, j), 0, 4), true);
+                j = j + 1;
+            }
+            while vec_len(pending) > 0 { vec_pop(pending); }
+            md_add_line(out, md_cut(line, 0, 4), true);
+        } else { break; }
+        cursor.index = cursor.index + 1;
+    }
+    cursor.index = cursor.index - vec_len(pending);
+    block.text = sb_finish(out);
+    return block;
+}
+
+func md_read_html(cursor *MdCursor, html *MdHtml) *MdBlock {
+    var block *MdBlock = md_block(MD_HTML);
+    var out *StringBuilder = sb_new();
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        if html.terminator == nil && *md_ltrim(line.text) == 0 { break; }
+        cursor.index = cursor.index + 1;
+        md_add_line(out, line, true);
+        if html.terminator != nil && md_find(line.text, html.terminator, html.fold) != nil { break; }
+    }
+    block.text = sb_finish(out);
+    return block;
+}
+
+func md_read_atx(line *MdLine, shape *MdShape) *MdBlock {
+    var block *MdBlock = md_block(MD_HEADING);
+    block.level = shape.end - shape.start;
+    var start *u8 = md_ltrim(line.text + shape.end);
+    var length i64 = md_rtrim(start, strlen(start));
+    var end i64 = length;
+    while end > 0 && *(start + end - 1) == 35 { end = end - 1; }
+    if end < length && (end == 0 || md_space(*(start + end - 1))) {
+        length = md_rtrim(start, end);
+    }
+    block.text = str_dup_n(start, length);
+    return block;
+}
+
+func md_read_paragraph(cursor *MdCursor, refs *u8, literal bool) *MdBlock {
+    var block *MdBlock = md_block(MD_PARAGRAPH);
+    var out *StringBuilder = sb_new();
+    var start i64 = cursor.index;
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        var shape *MdShape = md_shape(line);
+        if cursor.index > start {
+            var level i64 = md_setext(line, shape);
+            if !literal && level != 0 {
+                block.kind = MD_HEADING;
+                block.level = level;
+                cursor.index = cursor.index + 1;
+                break;
+            }
+            if !line.lazy && md_interrupts(line) { break; }
+            sb_char(out, 10);
+        }
+        sb_str(out, md_ltrim(line.text));
+        cursor.index = cursor.index + 1;
+    }
+    out.len = md_rtrim(out.buf, out.len);
+    var text *u8 = sb_finish(out);
+    var used i64 = md_definition(text, refs);
+    while used > 0 {
+        text = text + used;
+        used = md_definition(text, refs);
+    }
+    if *text == 0 {
+        if block.kind != MD_HEADING { return nil; }
+        cursor.index = cursor.index - 1;
+        return nil;
+    }
+    block.text = text;
+    return block;
+}
+
+func md_read_quote(cursor *MdCursor, refs *u8, depth i64) *MdBlock {
+    var block *MdBlock = md_block(MD_QUOTE);
+    var child *u8 = vec_new(8);
+    var open bool = false;
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        var shape *MdShape = md_shape(line);
+        var inside *MdLine = nil;
+        if shape.kind == MD_START_QUOTE && !line.lazy {
+            var padding i64 = 0;
+            if md_space(*(line.text + shape.end)) { padding = 1; }
+            inside = md_cut(line, shape.end, padding);
+            open = md_lazy_open(inside, open);
+        } else {
+            if !open || (!line.lazy && md_interrupts(line)) { break; }
+            inside = md_lazy_line(line);
+        }
+        vec_push(child, inside);
+        cursor.index = cursor.index + 1;
+    }
+    block.children = md_blocks(child, refs, depth + 1).children;
+    return block;
+}
+
+func md_read_item(cursor *MdCursor, first *MdLine, shape *MdShape, marker *MdMarker) *u8 {
+    var child *u8 = vec_new(8);
+    var inside *MdLine = md_cut(first, shape.end, marker.padding);
+    vec_push(child, inside);
+    var open bool = md_lazy_open(inside, false);
+    var blank_start i64 = -1;
+    cursor.index = cursor.index + 1;
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        var next *MdShape = md_shape(line);
+        if next.kind == MD_START_BLANK {
+            if blank_start < 0 { blank_start = cursor.index; }
+            cursor.index = cursor.index + 1;
+            open = false;
+            continue;
+        }
+        if next.indent >= marker.width && !line.lazy && !(marker.empty && vec_len(child) == 1 && blank_start >= 0) {
+            while blank_start >= 0 && blank_start < cursor.index {
+                var blank *MdLine = md_at(cursor.lines, blank_start);
+                vec_push(child, md_cut(blank, 0, marker.width));
+                blank_start = blank_start + 1;
+            }
+            blank_start = -1;
+            inside = md_cut(line, 0, marker.width);
+            open = md_lazy_open(inside, open);
+        } else {
+            if (!line.lazy && (next.kind == MD_START_BULLET || next.kind == MD_START_ORDERED)) ||
+                !open || blank_start >= 0 || (!line.lazy && md_interrupts(line)) { break; }
+            inside = md_lazy_line(line);
+        }
+        vec_push(child, inside);
+        cursor.index = cursor.index + 1;
+    }
+    if blank_start >= 0 { cursor.index = blank_start; }
+    return child;
+}
+
+func md_read_list(cursor *MdCursor, refs *u8, depth i64) *MdBlock {
+    var block *MdBlock = md_block(MD_LIST);
+    block.children = vec_new(8);
+    var first *MdLine = md_at(cursor.lines, cursor.index);
+    var first_shape *MdShape = md_shape(first);
+    var initial *MdMarker = md_marker(first, first_shape);
+    if first_shape.kind == MD_START_ORDERED { block.level = initial.number; }
+    else { block.level = -1; }
+    var start i64 = cursor.index;
+    while cursor.index < vec_len(cursor.lines) {
+        var line *MdLine = md_at(cursor.lines, cursor.index);
+        var shape *MdShape = md_shape(line);
+        if line.lazy || shape.kind != first_shape.kind { break; }
+        var marker *MdMarker = md_marker(line, shape);
+        if marker.symbol != initial.symbol { break; }
+        if cursor.index > start { block.loose = true; }
+        var child *u8 = md_read_item(cursor, line, shape, marker);
+        var item *MdGroup = md_blocks(child, refs, depth + 1);
+        if item.separated { block.loose = true; }
+        vec_push(block.children, item);
+        start = cursor.index;
+        while cursor.index < vec_len(cursor.lines) &&
+            md_shape(md_at(cursor.lines, cursor.index)).kind == MD_START_BLANK {
+            cursor.index = cursor.index + 1;
+        }
+    }
+    cursor.index = start;
+    return block;
+}
+
+func md_blocks(lines *u8, refs *u8, depth i64) *MdGroup {
+    var group *MdGroup = alloc(16);
+    group.children = vec_new(8);
+    group.separated = false;
+    var cursor *MdCursor = alloc(16);
+    cursor.lines = lines;
+    cursor.index = 0;
+    var gap bool = false;
+    while cursor.index < vec_len(lines) {
+        var line *MdLine = md_at(lines, cursor.index);
+        var shape *MdShape = md_shape(line);
+        var block *MdBlock = nil;
+        var html *MdHtml = nil;
+        if shape.kind == MD_START_BLANK {
+            gap = true;
+            cursor.index = cursor.index + 1;
+            continue;
+        }
+        if shape.kind == MD_START_TEXT { html = md_html_block(line.text + shape.start); }
+        if depth >= 128 || line.lazy { block = md_read_paragraph(cursor, refs, true); }
+        else if shape.kind == MD_START_INDENTED { block = md_read_indented(cursor); }
+        else if shape.kind == MD_START_QUOTE { block = md_read_quote(cursor, refs, depth); }
+        else if shape.kind == MD_START_ATX {
+            block = md_read_atx(line, shape);
+            cursor.index = cursor.index + 1;
+        } else if shape.kind == MD_START_RULE {
+            block = md_block(MD_THEMATIC);
+            cursor.index = cursor.index + 1;
+        } else if shape.kind == MD_START_FENCE { block = md_read_fence(cursor, line, shape); }
+        else if shape.kind == MD_START_BULLET || shape.kind == MD_START_ORDERED {
+            block = md_read_list(cursor, refs, depth);
+        } else if html != nil { block = md_read_html(cursor, html); }
+        else { block = md_read_paragraph(cursor, refs, false); }
+        // A reference-only paragraph vanishes from HTML but still
+        // participates in deciding whether its enclosing list is loose.
+        if gap && vec_len(group.children) > 0 { group.separated = true; }
+        gap = false;
+        if block != nil {
+            block.start = line.source_start;
+            block.end = md_at(lines, cursor.index - 1).source_end;
+            vec_push(group.children, block);
+        }
+    }
+    return group;
+}
