@@ -1,0 +1,418 @@
+// YAML lexical policy. The layout pass adds collection delimiters to this
+// stream, whose token spans always refer to the unmodified input.
+var TOK_YAML_DOC i64 = 100;
+var TOK_YAML_END i64 = 101;
+var TOK_YAML_SEQ i64 = 102;
+var TOK_YAML_MAP i64 = 103;
+var TOK_YAML_CLOSE i64 = 104;
+var TOK_YAML_PLAIN i64 = 105;
+var TOK_YAML_STRING i64 = 106;
+var TOK_YAML_ALIAS i64 = 107;
+var TOK_YAML_ANCHOR i64 = 108;
+var TOK_YAML_TAG i64 = 109;
+var TOK_YAML_FLOW_SEQ i64 = 110;
+var TOK_YAML_PAIR i64 = 111;
+
+struct YamlScan {
+    text *u8;
+    size i64;
+    pos i64;
+    first i64;
+    tokens *u8;
+    tags *u8;
+    error *u8;
+    offset i64;
+}
+
+func yaml_fail_at(s *YamlScan, offset i64, message *u8) void {
+    if s.error != nil { return; }
+    s.error = message;
+    s.offset = offset;
+}
+func yaml_fail(s *YamlScan, message *u8) void {
+    yaml_fail_at(s, s.pos, message);
+}
+func yaml_byte(s *YamlScan, pos i64) i64 {
+    if pos < 0 || pos >= s.size { return 0; }
+    return *(s.text + pos);
+}
+func yaml_ch(s *YamlScan) i64 {
+    if s.error != nil { return 0; }
+    return yaml_byte(s, s.pos);
+}
+func yaml_horizontal(c i64) bool { return c == 32 || c == 9; }
+func yaml_break(c i64) bool { return c == 10 || c == 13; }
+func yaml_space(c i64) bool { return yaml_horizontal(c) || yaml_break(c); }
+func yaml_separation(c i64) bool { return c == 0 || yaml_space(c); }
+func yaml_delimiter(c i64) bool { return c == 44 || c == 91 || c == 93 || c == 123 || c == 125; }
+
+func yaml_line(s *YamlScan, pos i64) i64 {
+    while pos > s.first && !yaml_break(yaml_byte(s, pos - 1)) { pos = pos - 1; }
+    return pos;
+}
+func yaml_line_end(s *YamlScan, pos i64) i64 {
+    while pos < s.size && !yaml_break(yaml_byte(s, pos)) { pos = pos + 1; }
+    return pos;
+}
+func yaml_next_line(s *YamlScan, pos i64) i64 {
+    if yaml_byte(s, pos) == 13 { pos = pos + 1; }
+    if yaml_byte(s, pos) == 10 { pos = pos + 1; }
+    return pos;
+}
+func yaml_margin(s *YamlScan, pos i64) i64 {
+    while yaml_byte(s, pos) == 32 { pos = pos + 1; }
+    return pos;
+}
+func yaml_hspace(s *YamlScan) void {
+    while yaml_horizontal(yaml_ch(s)) { s.pos = s.pos + 1; }
+}
+func yaml_marker(s *YamlScan, pos i64, ch i64) bool {
+    if pos > s.first && !yaml_break(yaml_byte(s, pos - 1)) { return false; }
+    return yaml_byte(s, pos) == ch && yaml_byte(s, pos + 1) == ch &&
+        yaml_byte(s, pos + 2) == ch && yaml_separation(yaml_byte(s, pos + 3));
+}
+func yaml_boundary(s *YamlScan, pos i64) bool {
+    return yaml_marker(s, pos, 45) || yaml_marker(s, pos, 46);
+}
+func yaml_indicator(s *YamlScan, pos i64, ch i64) bool {
+    return yaml_byte(s, pos) == ch && yaml_separation(yaml_byte(s, pos + 1));
+}
+
+func yaml_token(s *YamlScan, kind i64, start i64, end i64, value *u8) void {
+    if s.error != nil { return; }
+    if tok_stream_count(s.tokens) >= 8192 {
+        yaml_fail_at(s, start, "YAML stream exceeds 8192 tokens");
+        return;
+    }
+    tok_stream_push(s.tokens, kind, start, end - start, value);
+}
+func yaml_symbol(s *YamlScan, kind i64, label *u8) void {
+    yaml_token(s, kind, s.pos, s.pos, label);
+}
+func yaml_empty(s *YamlScan) void { yaml_symbol(s, TOK_YAML_PLAIN, ""); }
+
+func yaml_copy(sb *StringBuilder, s *YamlScan, start i64, end i64) void {
+    while start < end { sb_char(sb, yaml_byte(s, start)); start = start + 1; }
+}
+
+// Validate UTF-8 before any text is used as token payload or program data.
+func yaml_utf8_width(s *YamlScan, pos i64) i64 {
+    var first i64 = yaml_byte(s, pos);
+    if first < 128 { return 1; }
+    if first < 194 || first > 244 { return 0; }
+    var second i64 = yaml_byte(s, pos + 1);
+    if second < 128 || second > 191 { return 0; }
+    if first < 224 { return 2; }
+    if (first == 224 && second < 160) || (first == 237 && second > 159) ||
+       (first == 240 && second < 144) || (first == 244 && second > 143) { return 0; }
+    var third i64 = yaml_byte(s, pos + 2);
+    if third < 128 || third > 191 { return 0; }
+    if first < 240 { return 3; }
+    var fourth i64 = yaml_byte(s, pos + 3);
+    if fourth < 128 || fourth > 191 { return 0; }
+    return 4;
+}
+
+func yaml_hex(c i64) i64 {
+    if tok_is_digit(c) { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return -1;
+}
+
+// Token text is a C string, so an escaped NUL uses a byte excluded by UTF-8.
+func yaml_codepoint(sb *StringBuilder, cp i64) void {
+    if cp == 0 { sb_char(sb, 255); }
+    else if cp < 128 { sb_char(sb, cp); }
+    else if cp < 2048 {
+        sb_char(sb, 192 + cp / 64);
+        sb_char(sb, 128 + cp % 64);
+    } else if cp < 65536 {
+        sb_char(sb, 224 + cp / 4096);
+        sb_char(sb, 128 + cp / 64 % 64);
+        sb_char(sb, 128 + cp % 64);
+    } else {
+        sb_char(sb, 240 + cp / 262144);
+        sb_char(sb, 128 + cp / 4096 % 64);
+        sb_char(sb, 128 + cp / 64 % 64);
+        sb_char(sb, 128 + cp % 64);
+    }
+}
+
+func yaml_escape(s *YamlScan, sb *StringBuilder) void {
+    var ch i64 = yaml_ch(s);
+    var width i64 = 0;
+    var cp i64 = -1;
+    if ch == 120 { width = 2; }
+    else if ch == 117 { width = 4; }
+    else if ch == 85 { width = 8; }
+    else if ch == 48 { cp = 0; }
+    else if ch == 97 { cp = 7; }
+    else if ch == 98 { cp = 8; }
+    else if ch == 116 || ch == 9 { cp = 9; }
+    else if ch == 110 { cp = 10; }
+    else if ch == 118 { cp = 11; }
+    else if ch == 102 { cp = 12; }
+    else if ch == 114 { cp = 13; }
+    else if ch == 101 { cp = 27; }
+    else if ch == 78 { cp = 133; }
+    else if ch == 95 { cp = 160; }
+    else if ch == 76 { cp = 8232; }
+    else if ch == 80 { cp = 8233; }
+    else if ch == 32 || ch == 34 || ch == 47 || ch == 92 { cp = ch; }
+    if ch != 0 { s.pos = s.pos + 1; }
+    if width > 0 {
+        cp = 0;
+        while width > 0 {
+            var digit i64 = yaml_hex(yaml_ch(s));
+            if digit < 0 { yaml_fail(s, "expected hexadecimal digit in escape"); return; }
+            cp = cp * 16 + digit;
+            s.pos = s.pos + 1;
+            width = width - 1;
+        }
+    }
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        yaml_fail_at(s, s.pos - 1, "invalid YAML escape");
+        return;
+    }
+    yaml_codepoint(sb, cp);
+}
+
+// Flow folding turns one break into a space. When a run contains empty
+// lines, the first break vanishes and the remaining breaks become newlines.
+func yaml_fold(sb *StringBuilder, breaks i64, escaped bool) void {
+    if breaks == 1 && !escaped { sb_char(sb, 32); }
+    while breaks > 1 { sb_char(sb, 10); breaks = breaks - 1; }
+}
+func yaml_quoted_break(s *YamlScan, sb *StringBuilder, min_indent i64, escaped bool) void {
+    var breaks i64 = 0;
+    while yaml_break(yaml_ch(s)) {
+        s.pos = yaml_next_line(s, s.pos);
+        breaks = breaks + 1;
+        var line i64 = s.pos;
+        s.pos = yaml_margin(s, line);
+        if !yaml_break(yaml_ch(s)) && s.pos - line < min_indent {
+            yaml_fail(s, "insufficient indentation in quoted scalar");
+            return;
+        }
+        if yaml_boundary(s, s.pos) { yaml_fail(s, "document marker inside quoted scalar"); return; }
+        yaml_hspace(s);
+    }
+    yaml_fold(sb, breaks, escaped);
+}
+
+func yaml_quoted(s *YamlScan, min_indent i64) void {
+    var start i64 = s.pos;
+    var quote i64 = yaml_ch(s);
+    var sb *StringBuilder = sb_new();
+    s.pos = s.pos + 1;
+    while yaml_ch(s) != 0 {
+        var c i64 = yaml_ch(s);
+        if c == quote {
+            s.pos = s.pos + 1;
+            if quote != 39 || yaml_ch(s) != quote {
+                yaml_token(s, TOK_YAML_STRING, start, s.pos, sb_finish(sb));
+                return;
+            }
+            sb_char(sb, quote);
+            s.pos = s.pos + 1;
+        } else if c == 92 && quote == 34 {
+            s.pos = s.pos + 1;
+            if yaml_break(yaml_ch(s)) { yaml_quoted_break(s, sb, min_indent, true); }
+            else { yaml_escape(s, sb); }
+        } else if yaml_break(c) {
+            yaml_quoted_break(s, sb, min_indent, false);
+        } else if yaml_horizontal(c) {
+            var before i64 = s.pos;
+            yaml_hspace(s);
+            if !yaml_break(yaml_ch(s)) { yaml_copy(sb, s, before, s.pos); }
+        } else {
+            sb_char(sb, c);
+            s.pos = s.pos + 1;
+        }
+    }
+    yaml_fail(s, "unterminated quoted scalar");
+}
+
+func yaml_plain_end(s *YamlScan, pos i64, flow bool) i64 {
+    var start i64 = pos;
+    while pos < s.size {
+        var c i64 = yaml_byte(s, pos);
+        var next i64 = yaml_byte(s, pos + 1);
+        if yaml_break(c) || (flow && yaml_delimiter(c)) { break; }
+        if c == 35 && (pos == start || yaml_horizontal(yaml_byte(s, pos - 1))) { break; }
+        if c == 58 && (yaml_separation(next) || (flow && yaml_delimiter(next))) { break; }
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+func yaml_plain(s *YamlScan, flow bool, min_indent i64, folded bool) void {
+    var start i64 = s.pos;
+    var sb *StringBuilder = sb_new();
+    var c i64 = yaml_ch(s);
+    var next i64 = yaml_byte(s, s.pos + 1);
+    if c == 64 || c == 96 || c == 37 || (flow && yaml_delimiter(c)) ||
+       (c == 45 || c == 63 || c == 58) && (yaml_separation(next) || flow && yaml_delimiter(next)) {
+        yaml_fail(s, "invalid start of plain scalar");
+        return;
+    }
+
+    var end i64 = s.pos;
+    while s.error == nil {
+        var stop i64 = yaml_plain_end(s, s.pos, flow);
+        end = stop;
+        while end > s.pos && yaml_horizontal(yaml_byte(s, end - 1)) { end = end - 1; }
+        if end == s.pos { break; }
+        yaml_copy(sb, s, s.pos, end);
+        s.pos = end;
+        if !folded || !yaml_break(yaml_byte(s, stop)) { break; }
+
+        var line i64 = yaml_next_line(s, stop);
+        var breaks i64 = 1;
+        var content i64 = yaml_margin(s, line);
+        var indent i64 = content - line;
+        while yaml_horizontal(yaml_byte(s, content)) { content = content + 1; }
+        while yaml_break(yaml_byte(s, content)) {
+            line = yaml_next_line(s, content);
+            content = yaml_margin(s, line);
+            indent = content - line;
+            while yaml_horizontal(yaml_byte(s, content)) { content = content + 1; }
+            breaks = breaks + 1;
+        }
+        if indent < min_indent || content >= s.size || yaml_boundary(s, content) { break; }
+        var stop_content i64 = yaml_plain_end(s, content, flow);
+        if stop_content == content || (!flow && yaml_byte(s, stop_content) == 58) { break; }
+        yaml_fold(sb, breaks, false);
+        s.pos = content;
+    }
+    if sb.len == 0 { yaml_fail(s, "expected a YAML node"); }
+    yaml_token(s, TOK_YAML_PLAIN, start, end, sb_finish(sb));
+}
+
+func yaml_property_end(s *YamlScan, pos i64, flow bool, tag bool) i64 {
+    while pos < s.size {
+        var c i64 = yaml_byte(s, pos);
+        if yaml_space(c) || yaml_delimiter(c) && (flow || tag) { break; }
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+func yaml_property(s *YamlScan, flow bool) i64 {
+    var start i64 = s.pos;
+    var c i64 = yaml_ch(s);
+    s.pos = s.pos + 1;
+    if c != 33 {
+        var kind i64 = TOK_YAML_ANCHOR;
+        if c == 42 { kind = TOK_YAML_ALIAS; }
+        var name i64 = s.pos;
+        s.pos = yaml_property_end(s, name, flow, false);
+        if s.pos == name { yaml_fail(s, "expected an anchor name"); return kind; }
+        yaml_token(s, kind, start, s.pos, str_dup_n(s.text + name, s.pos - name));
+        return kind;
+    }
+    var name i64 = s.pos;
+    var tag *u8 = nil;
+    if yaml_ch(s) == 60 {
+        s.pos = s.pos + 1;
+        name = s.pos;
+        while !yaml_separation(yaml_ch(s)) && yaml_ch(s) != 62 { s.pos = s.pos + 1; }
+        if yaml_ch(s) != 62 || s.pos == name { yaml_fail(s, "invalid verbatim tag"); return TOK_YAML_TAG; }
+        tag = str_dup_n(s.text + name, s.pos - name);
+        s.pos = s.pos + 1;
+    } else {
+        s.pos = yaml_property_end(s, name, flow, true);
+        if !flow && yaml_delimiter(yaml_ch(s)) { yaml_fail(s, "invalid character in tag"); }
+        var split i64 = name;
+        while split < s.pos && yaml_byte(s, split) != 33 { split = split + 1; }
+        if split < s.pos { split = split + 1; }
+        else { split = name; }
+        var tag_handle *u8 = str_dup_n(s.text + start, split - start);
+        var prefix *u8 = map_get(s.tags, tag_handle);
+        if prefix == nil { yaml_fail_at(s, start, "undeclared tag handle"); return TOK_YAML_TAG; }
+        tag = str_concat(prefix, str_dup_n(s.text + split, s.pos - split));
+    }
+    yaml_token(s, TOK_YAML_TAG, start, s.pos, tag);
+    return TOK_YAML_TAG;
+}
+
+func yaml_block_scalar(s *YamlScan, parent i64) void {
+    var start i64 = s.pos;
+    var folded bool = yaml_ch(s) == 62;
+    s.pos = s.pos + 1;
+    var chomp i64 = 0;
+    var digit i64 = 0;
+    while !yaml_separation(yaml_ch(s)) {
+        var c i64 = yaml_ch(s);
+        if (c == 43 || c == 45) && chomp == 0 { chomp = c; }
+        else if c >= 49 && c <= 57 && digit == 0 { digit = c - 48; }
+        else { yaml_fail(s, "invalid block scalar header"); return; }
+        s.pos = s.pos + 1;
+    }
+    yaml_hspace(s);
+    if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+    if !yaml_break(yaml_ch(s)) && yaml_ch(s) != 0 {
+        yaml_fail(s, "expected the end of the block scalar header");
+        return;
+    }
+    s.pos = yaml_next_line(s, s.pos);
+    var limit i64 = parent + digit;
+    if parent < 0 { limit = digit; }
+    if digit == 0 {
+        var line i64 = s.pos;
+        var spaces i64 = 0;
+        var content i64 = yaml_margin(s, line);
+        while yaml_break(yaml_byte(s, content)) {
+            if content - line > spaces { spaces = content - line; }
+            line = yaml_next_line(s, content);
+            content = yaml_margin(s, line);
+        }
+        limit = content - line;
+        if content == s.size {
+            // An all-empty scalar has no content line to set its indentation.
+            if spaces > limit { limit = spaces; }
+            if limit <= parent { limit = parent + 1; }
+        } else if limit <= parent || yaml_boundary(s, content) {
+            limit = parent + 1;
+        }
+        if spaces > limit && content < s.size && !yaml_boundary(s, content) {
+            yaml_fail_at(s, line, "leading blank line exceeds block scalar indentation");
+            return;
+        }
+    }
+
+    var sb *StringBuilder = sb_new();
+    var pending i64 = 0;
+    var have_text bool = false;
+    var previous_indented bool = false;
+    while s.pos < s.size {
+        var line i64 = s.pos;
+        var end i64 = yaml_line_end(s, line);
+        var content i64 = yaml_margin(s, line);
+        if yaml_boundary(s, line) { break; }
+        if content - line < limit && content != end {
+            if yaml_byte(s, content) == 9 { yaml_fail_at(s, content, "tab cannot indent a block scalar"); }
+            break;
+        }
+        content = line + limit;
+        if content < end {
+            var indented bool = yaml_horizontal(yaml_byte(s, content));
+            if folded && have_text && !previous_indented && !indented {
+                yaml_fold(sb, pending, false);
+            } else {
+                while pending > 0 { sb_char(sb, 10); pending = pending - 1; }
+            }
+            pending = 0;
+            yaml_copy(sb, s, content, end);
+            have_text = true;
+            previous_indented = indented;
+        }
+        if end < s.size || yaml_margin(s, line) == end { pending = pending + 1; }
+        s.pos = yaml_next_line(s, end);
+    }
+    if chomp == 43 {
+        while pending > 0 { sb_char(sb, 10); pending = pending - 1; }
+    } else if chomp != 45 && have_text && pending > 0 { sb_char(sb, 10); }
+    yaml_token(s, TOK_YAML_STRING, start, s.pos, sb_finish(sb));
+}

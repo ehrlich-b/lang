@@ -1,0 +1,13 @@
+#parser{
+    !captures;
+    !inspect yaml_stream;
+    yaml_stream = documents:yaml_document*
+    yaml_document = <yaml_doc> root:yaml_node <yaml_end>
+    yaml_node = properties:yaml_property_token* value:yaml_value
+    yaml_property_token = anchor:<yaml_anchor> | tag:<yaml_tag>
+    yaml_value = plain:<yaml_plain> | quoted:<yaml_string> | alias:<yaml_alias> | flowseq:(<yaml_flow_seq> entries:yaml_flow_entry* <yaml_close>)
+               | seq:(<yaml_seq> items:yaml_node* <yaml_close>) | map:(<yaml_map> pairs:yaml_pair* <yaml_close>)
+    yaml_flow_entry = key:yaml_node field:yaml_flow_field?
+    yaml_flow_field = <yaml_pair> value:yaml_node
+    yaml_pair = key:yaml_node value:yaml_node
+}
