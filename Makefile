@@ -563,7 +563,9 @@ else ifeq ($(VERIFY_CASE),zig)
 verify: build
 	python3 -B example/zig/score.py --compiler $(LANG_NEXT)
 else
-verify: bootstrap-verify yaml-test
+# The YAML development build shares generated inputs with bootstrap verification.
+verify: bootstrap-verify
+	$(MAKE) yaml-test
 	$(MAKE) c-reader-test C_LANG=$(BOOTSTRAP_VERIFY_DIR)/kernel2
 	python3 -B test/reader_author/editor.py --compiler $(BOOTSTRAP_VERIFY_DIR)/kernel2
 	python3 -B test/reader_author/demo.py --case stranger
