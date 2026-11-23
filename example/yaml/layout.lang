@@ -44,7 +44,7 @@ func yaml_flow_space(s *YamlScan, min_indent i64) void {
         var line i64 = s.pos;
         s.pos = yaml_margin(s, line);
         if yaml_boundary(s, s.pos) {
-            yaml_fail(s, "document marker inside flow collection");
+            yaml_fail(s, "document boundary inside flow collection");
             return;
         }
         var indent i64 = s.pos - line;
@@ -336,14 +336,17 @@ func yaml_scan(s *YamlScan) void {
     // Directive names and version tokens fit the shared scanner profile.
     // Everything below the directive line uses the YAML token stream.
     var profile *TokProfile = tok_profile_new(TOK_NUM_DEFAULT, "-", "#", nil, nil);
-    if s.size >= 3 && yaml_byte(s, 0) == 239 && yaml_byte(s, 1) == 187 && yaml_byte(s, 2) == 191 {
-        s.first = 3;
-        s.pos = s.first;
-    }
     yaml_skip_lines(s);
     var permit_directives bool = true;
     var implicit bool = true;
     while yaml_ch(s) != 0 {
+        // A prefix resets the logical margin without moving any source spans.
+        while yaml_bom(s, s.pos) {
+            s.pos = s.pos + 3;
+            s.prefix_end = s.pos;
+            yaml_skip_lines(s);
+        }
+        if yaml_ch(s) == 0 { return; }
         s.tags = map_new();
         map_set(s.tags, "!", "!");
         map_set(s.tags, "!!", "tag:yaml.org,2002:");

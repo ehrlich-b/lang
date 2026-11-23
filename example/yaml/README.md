@@ -34,9 +34,10 @@ Compound keys and non-finite numbers have no JSON projection in this reader.
 Unknown tags retain the underlying string or collection, with no application
 tag constructors or YAML 1.1 merge semantics.
 
-Input is UTF-8, with LF and CRLF diagnostic line endings. Version directives
-for 1.x use the 1.2 Core schema. Source and expanded JSON are each limited
-to 256 KiB, with an 8,192-token limit and a 24-level recognition budget.
+Input is UTF-8 with optional byte-order marks at document prefixes. Diagnostics
+handle LF and CRLF line endings. Version directives for 1.x use the 1.2 Core
+schema. Source and expanded JSON are each limited to 256 KiB, with an
+8,192-token limit and a 24-level recognition budget.
 Octal and hexadecimal scalar conversion is capped at 4,096 bytes.
 
 The lexer and layout pass retain source byte spans for the public token

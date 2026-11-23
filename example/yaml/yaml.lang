@@ -318,7 +318,7 @@ reader yaml(text *u8) *u8 {
     scan.text = text;
     scan.size = strlen(text);
     scan.pos = 0;
-    scan.first = 0;
+    scan.prefix_end = 0;
     scan.tokens = tok_stream_new();
     scan.error = nil;
     if scan.size > 262144 {

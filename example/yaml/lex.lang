@@ -17,7 +17,7 @@ struct YamlScan {
     text *u8;
     size i64;
     pos i64;
-    first i64;
+    prefix_end i64;
     tokens *u8;
     tags *u8;
     error *u8;
@@ -47,7 +47,7 @@ func yaml_separation(c i64) bool { return c == 0 || yaml_space(c); }
 func yaml_delimiter(c i64) bool { return c == 44 || c == 91 || c == 93 || c == 123 || c == 125; }
 
 func yaml_line(s *YamlScan, pos i64) i64 {
-    while pos > s.first && !yaml_break(yaml_byte(s, pos - 1)) { pos = pos - 1; }
+    while pos > s.prefix_end && !yaml_break(yaml_byte(s, pos - 1)) { pos = pos - 1; }
     return pos;
 }
 func yaml_line_end(s *YamlScan, pos i64) i64 {
@@ -67,12 +67,16 @@ func yaml_hspace(s *YamlScan) void {
     while yaml_horizontal(yaml_ch(s)) { s.pos = s.pos + 1; }
 }
 func yaml_marker(s *YamlScan, pos i64, ch i64) bool {
-    if pos > s.first && !yaml_break(yaml_byte(s, pos - 1)) { return false; }
+    if pos > s.prefix_end && !yaml_break(yaml_byte(s, pos - 1)) { return false; }
     return yaml_byte(s, pos) == ch && yaml_byte(s, pos + 1) == ch &&
         yaml_byte(s, pos + 2) == ch && yaml_separation(yaml_byte(s, pos + 3));
 }
+func yaml_bom(s *YamlScan, pos i64) bool {
+    return (pos == 0 || yaml_break(yaml_byte(s, pos - 1))) &&
+        yaml_byte(s, pos) == 239 && yaml_byte(s, pos + 1) == 187 && yaml_byte(s, pos + 2) == 191;
+}
 func yaml_boundary(s *YamlScan, pos i64) bool {
-    return yaml_marker(s, pos, 45) || yaml_marker(s, pos, 46);
+    return yaml_marker(s, pos, 45) || yaml_marker(s, pos, 46) || yaml_bom(s, pos);
 }
 func yaml_indicator(s *YamlScan, pos i64, ch i64) bool {
     return yaml_byte(s, pos) == ch && yaml_separation(yaml_byte(s, pos + 1));
@@ -195,7 +199,11 @@ func yaml_quoted_break(s *YamlScan, sb *StringBuilder, min_indent i64, escaped b
             yaml_fail(s, "insufficient indentation in quoted scalar");
             return;
         }
-        if yaml_boundary(s, s.pos) { yaml_fail(s, "document marker inside quoted scalar"); return; }
+        // A BOM here is quoted content, even at a physical line start.
+        if yaml_marker(s, s.pos, 45) || yaml_marker(s, s.pos, 46) {
+            yaml_fail(s, "document marker inside quoted scalar");
+            return;
+        }
         yaml_hspace(s);
     }
     yaml_fold(sb, breaks, escaped);

@@ -1,0 +1,12 @@
+﻿--- launch
+...
+# stream comment
+﻿# document comment
+%YAML 1.2
+---
+status: ready
+﻿--- "hold
+﻿position"
+...
+﻿- stop
+- park
