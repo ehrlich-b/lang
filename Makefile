@@ -557,6 +557,9 @@ verify:
 else ifeq ($(VERIFY_CASE),shipping)
 verify:
 	python3 -B test/reader_author/route.py --case shipping
+else ifeq ($(VERIFY_CASE),zig)
+verify: build
+	python3 -B example/zig/score.py --compiler $(LANG_NEXT)
 else
 verify: bootstrap-verify
 	$(MAKE) c-reader-test C_LANG=$(BOOTSTRAP_VERIFY_DIR)/kernel2
@@ -565,6 +568,9 @@ verify: bootstrap-verify
 	python3 test/site_scoreboard.py
 	COMPILER=$(BOOTSTRAP_VERIFY_DIR)/kernel2 python3 test/site_language_maker.py
 	$(MAKE) kaleidoscope-verify KALEIDOSCOPE_COMPILER="$(BOOTSTRAP_VERIFY_DIR)/kernel2"
+ifeq ($(PLATFORM)-$(BUILD_ARCH),linux-x86_64)
+	python3 -B example/zig/score.py --compiler $(BOOTSTRAP_VERIFY_DIR)/kernel2
+endif
 endif
 
 .PHONY: kaleidoscope-compiler kaleidoscope-verify kaleidoscope-score

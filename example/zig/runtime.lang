@@ -1,0 +1,104 @@
+include "std/core.lang"
+
+// Target-side representation for immutable aggregates and error-union values.
+// Each program owns its allocations until its generated entry point returns.
+var zig_allocations *i64 = nil;
+
+func zig_object(length i64) i64 {
+    var object *i64 = alloc((length + 2) * 8);
+    *object = zig_allocations;
+    *(object + 1) = length;
+    zig_allocations = object;
+    return object;
+}
+
+pub func zig_new(length i64) i64 { return zig_object(length); }
+
+pub func zig_release() void {
+    var current *i64 = nil;
+    while zig_allocations != nil {
+        current = zig_allocations;
+        zig_allocations = *current;
+        free(current);
+    }
+}
+
+pub func zig_len(object_id i64) i64 {
+    var object *i64 = object_id;
+    return *(object + 1);
+}
+
+pub func zig_set(object_id i64, index i64, value i64) void {
+    var object *i64 = object_id;
+    *(object + index + 2) = value;
+}
+
+pub func zig_get(object_id i64, index i64) i64 {
+    var object *i64 = object_id;
+    if index < 0 || index >= *(object + 1) {
+        eprintln("zig: index out of bounds");
+        exit(1);
+    }
+    return *(object + index + 2);
+}
+
+pub func zig_result(tag i64, value i64) i64 {
+    var object_id i64 = zig_object(2);
+    zig_set(object_id, 0, tag);
+    zig_set(object_id, 1, value);
+    return object_id;
+}
+
+pub func zig_exit(status i64) void {
+    zig_release();
+    exit(status);
+}
+
+pub func zig_print_text(text *u8) void { eprint(text); }
+pub func zig_print_int(value i64) void {
+    if value == -9223372036854775807 - 1 {
+        eprint("-9223372036854775808");
+    } else { eprint_i64(value); }
+}
+pub func zig_print_bool(value i64) void {
+    if value != 0 { eprint("true"); }
+    else { eprint("false"); }
+}
+
+pub func zig_bad_arithmetic() void {
+    eprintln("zig: integer overflow or division by zero");
+    exit(1);
+}
+
+pub func zig_add(a i64, b i64, lo i64, hi i64) i64 {
+    if b > 0 && a > hi - b { zig_bad_arithmetic(); }
+    if b < 0 && a < lo - b { zig_bad_arithmetic(); }
+    return a + b;
+}
+
+pub func zig_sub(a i64, b i64, lo i64, hi i64) i64 {
+    if b < 0 && a > hi + b { zig_bad_arithmetic(); }
+    if b > 0 && a < lo + b { zig_bad_arithmetic(); }
+    return a - b;
+}
+
+pub func zig_mul(a i64, b i64, lo i64, hi i64) i64 {
+    if a > 0 {
+        if b > 0 && a > hi / b { zig_bad_arithmetic(); }
+        if b < 0 && b < lo / a { zig_bad_arithmetic(); }
+    } else if a < 0 {
+        if b > 0 && a < lo / b { zig_bad_arithmetic(); }
+        if b < 0 && a < hi / b { zig_bad_arithmetic(); }
+    }
+    return a * b;
+}
+
+pub func zig_div(a i64, b i64) i64 {
+    if b == 0 { zig_bad_arithmetic(); }
+    return a / b;
+}
+
+pub func zig_rem(a i64, b i64) i64 {
+    if b == 0 { zig_bad_arithmetic(); }
+    return a % b;
+}

@@ -1,0 +1,350 @@
+{
+  "version": "0.17.1",
+  "cases": {
+    "boolean-format": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true false\n"
+    },
+    "catch-comparison": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true\n"
+    },
+    "catch-failure": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "99\n"
+    },
+    "catch-name": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "failure=Broken\n"
+    },
+    "catch-payload-is-lazy": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "replacement\n5 9\n"
+    },
+    "catch-precedence": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true false\n"
+    },
+    "catch-success": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "15\n"
+    },
+    "comparisons": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true false true true true false\n"
+    },
+    "compound-updates": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "24\n"
+    },
+    "defer-lifo": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "first\nsecond\nlast\n"
+    },
+    "defer-loop": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "body 2\ncleanup 2\nbody 3\ncleanup 3\nbody 5\ncleanup 5\n"
+    },
+    "defer-reads-latest": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "now 3\nlast 3\n"
+    },
+    "defer-return-value": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "defer 11\nresult 7\n"
+    },
+    "defer-try-unwind": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "inner\nouter\ncaught Cold\n"
+    },
+    "discard-call": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "6\n"
+    },
+    "enum-comparison": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "false true\n"
+    },
+    "enum-return": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true\n"
+    },
+    "escaped-format": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "{42}\t\"zig\"\\\n"
+    },
+    "exit-from-catch": {
+      "status": 7,
+      "stdout": "",
+      "stderr": ""
+    },
+    "explicit-exit": {
+      "status": 19,
+      "stdout": "",
+      "stderr": "exit 19\n"
+    },
+    "forward-call": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "24\n"
+    },
+    "function-return": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "144\n"
+    },
+    "global-constant": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-18\n"
+    },
+    "if-fallthrough": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "19 12\n"
+    },
+    "if-then-else": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "22 17\n"
+    },
+    "integer-precedence": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "23 35\n"
+    },
+    "left-association": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "17\n"
+    },
+    "literal-print": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "hello, Zig\n"
+    },
+    "local-constant-copy": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "2 20\n"
+    },
+    "mixed-width-peers": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "254\n"
+    },
+    "mutual-recursion": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "false true\n"
+    },
+    "nested-defer-scopes": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "block\ninner\nafter\nouter\n"
+    },
+    "nested-loops": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "18\n"
+    },
+    "plain-main": {
+      "status": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "recursive-factorial": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "5040\n"
+    },
+    "short-circuit": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "mark\nmark\nfalse true true true\n"
+    },
+    "signed-maximum": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "9223372036854775807\n"
+    },
+    "signed-minimum": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-9223372036854775808\n"
+    },
+    "signed-widths": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-128 -32768 -2147483648\n"
+    },
+    "slice-arguments": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "35\n"
+    },
+    "slice-bools": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3 false\n"
+    },
+    "slice-dynamic-index": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3\n5\n13\n21\n"
+    },
+    "slice-empty": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "0\n"
+    },
+    "slice-reassign": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "4 9 1\n"
+    },
+    "slice-result": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3 20\n"
+    },
+    "slice-sum": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "16\n"
+    },
+    "struct-bool-enum": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "true true\n"
+    },
+    "struct-copy": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3 9\n"
+    },
+    "struct-fields": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-3 18\n"
+    },
+    "struct-function": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "72\n"
+    },
+    "struct-initializer-order": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "7 20\n"
+    },
+    "switch-enum-default": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "1 5\n"
+    },
+    "switch-enum": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "0 15 40\n"
+    },
+    "switch-lazy-arm": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "key\narm 12\nresult 12\n"
+    },
+    "switch-signed-integer": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3 4 9\n"
+    },
+    "trailing-commas": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "3\n"
+    },
+    "try-propagation": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "Denied\n"
+    },
+    "try-success": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "29\n"
+    },
+    "unary-group": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-12 true\n"
+    },
+    "unhandled-error": {
+      "status": 1,
+      "stdout": "",
+      "stderr": "cleanup\nerror: Missing\n"
+    },
+    "unsigned-division": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "7 1\n"
+    },
+    "unsigned-widths": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "255 65535 4294967295\n"
+    },
+    "void-call": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "value=7\n"
+    },
+    "while-condition-call": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "test 0\ntest 1\ntest 2\ntest 3\ndone 3\n"
+    },
+    "while-countdown": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "4\n3\n2\n1\n"
+    },
+    "while-step": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "10\n"
+    },
+    "while-zero-iterations": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "0\n"
+    },
+    "widen-signed": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "-120\n"
+    },
+    "widen-unsigned": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "252\n"
+    }
+  }
+}

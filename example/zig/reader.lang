@@ -1,0 +1,1333 @@
+include "std/parser_reader.lang"
+include "std/ast.lang"
+include "std/reader_diagnostics.lang"
+
+#parser{
+    zz_file = items:zz_top+
+    zz_top = import:zz_import | structure:zz_struct | enumeration:zz_enum | function:zz_fn | constant:zz_global
+    zz_import = 'const' name:symbol '=' '@import' '(' path:string ')' ';'
+    zz_struct = 'const' name:symbol '=' 'struct' '{' entries:zz_fields? '}' ';'
+    zz_enum = 'const' name:symbol '=' 'enum' '{' variants:zz_names '}' ';'
+    zz_global = 'const' name:symbol annotation:zz_annotation? '=' value:zz_signed ';'
+    zz_fields = first:zz_field rest:zz_more_field* ','?
+    zz_field = name:symbol ':' fieldtype:zz_type
+    zz_more_field = ',' item:zz_field
+    zz_names = first:symbol rest:zz_more_name* ','?
+    zz_more_name = ',' item:symbol
+    zz_fn = access:zz_pub? 'fn' name:symbol '(' parameters:zz_fields? ')' result:zz_type body:zz_block
+    zz_pub = 'pub'
+    zz_type = failure:zz_union | slice:zz_slice | named:symbol
+    zz_union = '!' payload:zz_plain_type
+    zz_plain_type = slice:zz_slice | named:symbol
+    zz_slice = '[' ']' 'const' element:symbol
+    zz_annotation = ':' annotation_type:zz_type
+
+    zz_block = '{' statements:zz_stmt* '}'
+    zz_stmt = declaration:zz_decl | returning:zz_return | conditional:zz_if | looping:zz_while | iterating:zz_for | deferred:zz_defer | nested:zz_block | assignment:zz_assign | statement:zz_expr_stmt
+    zz_decl = mutability:zz_mutability name:symbol annotation:zz_annotation? '=' value:zz_expr ';'
+    zz_mutability = 'const' | 'var'
+    zz_return = 'return' value:zz_expr? ';'
+    zz_if = 'if' '(' condition:zz_expr ')' yes:zz_block otherwise:zz_else?
+    zz_else = 'else' alternative:zz_block
+    zz_while = 'while' '(' condition:zz_expr ')' step:zz_step? body:zz_block
+    zz_step = ':' '(' target:symbol op:zz_assign_op value:zz_expr ')'
+    zz_for = 'for' '(' sequence:zz_expr ')' '|' item:symbol '|' body:zz_block
+    zz_defer = 'defer' action:zz_stmt
+    zz_assign = target:symbol op:zz_assign_op value:zz_expr ';'
+    zz_assign_op = '=' | '+=' | '-=' | '*='
+    zz_expr_stmt = value:zz_expr ';'
+
+    zz_expr = zz_or
+    zz_recover = 'catch' capture:zz_capture? fallback:zz_sum
+    zz_capture = '|' errorname:symbol '|'
+    zz_or = first:zz_and rest:zz_more_or*
+    zz_more_or = op:'or' right:zz_and
+    zz_and = first:zz_compare rest:zz_more_and*
+    zz_more_and = op:'and' right:zz_compare
+    zz_compare = first:zz_catch rest:zz_more_compare?
+    zz_more_compare = op:zz_cmp right:zz_catch
+    zz_cmp = '==' | '!=' | '<=' | '>=' | '<' | '>'
+    zz_catch = first:zz_sum rest:zz_recover*
+    zz_sum = first:zz_product rest:zz_more_sum*
+    zz_more_sum = op:zz_add right:zz_product
+    zz_add = '+' | '-'
+    zz_product = first:zz_prefix rest:zz_more_product*
+    zz_more_product = op:zz_mul right:zz_prefix
+    zz_mul = '*' | '/' | '%'
+    zz_prefix = negative:zz_negative | negated:zz_negated | attempted:zz_try | primary:zz_postfix
+    zz_negative = '-' operand:zz_prefix
+    zz_negated = '!' operand:zz_prefix
+    zz_try = 'try' operand:zz_prefix
+    zz_postfix = atom:zz_atom suffixes:zz_suffix*
+    zz_suffix = field:zz_access | indexed:zz_index
+    zz_access = '.' member:symbol
+    zz_index = '[' index:zz_expr ']'
+    zz_atom = print:zz_print | quit:zz_quit | cast:zz_cast | error_text:zz_error_text | failure:zz_error | selection:zz_switch | structure:zz_init | slice:zz_slice_init | call:zz_call | yes:'true' | no:'false' | num:number | variant:zz_variant | name:symbol | group:zz_group
+    zz_print = 'std' '.' 'debug' '.' 'print' '(' format:string ',' '.' '{' arguments:zz_args? '}' ','? ')'
+    zz_quit = 'std' '.' 'process' '.' 'exit' '(' status:zz_expr ','? ')'
+    zz_cast = '@as' '(' destination:zz_type ',' value:zz_expr ','? ')'
+    zz_error_text = '@errorName' '(' errorvalue:zz_expr ','? ')'
+    zz_error = 'error' '.' tag:symbol
+    zz_group = '(' inner:zz_expr ')'
+    zz_call = callee:symbol '(' arguments:zz_args? ')'
+    zz_args = first:zz_expr rest:zz_more_arg* ','?
+    zz_more_arg = ',' item:zz_expr
+    zz_variant = '.' variantname:symbol
+    zz_init = typename:symbol '{' entries:zz_inits? '}'
+    zz_inits = first:zz_named_init rest:zz_more_init* ','?
+    zz_more_init = ',' item:zz_named_init
+    zz_named_init = '.' fieldname:symbol '=' initializer:zz_expr
+    zz_slice_init = '&' '.' '{' arguments:zz_args? '}'
+    zz_switch = 'switch' '(' pivot:zz_expr ')' '{' arms:zz_arms '}'
+    zz_arms = first:zz_arm rest:zz_more_arm* ','?
+    zz_more_arm = ',' item:zz_arm
+    zz_arm = case:zz_case '=>' armvalue:zz_expr
+    zz_case = fallback:'else' | tag:zz_variant | negative:zz_signed_negative | positive:number
+    zz_signed = negative:zz_signed_negative | positive:number
+    zz_signed_negative = '-' magnitude:number
+}
+
+var zig_source *u8 = nil;
+
+func zig_fail_at(start i64, end i64, message *u8) void {
+    var len i64 = strlen(zig_source);
+    if start < 0 || start > len { start = len; }
+    if end < start || end > len { end = start; }
+    reader_error("reader-syntax-snippet", message, "zig", zig_source, start, end);
+    exit(1);
+}
+
+func zig_fail(node *PNode, message *u8) void {
+    zig_fail_at(node.start, node.end, message);
+}
+
+// Extend the public scanner for Zig tokens it does not recognize as units.
+func zig_tokens(text *u8) *Tokenizer {
+    var scan *Tokenizer = tok_new_profile(text, tok_profile_new(TOK_NUM_DECIMAL, nil, "//", nil, nil));
+    var stream *u8 = tok_stream_new();
+    while !tok_eof(scan) {
+        var kind i64 = tok_kind(scan);
+        var start i64 = tok_start_offset(scan);
+        var end i64 = tok_end_offset(scan);
+        var spelling *u8 = tok_text(scan);
+        if streq(spelling, "@") {
+            tok_next(scan);
+            if tok_kind(scan) != TOK_IDENT || tok_start_offset(scan) != end {
+                zig_fail_at(start, end, "expected an adjacent Zig builtin name");
+            }
+            end = tok_end_offset(scan);
+            kind = TOK_IDENT;
+        } else if streq(spelling, "=") && *(text + end) == 62 {
+            tok_next(scan);
+            if streq(tok_text(scan), ">") == 0 {
+                zig_fail_at(start, tok_end_offset(scan), "expected a switch arrow");
+            }
+            end = tok_end_offset(scan);
+        } else if kind == TOK_UNKNOWN {
+            var detail *u8 = tok_error_expected(scan);
+            if detail == nil || *detail == 0 { detail = "a supported Zig token"; }
+            zig_fail_at(start, end, str_concat("expected ", detail));
+        }
+        tok_stream_push(stream, kind, start, end - start, nil);
+        tok_next(scan);
+    }
+    return tok_new_stream(text, stream);
+}
+
+func zig_get(node *PNode, name *u8) *PNode { return pnode_require(node, name); }
+
+func zig_list(node *PNode) *u8 {
+    var result *u8 = vec_new(4);
+    if node == nil { return result; }
+    var first *PNode = pnode_get(node, "first");
+    if first == nil { return result; }
+    vec_push(result, first);
+    var rest *PNode = zig_get(node, "rest");
+    var i i64 = 0;
+    while i < vec_len(rest.children) {
+        vec_push(result, zig_get(pnode_child(rest, i), "item"));
+        i = i + 1;
+    }
+    return result;
+}
+
+func zig_valid_name(node *PNode) void {
+    var words *u8 = " _ addrspace align allowzero and anyframe anytype asm async await break callconv catch comptime const continue defer else enum errdefer error export extern false fn for if inline linksection noalias noinline nosuspend null opaque or orelse packed pub resume return struct suspend switch test threadlocal true try undefined union unreachable usingnamespace var volatile while ";
+    var needle *u8 = str_concat(" ", str_concat(node.text, " "));
+    var size i64 = strlen(needle);
+    var limit i64 = strlen(words) - size;
+    var i i64 = 0;
+    if *node.text == 64 { zig_fail(node, "expected an identifier"); }
+    while i <= limit {
+        if str_eq_n(words + i, size, needle, size) { zig_fail(node, "reserved Zig identifier"); }
+        i = i + 1;
+    }
+}
+
+var Z_INT i64 = 1;
+var Z_BOOL i64 = 2;
+var Z_VOID i64 = 3;
+var Z_ENUM i64 = 4;
+var Z_STRUCT i64 = 5;
+var Z_SLICE i64 = 6;
+var Z_UNION i64 = 7;
+var Z_ERROR i64 = 8;
+var Z_TEXT i64 = 9;
+var Z_LITERAL i64 = 10;
+var Z_NEVER i64 = 11;
+var Z_MIN i64 = 0;
+var Z_MAX i64 = 9223372036854775807;
+
+struct ZigType {
+    kind i64;
+    lo i64;
+    hi i64;
+    child *ZigType;
+    fields *u8;
+    names *u8;
+}
+struct ZigValue {
+    ty *ZigType;
+    code *u8;
+    known bool;
+    number i64;
+}
+struct ZigBinding {
+    ty *ZigType;
+    name *u8;
+    mutable bool;
+    constant *ZigValue;
+    source *PNode;
+    used bool;
+    changed bool;
+}
+struct ZigFunction {
+    host *u8;
+    params *u8;
+    types *u8;
+    ty *ZigType;
+}
+struct ZigScope {
+    parent *ZigScope;
+    bindings *u8;
+    actions *u8;
+}
+struct ZigContext {
+    scope *ZigScope;
+    body *u8;
+    locals *u8;
+    result *ZigType;
+    cleanup bool;
+}
+
+var z_types *u8 = nil;
+var z_globals *u8 = nil;
+var z_functions *u8 = nil;
+var z_names *u8 = nil;
+var z_derived *u8 = nil;
+var z_tags *u8 = nil;
+var z_errors *u8 = nil;
+var z_serial i64 = 0;
+var z_std i64 = 0;
+var z_bool *ZigType = nil;
+var z_void *ZigType = nil;
+var z_error *ZigType = nil;
+var z_text *ZigType = nil;
+var z_literal *ZigType = nil;
+var z_never *ZigType = nil;
+var z_usize *ZigType = nil;
+
+func zig_type(kind i64, lo i64, hi i64) *ZigType {
+    var t *ZigType = alloc(48);
+    t.kind = kind;
+    t.lo = lo;
+    t.hi = hi;
+    t.child = nil;
+    t.fields = nil;
+    t.names = nil;
+    return t;
+}
+
+func zig_derived(kind i64, child *ZigType) *ZigType {
+    var i i64 = 0;
+    while i < vec_len(z_derived) {
+        var candidate *ZigType = vec_get(z_derived, i);
+        if candidate.kind == kind && candidate.child == child { return candidate; }
+        i = i + 1;
+    }
+    var t *ZigType = zig_type(kind, 0, 0);
+    t.child = child;
+    vec_push(z_derived, t);
+    return t;
+}
+
+func zig_reset() void {
+    Z_MIN = 0 - 9223372036854775807 - 1;
+    z_types = map_new();
+    z_globals = map_new();
+    z_functions = map_new();
+    z_names = map_new();
+    z_derived = vec_new(8);
+    z_tags = map_new();
+    z_errors = vec_new(8);
+    z_serial = 0;
+    z_std = 0;
+    z_bool = zig_type(Z_BOOL, 0, 1);
+    z_void = zig_type(Z_VOID, 0, 0);
+    z_error = zig_type(Z_ERROR, 0, 0);
+    z_text = zig_type(Z_TEXT, 0, 0);
+    z_literal = zig_type(Z_LITERAL, Z_MIN, Z_MAX);
+    z_never = zig_type(Z_NEVER, 0, 0);
+    z_usize = zig_type(Z_INT, 0, Z_MAX);
+    map_set(z_types, "bool", z_bool);
+    map_set(z_types, "void", z_void);
+    map_set(z_types, "usize", z_usize);
+    map_set(z_types, "i8", zig_type(Z_INT, -128, 127));
+    map_set(z_types, "i16", zig_type(Z_INT, -32768, 32767));
+    map_set(z_types, "i32", zig_type(Z_INT, -2147483648, 2147483647));
+    map_set(z_types, "i64", zig_type(Z_INT, Z_MIN, Z_MAX));
+    map_set(z_types, "u8", zig_type(Z_INT, 0, 255));
+    map_set(z_types, "u16", zig_type(Z_INT, 0, 65535));
+    map_set(z_types, "u32", zig_type(Z_INT, 0, 4294967295));
+}
+
+func zig_type_at(node *PNode) *ZigType {
+    if pnode_is(node, "failure") {
+        return zig_derived(Z_UNION, zig_type_at(zig_get(node, "payload")));
+    }
+    if pnode_is(node, "slice") {
+        var elem *PNode = zig_get(node, "element");
+        var inner *ZigType = map_get(z_types, elem.text);
+        if inner == nil || (inner.kind != Z_INT && inner.kind != Z_BOOL) {
+            zig_fail(elem, "slice element must be a supported integer or bool");
+        }
+        return zig_derived(Z_SLICE, inner);
+    }
+    var ty *ZigType = map_get(z_types, node.text);
+    if ty == nil { zig_fail(node, "type is outside this Zig subset"); }
+    return ty;
+}
+
+func zig_value(t *ZigType, code *u8) *ZigValue {
+    var value *ZigValue = alloc(32);
+    value.ty = t;
+    value.code = code;
+    value.known = false;
+    value.number = 0;
+    return value;
+}
+
+func zig_const(t *ZigType, n i64) *ZigValue {
+    var value *ZigValue = zig_value(t, ast_int(n));
+    value.known = true;
+    value.number = n;
+    return value;
+}
+
+func zig_decimal(node *PNode, negative bool) *ZigValue {
+    var limit i64 = -Z_MAX;
+    if negative { limit = Z_MIN; }
+    var n i64 = 0;
+    var i i64 = 0;
+    while *(node.text + i) != 0 {
+        var digit i64 = *(node.text + i) - 48;
+        if n < (limit + digit) / 10 {
+            zig_fail(node, "integer literal exceeds the signed 64-bit subset");
+        }
+        n = n * 10 - digit;
+        i = i + 1;
+    }
+    if !negative { n = 0 - n; }
+    return zig_const(z_literal, n);
+}
+
+func zig_signed(node *PNode) *ZigValue {
+    if pnode_is(node, "negative") { return zig_decimal(zig_get(node, "magnitude"), true); }
+    return zig_decimal(node, false);
+}
+
+func zig_fresh() *u8 {
+    z_serial = z_serial + 1;
+    var name *StringBuilder = sb_new();
+    sb_str(name, "zig_guest_");
+    sb_int(name, z_serial);
+    return sb_finish(name);
+}
+
+func zig_scope(parent *ZigScope) *ZigScope {
+    var s *ZigScope = alloc(24);
+    s.parent = parent;
+    s.bindings = map_new();
+    s.actions = vec_new(4);
+    return s;
+}
+
+func zig_context(scope *ZigScope, result *ZigType, cleanup bool) *ZigContext {
+    var c *ZigContext = alloc(40);
+    c.scope = scope;
+    c.body = ast_vec();
+    c.locals = ast_vec();
+    c.result = result;
+    c.cleanup = cleanup;
+    return c;
+}
+
+func zig_child(c *ZigContext) *ZigContext {
+    var child *ZigContext = zig_context(zig_scope(c.scope), c.result, c.cleanup);
+    child.locals = c.locals;
+    return child;
+}
+
+func zig_local(scope *ZigScope, name *u8) *ZigBinding {
+    while scope != nil {
+        var b *ZigBinding = map_get(scope.bindings, name);
+        if b != nil { return b; }
+        scope = scope.parent;
+    }
+    return nil;
+}
+
+func zig_bind(scope *ZigScope, node *PNode, ty *ZigType, mutable bool, name *u8) *ZigBinding {
+    zig_valid_name(node);
+    if zig_local(scope, node.text) != nil || map_get(z_names, node.text) != 0 || map_get(z_types, node.text) != 0 {
+        zig_fail(node, "duplicate binding or shadowing");
+    }
+    var b *ZigBinding = alloc(56);
+    b.ty = ty;
+    b.mutable = mutable;
+    b.name = name;
+    b.constant = nil;
+    b.source = node;
+    b.used = false;
+    b.changed = false;
+    map_set(scope.bindings, node.text, b);
+    return b;
+}
+
+func zig_validate_bindings(scope *ZigScope) void {
+    var keys *u8 = map_keys(scope.bindings);
+    var i i64 = 0;
+    while i < vec_len(keys) {
+        var binding *ZigBinding = map_get(scope.bindings, vec_get(keys, i));
+        if binding.mutable && !binding.changed { zig_fail(binding.source, "mutable local is never changed"); }
+        if !binding.used { zig_fail(binding.source, "unused local binding"); }
+        i = i + 1;
+    }
+}
+
+func zig_at(node *PNode, code *u8) *u8 { return ast_span(code, node.start, node.end); }
+func zig_emit(c *ZigContext, code *u8) void { ast_push(c.body, code); }
+
+// The native backend allocates locals at their declaration site. Keep one
+// slot per guest binding or temporary, including those assigned inside loops.
+func zig_slot(c *ZigContext, name *u8, code *u8) *u8 {
+    var slot *u8 = ast_ident(name);
+    ast_push(c.locals, ast_var(name, ast_type_i64(), ast_int(0)));
+    return ast_assign(slot, code);
+}
+
+func zig_tmp(c *ZigContext, code *u8) *u8 {
+    var name *u8 = zig_fresh();
+    zig_emit(c, zig_slot(c, name, code));
+    return ast_ident(name);
+}
+
+func zig_body(c *ZigContext) *u8 {
+    var i i64 = 0;
+    while i < vec_len(c.body) {
+        ast_push(c.locals, vec_get(c.body, i));
+        i = i + 1;
+    }
+    return ast_block(c.locals);
+}
+
+func zig_materialize(c *ZigContext, value *ZigValue) *ZigValue {
+    if value.known { return value; }
+    return zig_value(value.ty, zig_tmp(c, value.code));
+}
+
+func zig_coerce(node *PNode, v *ZigValue, dest *ZigType) *ZigValue {
+    if dest == nil || dest == v.ty { return v; }
+    if dest.kind == Z_UNION {
+        if v.ty == z_error { return zig_value(dest, ast_call2("zig_result", v.code, ast_int(0))); }
+        v = zig_coerce(node, v, dest.child);
+        return zig_value(dest, ast_call2("zig_result", ast_int(0), v.code));
+    }
+    if dest.kind == Z_INT {
+        if v.ty == z_literal {
+            if v.number < dest.lo || v.number > dest.hi { zig_fail(node, "integer does not fit its destination type"); }
+            return zig_const(dest, v.number);
+        }
+        if v.ty.kind == Z_INT && v.ty.lo >= dest.lo && v.ty.hi <= dest.hi {
+            if v.known { return zig_const(dest, v.number); }
+            return zig_value(dest, v.code);
+        }
+    }
+    zig_fail(node, "incompatible Zig types");
+    return nil;
+}
+
+func zig_member(ty *ZigType, node *PNode) i64 {
+    var index i64 = map_get(ty.names, node.text);
+    if index == 0 { zig_fail(node, "unknown struct field or enum tag"); }
+    return index - 1;
+}
+
+func zig_expected(node *PNode, value *ZigValue, expected *ZigType) *ZigValue {
+    if expected == nil { return value; }
+    return zig_coerce(node, value, expected);
+}
+
+func zig_integer(ty *ZigType) bool { return ty.kind == Z_INT || ty == z_literal; }
+
+func zig_peer(node *PNode, a *ZigType, b *ZigType) *ZigType {
+    if a == b { return a; }
+    if a == z_literal && b.kind == Z_INT { return b; }
+    if b == z_literal && a.kind == Z_INT { return a; }
+    if a.kind == Z_INT && b.kind == Z_INT {
+        if a.lo >= b.lo && a.hi <= b.hi { return b; }
+        if b.lo >= a.lo && b.hi <= a.hi { return a; }
+    }
+    zig_fail(node, "operands have no common type in this subset");
+    return nil;
+}
+
+func zig_fold(node *PNode, a i64, b i64, op *u8, ty *ZigType) i64 {
+    var lo i64 = ty.lo;
+    var hi i64 = ty.hi;
+    var bad bool = false;
+    var value i64 = 0;
+    if streq(op, "+") {
+        bad = (b > 0 && a > hi - b) || (b < 0 && a < lo - b);
+        if !bad { value = a + b; }
+    } else if streq(op, "-") {
+        bad = (b < 0 && a > hi + b) || (b > 0 && a < lo + b);
+        if !bad { value = a - b; }
+    } else if streq(op, "*") {
+        if a > 0 {
+            bad = (b > 0 && a > hi / b) || (b < 0 && b < lo / a);
+        } else if a < 0 {
+            bad = (b > 0 && a < lo / b) || (b < 0 && a < hi / b);
+        }
+        if !bad { value = a * b; }
+    } else {
+        bad = b == 0 || a < 0 || b < 0;
+        if !bad {
+            if streq(op, "/") {
+                bad = a % b != 0 && ty == z_literal;
+                value = a / b;
+            } else { value = a % b; }
+        }
+    }
+    if bad { zig_fail(node, "invalid constant arithmetic in the Zig subset"); }
+    return value;
+}
+
+func zig_binary(node *PNode, op *u8, left *ZigValue, right *ZigValue) *ZigValue {
+    var ty *ZigType = zig_peer(node, left.ty, right.ty);
+    left = zig_coerce(node, left, ty);
+    right = zig_coerce(node, right, ty);
+    var a *u8 = left.code;
+    var b *u8 = right.code;
+    if streq(op, "==") || streq(op, "!=") {
+        if !zig_integer(ty) && ty != z_bool && ty.kind != Z_ENUM && ty != z_error {
+            zig_fail(node, "equality requires integer, bool, enum or error operands");
+        }
+        if left.known && right.known {
+            return zig_const(z_bool, (left.number == right.number) == streq(op, "=="));
+        }
+        if streq(op, "==") { return zig_value(z_bool, ast_eq(a, b)); }
+        return zig_value(z_bool, ast_ne(a, b));
+    }
+    if !zig_integer(ty) { zig_fail(node, "arithmetic and order require integers"); }
+    if streq(op, "<") { return zig_value(z_bool, ast_lt(a, b)); }
+    if streq(op, ">") { return zig_value(z_bool, ast_gt(a, b)); }
+    if streq(op, "<=") { return zig_value(z_bool, ast_le(a, b)); }
+    if streq(op, ">=") { return zig_value(z_bool, ast_ge(a, b)); }
+    if left.known && right.known {
+        if ty.lo < 0 && ty != z_literal && (streq(op, "/") || streq(op, "%")) {
+            zig_fail(node, "typed signed division and remainder are outside this subset");
+        }
+        return zig_const(ty, zig_fold(node, left.number, right.number, op, ty));
+    }
+    var helper *u8 = "zig_add";
+    if streq(op, "-") { helper = "zig_sub"; }
+    if streq(op, "*") { helper = "zig_mul"; }
+    if streq(op, "/") || streq(op, "%") {
+        if ty.lo < 0 { zig_fail(node, "typed signed division and remainder are outside this subset"); }
+        helper = "zig_div";
+        if streq(op, "%") { helper = "zig_rem"; }
+        return zig_value(ty, zig_at(node, ast_call2(helper, a, b)));
+    }
+    return zig_value(ty, zig_at(node, ast_call4(helper, a, b, ast_int(ty.lo), ast_int(ty.hi))));
+}
+
+func zig_tag(node *PNode) *ZigValue {
+    zig_valid_name(node);
+    var tag i64 = map_get(z_tags, node.text);
+    if tag == 0 {
+        vec_push(z_errors, node.text);
+        tag = vec_len(z_errors);
+        map_set(z_tags, node.text, tag);
+    }
+    return zig_const(z_error, tag);
+}
+
+func zig_string(node *PNode) *u8 {
+    var raw *u8 = node.text;
+    var len i64 = strlen(raw);
+    var sb *StringBuilder = sb_new();
+    if len < 2 || *raw != 34 || *(raw + len - 1) != 34 {
+        zig_fail(node, "expected a closed double-quoted Zig string");
+    }
+    var i i64 = 1;
+    while i < len - 1 {
+        var byte i64 = *(raw + i);
+        if byte < 32 || byte == 127 { zig_fail(node, "control byte in Zig string"); }
+        if byte == 92 {
+            i = i + 1;
+            if i >= len - 1 { zig_fail(node, "incomplete Zig string escape"); }
+            byte = *(raw + i);
+            if byte == 110 { byte = 10; }
+            else if byte == 114 { byte = 13; }
+            else if byte == 116 { byte = 9; }
+            else if byte != 92 && byte != 34 { zig_fail(node, "unsupported Zig string escape"); }
+        }
+        sb_char(sb, byte);
+        i = i + 1;
+    }
+    return sb_finish(sb);
+}
+
+func zig_flush(c *ZigContext, literal *StringBuilder) void {
+    var text *u8 = sb_finish(literal);
+    if *text != 0 { zig_emit(c, ast_expr_stmt(ast_call1("zig_print_text", ast_string(text)))); }
+}
+
+func zig_print(c *ZigContext, node *PNode) *ZigValue {
+    if !z_std { zig_fail(node, "std.debug.print requires const std = @import(\"std\")"); }
+    var format *PNode = zig_get(node, "format");
+    var text *u8 = zig_string(format);
+    var args *u8 = zig_list(pnode_get(node, "arguments"));
+    var values *u8 = vec_new(4);
+    var index i64 = 0;
+    while index < vec_len(args) {
+        var arg *PNode = vec_get(args, index);
+        vec_push(values, zig_materialize(c, zig_expr(c, arg, nil)));
+        index = index + 1;
+    }
+    index = 0;
+    var literal *StringBuilder = sb_new();
+    var i i64 = 0;
+    while *(text + i) != 0 {
+        var ch i64 = *(text + i);
+        var next i64 = *(text + i + 1);
+        if (ch == 123 || ch == 125) && ch == next {
+            sb_char(literal, ch);
+            i = i + 2;
+        } else if ch == 123 {
+            var end i64 = i + 1;
+            if next == 100 || next == 115 { end = end + 1; }
+            if *(text + end) != 125 || index >= vec_len(values) {
+                zig_fail(format, "unsupported print placeholder or missing argument");
+            }
+            var value *ZigValue = vec_get(values, index);
+            var printer *u8 = nil;
+            if zig_integer(value.ty) && (next == 100 || next == 125) { printer = "zig_print_int"; }
+            if value.ty == z_bool && next == 125 { printer = "zig_print_bool"; }
+            if value.ty == z_text && next == 115 { printer = "zig_print_text"; }
+            if printer == nil { zig_fail(vec_get(args, index), "print argument does not match its placeholder"); }
+            zig_flush(c, literal);
+            literal = sb_new();
+            zig_emit(c, ast_expr_stmt(ast_call1(printer, value.code)));
+            index = index + 1;
+            i = end + 1;
+        } else {
+            if ch == 125 { zig_fail(format, "unescaped closing brace in print format"); }
+            sb_char(literal, ch);
+            i = i + 1;
+        }
+    }
+    zig_flush(c, literal);
+    if index != vec_len(values) { zig_fail(format, "unused print argument"); }
+    return zig_const(z_void, 0);
+}
+
+func zig_object_literal(c *ZigContext, node *PNode, ty *ZigType, entries *u8) *ZigValue {
+    var count i64 = vec_len(entries);
+    var structure bool = ty.kind == Z_STRUCT;
+    if structure && vec_len(ty.fields) != count { zig_fail(node, "struct needs exactly one initializer per field"); }
+    var object_id *u8 = zig_tmp(c, ast_call1("zig_new", ast_int(count)));
+    var seen *u8 = map_new();
+    var i i64 = 0;
+    while i < count {
+        var item *PNode = vec_get(entries, i);
+        var init *PNode = item;
+        var field i64 = i;
+        var expected *ZigType = ty.child;
+        if structure {
+            var name *PNode = zig_get(item, "fieldname");
+            field = zig_member(ty, name);
+            if map_get(seen, name.text) != 0 { zig_fail(name, "duplicate struct initializer"); }
+            map_set(seen, name.text, 1);
+            expected = vec_get(ty.fields, field);
+            init = zig_get(item, "initializer");
+        }
+        var value *ZigValue = zig_expr(c, init, expected);
+        zig_emit(c, ast_expr_stmt(ast_call3("zig_set", object_id, ast_int(field), value.code)));
+        i = i + 1;
+    }
+    return zig_value(ty, object_id);
+}
+
+func zig_call(c *ZigContext, node *PNode) *ZigValue {
+    var name *PNode = zig_get(node, "callee");
+    var signature *ZigFunction = map_get(z_functions, name.text);
+    if signature == nil || streq(name.text, "main") { zig_fail(name, "unknown or unsupported function"); }
+    var arguments *u8 = zig_list(pnode_get(node, "arguments"));
+    if vec_len(arguments) != vec_len(signature.types) { zig_fail(node, "wrong number of function arguments"); }
+    var emitted *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(arguments) {
+        var value *ZigValue = zig_expr(c, vec_get(arguments, i), vec_get(signature.types, i));
+        ast_push(emitted, zig_materialize(c, value).code);
+        i = i + 1;
+    }
+    return zig_value(signature.ty, zig_at(node, ast_call_named(signature.host, emitted)));
+}
+
+func zig_atom(c *ZigContext, node *PNode, hint *ZigType) *ZigValue {
+    if pnode_is(node, "num") { return zig_decimal(node, false); }
+    if pnode_is(node, "yes") { return zig_const(z_bool, 1); }
+    if pnode_is(node, "no") { return zig_const(z_bool, 0); }
+    if pnode_is(node, "group") { return zig_expr(c, zig_get(node, "inner"), hint); }
+    if pnode_is(node, "print") { return zig_print(c, node); }
+    if pnode_is(node, "call") { return zig_call(c, node); }
+    if pnode_is(node, "failure") { return zig_tag(zig_get(node, "tag")); }
+    if pnode_is(node, "selection") { return zig_switch(c, node, hint); }
+    if pnode_is(node, "quit") {
+        if !z_std { zig_fail(node, "std.process.exit requires const std = @import(\"std\")"); }
+        var status *ZigValue = zig_expr(c, zig_get(node, "status"), map_get(z_types, "u8"));
+        return zig_value(z_never, zig_at(node, ast_call1("zig_exit", status.code)));
+    }
+    if pnode_is(node, "cast") {
+        var ty *ZigType = zig_type_at(zig_get(node, "destination"));
+        if !zig_integer(ty) && ty != z_bool { zig_fail(node, "@as here requires an integer or bool type"); }
+        return zig_expr(c, zig_get(node, "value"), ty);
+    }
+    if pnode_is(node, "error_text") {
+        var tag *ZigValue = zig_expr(c, zig_get(node, "errorvalue"), z_error);
+        return zig_value(z_text, zig_at(node, ast_call1("zig_guest_error_name", tag.code)));
+    }
+    if pnode_is(node, "slice") {
+        if hint == nil || hint.kind != Z_SLICE { zig_fail(node, "slice literal needs an explicit slice type"); }
+        return zig_object_literal(c, node, hint, zig_list(pnode_get(node, "arguments")));
+    }
+    if pnode_is(node, "structure") {
+        var name *PNode = zig_get(node, "typename");
+        var ty *ZigType = map_get(z_types, name.text);
+        if ty == nil || ty.kind != Z_STRUCT { zig_fail(name, "expected a declared struct type"); }
+        return zig_object_literal(c, node, ty, zig_list(pnode_get(node, "entries")));
+    }
+    if pnode_is(node, "variant") {
+        if hint == nil || hint.kind != Z_ENUM { zig_fail(node, "unqualified tag needs a known enum type"); }
+        return zig_const(hint, zig_member(hint, zig_get(node, "variantname")));
+    }
+    var local *ZigBinding = zig_local(c.scope, node.text);
+    if local != nil {
+        local.used = true;
+        if local.constant != nil { return local.constant; }
+        return zig_value(local.ty, ast_ident(local.name));
+    }
+    var global *ZigValue = map_get(z_globals, node.text);
+    if global != nil { return global; }
+    zig_fail(node, "unknown binding in Zig subset");
+    return nil;
+}
+
+func zig_postfix(c *ZigContext, node *PNode, hint *ZigType) *ZigValue {
+    var atom *PNode = zig_get(node, "atom");
+    var suffixes *PNode = zig_get(node, "suffixes");
+    var count i64 = vec_len(suffixes.children);
+    var i i64 = 0;
+    var value *ZigValue = nil;
+    if count > 0 && pnode_is(atom, "name") {
+        var ty *ZigType = map_get(z_types, atom.text);
+        var suffix *PNode = pnode_child(suffixes, 0);
+        if ty != nil && ty.kind == Z_ENUM && pnode_is(suffix, "field") {
+            value = zig_const(ty, zig_member(ty, zig_get(suffix, "member")));
+            i = 1;
+        }
+    }
+    if value == nil {
+        if count > 0 { hint = nil; }
+        value = zig_atom(c, atom, hint);
+    }
+    while i < count {
+        var op *PNode = pnode_child(suffixes, i);
+        var ty *ZigType = value.ty;
+        if pnode_is(op, "field") {
+            var member *PNode = zig_get(op, "member");
+            if ty.kind == Z_STRUCT {
+                var field i64 = zig_member(ty, member);
+                value = zig_value(vec_get(ty.fields, field), ast_call2("zig_get", value.code, ast_int(field)));
+            } else if ty.kind == Z_SLICE && streq(member.text, "len") {
+                value = zig_value(z_usize, ast_call1("zig_len", value.code));
+            } else { zig_fail(member, "expected a struct field or slice length"); }
+        } else {
+            if ty.kind != Z_SLICE { zig_fail(op, "subscript needs a slice"); }
+            value = zig_materialize(c, value);
+            var index *ZigValue = zig_expr(c, zig_get(op, "index"), z_usize);
+            value = zig_value(ty.child, zig_at(op, ast_call2("zig_get", value.code, index.code)));
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+func zig_snapshot(scope *ZigScope) *ZigScope {
+    if scope == nil { return nil; }
+    var saved *ZigScope = zig_scope(zig_snapshot(scope.parent));
+    var keys *u8 = map_keys(scope.bindings);
+    var i i64 = 0;
+    while i < vec_len(keys) {
+        var key *u8 = vec_get(keys, i);
+        map_set(saved.bindings, key, map_get(scope.bindings, key));
+        i = i + 1;
+    }
+    return saved;
+}
+
+struct ZigDefer { node *PNode; scope *ZigScope; }
+
+func zig_cleanup(c *ZigContext, scope *ZigScope) void {
+    var i i64 = vec_len(scope.actions);
+    while i > 0 {
+        i = i - 1;
+        var action *ZigDefer = vec_get(scope.actions, i);
+        var deferred *ZigContext = zig_context(zig_scope(action.scope), c.result, true);
+        deferred.locals = c.locals;
+        zig_stmt(deferred, action.node);
+        zig_emit(c, ast_block(deferred.body));
+    }
+}
+
+func zig_unwind(c *ZigContext) void {
+    var scope *ZigScope = c.scope;
+    while scope != nil {
+        zig_cleanup(c, scope);
+        scope = scope.parent;
+    }
+}
+
+func zig_finish(c *ZigContext, value *ZigValue) void {
+    value = zig_materialize(c, value);
+    zig_unwind(c);
+    zig_emit(c, ast_return(value.code));
+}
+
+func zig_prefix(c *ZigContext, node *PNode, hint *ZigType) *ZigValue {
+    if pnode_is(node, "primary") { return zig_postfix(c, node, hint); }
+    var operand *PNode = zig_get(node, "operand");
+    if pnode_is(node, "negative") && pnode_is(operand, "primary") {
+        var atom *PNode = zig_get(operand, "atom");
+        if pnode_is(atom, "num") && vec_len(zig_get(operand, "suffixes").children) == 0 {
+            return zig_decimal(atom, true);
+        }
+    }
+    var value *ZigValue = zig_prefix(c, operand, nil);
+    if pnode_is(node, "negated") {
+        value = zig_coerce(operand, value, z_bool);
+        if value.known { return zig_const(z_bool, value.number == 0); }
+        return zig_value(z_bool, ast_eq(value.code, ast_int(0)));
+    }
+    if pnode_is(node, "negative") {
+        if !zig_integer(value.ty) || value.ty.lo == 0 { zig_fail(node, "negation requires a signed integer"); }
+        return zig_binary(node, "-", zig_const(value.ty, 0), value);
+    }
+    if c.cleanup || c.result.kind != Z_UNION || value.ty.kind != Z_UNION {
+        zig_fail(node, "try needs an error union and an enclosing error-returning function outside defer");
+    }
+    value = zig_materialize(c, value);
+    var tag *u8 = zig_tmp(c, ast_call2("zig_get", value.code, ast_int(0)));
+    var failure *ZigContext = zig_child(c);
+    zig_finish(failure, zig_value(c.result, ast_call2("zig_result", tag, ast_int(0))));
+    zig_emit(c, ast_if_then(ast_ne(tag, ast_int(0)), ast_block(failure.body)));
+    return zig_value(value.ty.child, ast_call2("zig_get", value.code, ast_int(1)));
+}
+
+// The grammar owns precedence. All six tiers share the same left fold.
+func zig_operations(c *ZigContext, node *PNode, hint *ZigType, tier i64) *ZigValue {
+    if tier == 6 { return zig_prefix(c, node, hint); }
+    var rest *PNode = pnode_get(node, "rest");
+    var count i64 = 0;
+    if rest != nil {
+        if tier == 2 { count = 1; }
+        else { count = vec_len(rest.children); }
+    }
+    var operand_hint *ZigType = hint;
+    if count > 0 { operand_hint = nil; }
+    var value *ZigValue = zig_operations(c, zig_get(node, "first"), operand_hint, tier + 1);
+    var i i64 = 0;
+    while i < count {
+        var item *PNode = rest;
+        if tier != 2 { item = pnode_child(rest, i); }
+        if tier == 3 {
+            value = zig_recovery(c, item, value);
+            i = i + 1;
+            continue;
+        }
+        var op *PNode = zig_get(item, "op");
+        var operand *PNode = zig_get(item, "right");
+        value = zig_materialize(c, value);
+        if tier < 2 {
+            value = zig_coerce(op, value, z_bool);
+            var target *u8 = zig_tmp(c, value.code);
+            var branch *ZigContext = zig_child(c);
+            var right *ZigValue = zig_coerce(operand, zig_operations(branch, operand, z_bool, tier + 1), z_bool);
+            zig_emit(branch, ast_assign(target, right.code));
+            var test *u8 = ast_ne(target, ast_int(0));
+            if tier == 0 { test = ast_eq(target, ast_int(0)); }
+            zig_emit(c, ast_if_then(test, ast_block(branch.body)));
+            value = zig_value(z_bool, target);
+        } else {
+            var right_hint *ZigType = nil;
+            if value.ty.kind == Z_ENUM { right_hint = value.ty; }
+            var right *ZigValue = zig_operations(c, operand, right_hint, tier + 1);
+            value = zig_binary(op, op.text, value, right);
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+func zig_recovery(c *ZigContext, recover *PNode, value *ZigValue) *ZigValue {
+    if value.ty.kind != Z_UNION { zig_fail(recover, "catch requires an error union"); }
+    value = zig_materialize(c, value);
+    var tag *u8 = zig_tmp(c, ast_call2("zig_get", value.code, ast_int(0)));
+    var payload *ZigType = value.ty.child;
+    var out *u8 = zig_tmp(c, ast_call2("zig_get", value.code, ast_int(1)));
+    var branch *ZigContext = zig_child(c);
+    var capture *PNode = pnode_get(recover, "capture");
+    if capture != nil {
+        var name *PNode = zig_get(capture, "errorname");
+        if !streq(name.text, "_") {
+            var host *u8 = zig_fresh();
+            zig_bind(branch.scope, name, z_error, false, host);
+            zig_emit(branch, zig_slot(branch, host, tag));
+        }
+    }
+    var fallback *PNode = zig_get(recover, "fallback");
+    var other *ZigValue = zig_operations(branch, fallback, payload, 4);
+    if other.ty == z_never { zig_emit(branch, ast_expr_stmt(other.code)); }
+    else {
+        other = zig_coerce(fallback, other, payload);
+        zig_emit(branch, ast_assign(out, other.code));
+    }
+    zig_validate_bindings(branch.scope);
+    zig_emit(c, ast_if_then(ast_ne(tag, ast_int(0)), ast_block(branch.body)));
+    return zig_value(payload, out);
+}
+
+func zig_expr(c *ZigContext, node *PNode, expected *ZigType) *ZigValue {
+    var hint *ZigType = expected;
+    if hint != nil && hint.kind == Z_UNION { hint = hint.child; }
+    var value *ZigValue = zig_operations(c, node, hint, 0);
+    return zig_expected(node, value, expected);
+}
+
+struct ZigArm {
+    choice *PNode;
+    result *PNode;
+    branch *ZigContext;
+    value *ZigValue;
+    test *u8;
+}
+
+func zig_switch(c *ZigContext, node *PNode, hint *ZigType) *ZigValue {
+    var pivot_node *PNode = zig_get(node, "pivot");
+    var pivot *ZigValue = zig_materialize(c, zig_expr(c, pivot_node, nil));
+    if !zig_integer(pivot.ty) && pivot.ty.kind != Z_ENUM { zig_fail(pivot_node, "switch needs an integer or enum"); }
+    var arms *u8 = zig_list(zig_get(node, "arms"));
+    var plan *u8 = vec_new(4);
+    var tested *u8 = vec_new(4);
+    var fallback bool = false;
+    var result *ZigType = hint;
+    var i i64 = 0;
+    while i < vec_len(arms) {
+        var item *PNode = vec_get(arms, i);
+        var arm *ZigArm = alloc(40);
+        arm.choice = zig_get(item, "case");
+        arm.result = zig_get(item, "armvalue");
+        arm.branch = zig_child(c);
+        arm.test = nil;
+        if pnode_is(arm.choice, "fallback") {
+            if i != vec_len(arms) - 1 { zig_fail(arm.choice, "else must be the final switch arm"); }
+            fallback = true;
+        } else {
+            var key *ZigValue = nil;
+            if pnode_is(arm.choice, "tag") && pivot.ty.kind == Z_ENUM {
+                key = zig_const(pivot.ty, zig_member(pivot.ty, zig_get(arm.choice, "variantname")));
+            } else if (pnode_is(arm.choice, "negative") || pnode_is(arm.choice, "positive")) && zig_integer(pivot.ty) {
+                key = zig_coerce(arm.choice, zig_signed(arm.choice), pivot.ty);
+            } else { zig_fail(arm.choice, "switch case does not match the pivot type"); }
+            var j i64 = 0;
+            while j < vec_len(tested) {
+                if vec_get(tested, j) == key.number { zig_fail(arm.choice, "duplicate switch case"); }
+                j = j + 1;
+            }
+            vec_push(tested, key.number);
+            arm.test = ast_eq(pivot.code, key.code);
+        }
+        arm.value = zig_expr(arm.branch, arm.result, hint);
+        if result == nil { result = arm.value.ty; }
+        else { result = zig_peer(arm.result, result, arm.value.ty); }
+        vec_push(plan, arm);
+        i = i + 1;
+    }
+    if pivot.ty.kind == Z_ENUM && vec_len(tested) == map_size(pivot.ty.names) {
+        if fallback { zig_fail(node, "exhaustive enum switch has a redundant else"); }
+    } else if !fallback { zig_fail(node, "non-exhaustive switch needs else"); }
+    if result == z_literal { zig_fail(node, "integer switch result needs an explicit type"); }
+    var target *u8 = zig_tmp(c, ast_int(0));
+    var body *u8 = nil;
+    while i > 0 {
+        i = i - 1;
+        var arm *ZigArm = vec_get(plan, i);
+        var out *ZigValue = zig_coerce(arm.result, arm.value, result);
+        zig_emit(arm.branch, ast_assign(target, out.code));
+        var block *u8 = ast_block(arm.branch.body);
+        if body == nil { body = block; }
+        else { body = ast_block1(ast_if(arm.test, block, body)); }
+    }
+    zig_emit(c, body);
+    return zig_value(result, target);
+}
+
+func zig_annotation(node *PNode) *ZigType {
+    var annotation *PNode = pnode_get(node, "annotation");
+    if annotation == nil { return nil; }
+    return zig_type_at(zig_get(annotation, "annotation_type"));
+}
+
+func zig_assign(c *ZigContext, node *PNode) void {
+    var target *PNode = zig_get(node, "target");
+    var rhs *PNode = zig_get(node, "value");
+    var op *PNode = zig_get(node, "op");
+    if streq(target.text, "_") {
+        if !streq(op.text, "=") { zig_fail(op, "discard requires plain assignment"); }
+        var dropped *ZigValue = zig_expr(c, rhs, nil);
+        if dropped.ty.kind == Z_UNION { zig_fail(rhs, "an error union must be handled"); }
+        if !dropped.known { zig_emit(c, ast_expr_stmt(dropped.code)); }
+        return;
+    }
+    var binding *ZigBinding = zig_local(c.scope, target.text);
+    if binding == nil || !binding.mutable { zig_fail(target, "assignment needs a mutable local"); }
+    var lhs *u8 = ast_ident(binding.name);
+    var previous *ZigValue = nil;
+    if !streq(op.text, "=") {
+        binding.used = true;
+        previous = zig_materialize(c, zig_value(binding.ty, lhs));
+    }
+    binding.changed = true;
+    var value *ZigValue = zig_expr(c, rhs, binding.ty);
+    if previous != nil { value = zig_binary(op, str_dup_n(op.text, 1), previous, value); }
+    zig_emit(c, zig_at(node, ast_assign(lhs, value.code)));
+}
+
+func zig_block(c *ZigContext, node *PNode) bool {
+    var statements *PNode = zig_get(node, "statements");
+    var terminal bool = false;
+    var i i64 = 0;
+    while i < vec_len(statements.children) {
+        var statement *PNode = pnode_child(statements, i);
+        if terminal { zig_fail(statement, "unreachable statement"); }
+        terminal = zig_stmt(c, statement);
+        i = i + 1;
+    }
+    if !terminal { zig_cleanup(c, c.scope); }
+    zig_validate_bindings(c.scope);
+    return terminal;
+}
+
+func zig_loop(c *ZigContext, node *PNode) void {
+    var loop *ZigContext = zig_child(c);
+    var condition *ZigValue = zig_expr(loop, zig_get(node, "condition"), z_bool);
+    zig_emit(loop, ast_if_then(ast_eq(condition.code, ast_int(0)), ast_block1(ast_break(nil))));
+    var body *ZigContext = zig_child(loop);
+    var terminal bool = zig_block(body, zig_get(node, "body"));
+    zig_emit(loop, ast_block(body.body));
+    var step *PNode = pnode_get(node, "step");
+    if step != nil {
+        var end *ZigContext = zig_child(c);
+        zig_assign(end, step);
+        if !terminal { zig_emit(loop, ast_block(end.body)); }
+    }
+    zig_emit(c, zig_at(node, ast_while(ast_bool(true), ast_block(loop.body))));
+}
+
+func zig_for(c *ZigContext, node *PNode) void {
+    var sequence *PNode = zig_get(node, "sequence");
+    var value *ZigValue = zig_materialize(c, zig_expr(c, sequence, nil));
+    if value.ty.kind != Z_SLICE { zig_fail(sequence, "for requires a const slice"); }
+    var len *u8 = zig_tmp(c, ast_call1("zig_len", value.code));
+    var index *u8 = zig_tmp(c, ast_int(0));
+    var loop *ZigContext = zig_child(c);
+    var item *PNode = zig_get(node, "item");
+    if !streq(item.text, "_") {
+        var name *u8 = zig_fresh();
+        zig_bind(loop.scope, item, value.ty.child, false, name);
+        zig_emit(loop, zig_slot(loop, name, ast_call2("zig_get", value.code, index)));
+    }
+    var terminal bool = zig_block(loop, zig_get(node, "body"));
+    if !terminal { zig_emit(loop, ast_assign(index, ast_add(index, ast_int(1)))); }
+    zig_emit(c, zig_at(node, ast_while(ast_lt(index, len), ast_block(loop.body))));
+}
+
+func zig_stmt(c *ZigContext, node *PNode) bool {
+    if pnode_is(node, "returning") {
+        if c.cleanup { zig_fail(node, "return is outside the defer subset"); }
+        var value_node *PNode = pnode_get(node, "value");
+        var value *ZigValue = zig_const(z_void, 0);
+        if value_node != nil { value = zig_expr(c, value_node, c.result); }
+        zig_finish(c, zig_coerce(node, value, c.result));
+        return true;
+    }
+    if pnode_is(node, "declaration") {
+        var declared *ZigType = zig_annotation(node);
+        var value *ZigValue = zig_expr(c, zig_get(node, "value"), declared);
+        var name *PNode = zig_get(node, "name");
+        var mutable bool = streq(zig_get(node, "mutability").text, "var");
+        if value.ty == z_void || value.ty == z_never || (mutable && value.ty == z_literal) {
+            zig_fail(name, "local needs a value, and mutable integers need a concrete type");
+        }
+        var host *u8 = zig_fresh();
+        var binding *ZigBinding = zig_bind(c.scope, name, value.ty, mutable, host);
+        if !mutable && value.known { binding.constant = value; }
+        else { zig_emit(c, zig_at(node, zig_slot(c, host, value.code))); }
+    } else if pnode_is(node, "assignment") { zig_assign(c, node); }
+    else if pnode_is(node, "conditional") {
+        var condition *ZigValue = zig_expr(c, zig_get(node, "condition"), z_bool);
+        var yes *ZigContext = zig_child(c);
+        var terminal bool = zig_block(yes, zig_get(node, "yes"));
+        var otherwise *PNode = pnode_get(node, "otherwise");
+        var no *u8 = nil;
+        if otherwise != nil {
+            var branch *ZigContext = zig_child(c);
+            var ends bool = zig_block(branch, zig_get(otherwise, "alternative"));
+            terminal = terminal && ends;
+            no = ast_block(branch.body);
+        } else { terminal = false; }
+        zig_emit(c, zig_at(node, ast_if(ast_ne(condition.code, ast_int(0)), ast_block(yes.body), no)));
+        return terminal;
+    } else if pnode_is(node, "looping") { zig_loop(c, node); }
+    else if pnode_is(node, "iterating") { zig_for(c, node); }
+    else if pnode_is(node, "nested") {
+        var child *ZigContext = zig_child(c);
+        var ends bool = zig_block(child, node);
+        zig_emit(c, zig_at(node, ast_block(child.body)));
+        return ends;
+    } else if pnode_is(node, "deferred") {
+        if c.cleanup { zig_fail(node, "nested defer is outside this subset"); }
+        var action *ZigDefer = alloc(16);
+        action.node = zig_get(node, "action");
+        if pnode_is(action.node, "declaration") { zig_fail(action.node, "defer declarations need a block"); }
+        action.scope = zig_snapshot(c.scope);
+        var validation *ZigContext = zig_context(zig_scope(action.scope), c.result, true);
+        zig_stmt(validation, action.node);
+        vec_push(c.scope.actions, action);
+    } else {
+        var value *ZigValue = zig_expr(c, zig_get(node, "value"), nil);
+        if value.ty != z_void && value.ty != z_never { zig_fail(node, "unused expression value; use _ = to discard"); }
+        if !value.known { zig_emit(c, ast_expr_stmt(value.code)); }
+        if value.ty == z_never {
+            if c.cleanup { zig_fail(node, "exit is outside the defer subset"); }
+            // The public AST has no unreachable terminator at a noreturn call.
+            zig_emit(c, ast_return(ast_int(0)));
+            return true;
+        }
+    }
+    return false;
+}
+
+func zig_catalog(items *PNode) void {
+    var i i64 = 0;
+    while i < vec_len(items.children) {
+        var item *PNode = pnode_child(items, i);
+        var name *PNode = zig_get(item, "name");
+        zig_valid_name(name);
+        if map_get(z_names, name.text) != 0 || map_get(z_types, name.text) != 0 {
+            zig_fail(name, "duplicate top-level declaration");
+        }
+        map_set(z_names, name.text, 1);
+        if pnode_is(item, "import") {
+            var path *PNode = zig_get(item, "path");
+            if !streq(name.text, "std") || !streq(zig_string(path), "std") {
+                zig_fail(path, "only const std = @import(\"std\") is supported");
+            }
+            z_std = 1;
+        } else if pnode_is(item, "structure") || pnode_is(item, "enumeration") {
+            var kind i64 = Z_STRUCT;
+            if pnode_is(item, "enumeration") { kind = Z_ENUM; }
+            var ty *ZigType = zig_type(kind, 0, 0);
+            ty.fields = vec_new(4);
+            ty.names = map_new();
+            map_set(z_types, name.text, ty);
+        }
+        i = i + 1;
+    }
+}
+
+func zig_members(ty *ZigType, entries *u8) void {
+    var i i64 = 0;
+    while i < vec_len(entries) {
+        var entry *PNode = vec_get(entries, i);
+        var name *PNode = entry;
+        if ty.kind == Z_STRUCT { name = zig_get(entry, "name"); }
+        zig_valid_name(name);
+        if map_get(ty.names, name.text) != 0 { zig_fail(name, "duplicate field or tag"); }
+        map_set(ty.names, name.text, i + 1);
+        if ty.kind == Z_STRUCT {
+            var field *PNode = zig_get(entry, "fieldtype");
+            var field_type *ZigType = zig_type_at(field);
+            if field_type.kind != Z_INT && field_type.kind != Z_BOOL && field_type.kind != Z_ENUM {
+                zig_fail(field, "struct fields must be integers, bool or enums");
+            }
+            vec_push(ty.fields, field_type);
+        }
+        i = i + 1;
+    }
+}
+
+func zig_signature(item *PNode, name *PNode) void {
+    var signature *ZigFunction = alloc(32);
+    signature.host = zig_fresh();
+    signature.params = zig_list(pnode_get(item, "parameters"));
+    signature.types = vec_new(4);
+    signature.ty = zig_type_at(zig_get(item, "result"));
+    var i i64 = 0;
+    while i < vec_len(signature.params) {
+        var param *PNode = vec_get(signature.params, i);
+        var field *PNode = zig_get(param, "fieldtype");
+        var ty *ZigType = zig_type_at(field);
+        if ty == z_void { zig_fail(field, "void parameters are outside this subset"); }
+        vec_push(signature.types, ty);
+        i = i + 1;
+    }
+    if streq(name.text, "main") {
+        if pnode_get(item, "access") == nil || vec_len(signature.params) != 0 ||
+           (signature.ty != z_void && (signature.ty.kind != Z_UNION || signature.ty.child != z_void)) {
+            zig_fail(item, "entry must be pub fn main() void or pub fn main() !void");
+        }
+    }
+    map_set(z_functions, name.text, signature);
+}
+
+func zig_elaborate(items *PNode) void {
+    var i i64 = 0;
+    while i < vec_len(items.children) {
+        var item *PNode = pnode_child(items, i);
+        var name *PNode = zig_get(item, "name");
+        if pnode_is(item, "structure") {
+            zig_members(map_get(z_types, name.text), zig_list(pnode_get(item, "entries")));
+        } else if pnode_is(item, "enumeration") {
+            zig_members(map_get(z_types, name.text), zig_list(zig_get(item, "variants")));
+        } else if pnode_is(item, "function") {
+            zig_signature(item, name);
+        } else if pnode_is(item, "constant") {
+            var literal *PNode = zig_get(item, "value");
+            var ty *ZigType = zig_annotation(item);
+            if ty != nil && !zig_integer(ty) { zig_fail(item, "file constants must be integers"); }
+            map_set(z_globals, name.text, zig_expected(literal, zig_signed(literal), ty));
+        }
+        i = i + 1;
+    }
+}
+
+func zig_function(node *PNode) *u8 {
+    var name *PNode = zig_get(node, "name");
+    var signature *ZigFunction = map_get(z_functions, name.text);
+    var c *ZigContext = zig_context(zig_scope(nil), signature.ty, false);
+    var params *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(signature.params) {
+        var parameter *PNode = vec_get(signature.params, i);
+        var source *PNode = zig_get(parameter, "name");
+        var host *u8 = zig_fresh();
+        if !streq(source.text, "_") { zig_bind(c.scope, source, vec_get(signature.types, i), false, host); }
+        ast_push(params, ast_param(host, ast_type_i64()));
+        i = i + 1;
+    }
+    if !zig_block(c, zig_get(node, "body")) {
+        if signature.ty != z_void && (signature.ty.kind != Z_UNION || signature.ty.child != z_void) {
+            zig_fail(node, "function can fall through without a return value");
+        }
+        var value *ZigValue = zig_coerce(node, zig_const(z_void, 0), signature.ty);
+        zig_emit(c, ast_return(value.code));
+    }
+    return zig_at(node, ast_func(signature.host, params, ast_type_i64(), zig_body(c)));
+}
+
+func zig_error_names() *u8 {
+    var args *u8 = ast_vec();
+    ast_push(args, ast_param("tag", ast_type_i64()));
+    var body *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(z_errors) {
+        var test *u8 = ast_eq(ast_ident("tag"), ast_int(i + 1));
+        var value *u8 = ast_string(vec_get(z_errors, i));
+        ast_push(body, ast_if_then(test, ast_block1(ast_return(value))));
+        i = i + 1;
+    }
+    ast_push(body, ast_return(ast_string("")));
+    return ast_func("zig_guest_error_name", args, ast_type_str(), ast_block(body));
+}
+
+func zig_entry(signature *ZigFunction) *u8 {
+    var c *ZigContext = zig_context(nil, z_void, false);
+    var call *u8 = ast_call0(signature.host);
+    var status *u8 = ast_int(0);
+    if signature.ty.kind == Z_UNION {
+        var tag *u8 = zig_tmp(c, ast_call2("zig_get", call, ast_int(0)));
+        var failure *u8 = ast_vec();
+        ast_push(failure, ast_expr_stmt(ast_call1("zig_print_text", ast_string("error: "))));
+        ast_push(failure, ast_expr_stmt(ast_call1("zig_print_text", ast_call1("zig_guest_error_name", tag))));
+        ast_push(failure, ast_expr_stmt(ast_call1("zig_print_text", ast_string("\n"))));
+        ast_push(failure, ast_expr_stmt(ast_call0("zig_release")));
+        ast_push(failure, ast_return(ast_int(1)));
+        zig_emit(c, ast_if_then(ast_ne(tag, ast_int(0)), ast_block(failure)));
+    } else { zig_emit(c, ast_expr_stmt(call)); }
+    zig_emit(c, ast_expr_stmt(ast_call0("zig_release")));
+    zig_emit(c, ast_return(status));
+    return ast_func("main", ast_vec(), ast_type_i64(), zig_body(c));
+}
+
+reader zig(text *u8) *u8 {
+    zig_source = text;
+    zig_reset();
+    var tokens *Tokenizer = zig_tokens(text);
+    var tree *PNode = parse_zz_file(tokens);
+    var complete bool = false;
+    if tree != nil { complete = tok_expect_end(tokens); }
+    if !complete {
+        var expected *u8 = tok_error_expected(tokens);
+        if expected == nil { expected = "supported Zig declaration"; }
+        zig_fail_at(tok_error_offset(tokens), tok_error_end_offset(tokens), str_concat("expected ", expected));
+        return nil;
+    }
+    var items *PNode = zig_get(tree, "items");
+    zig_catalog(items);
+    zig_elaborate(items);
+    var entry *ZigFunction = map_get(z_functions, "main");
+    if entry == nil { zig_fail_at(strlen(text), strlen(text), "missing pub fn main"); }
+    var decls *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(items.children) {
+        var node *PNode = pnode_child(items, i);
+        if pnode_is(node, "function") { ast_push(decls, zig_function(node)); }
+        i = i + 1;
+    }
+    ast_push(decls, zig_error_names());
+    ast_push(decls, zig_entry(entry));
+    return ast_program(decls);
+}
