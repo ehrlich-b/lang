@@ -2,6 +2,7 @@
 """Compile YAML cases to native executables and check their output or refusal."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter
 from decimal import Decimal
 import json
@@ -18,6 +19,15 @@ CRASH = re.compile(
     rb"llvm error|broken (?:module|function)|verification failed|"
     rb"PLEASE submit a bug report|Assertion .* failed|\baborted\b",
     re.IGNORECASE,
+)
+# Use the renderer's pinned Unicode widths on every Python version.
+WIDTH_TABLE = Path(__file__).resolve().parents[3] / "std/reader_diagnostic_width.lang"
+WIDE_RANGES = tuple(
+    (int(first), int(last or first))
+    for first, last in re.findall(
+        rb"if value (?:==|>=) (\d+)(?: && value <= (\d+))? \{ return 2; \}",
+        WIDTH_TABLE.read_bytes(),
+    )
 )
 
 
@@ -73,6 +83,18 @@ def crashed(result):
     )
 
 
+def display_column(prefix):
+    column = 0
+    for char in prefix.decode("utf-8", errors="surrogateescape"):
+        if char == "\t":
+            column += 8 - column % 8
+        elif not "\udc80" <= char <= "\udcbf":
+            value = ord(char)
+            index = bisect_right(WIDE_RANGES, (value, 0x10FFFF)) - 1
+            column += 2 if index >= 0 and value <= WIDE_RANGES[index][1] else 1
+    return column
+
+
 def located(source, result):
     diagnostic = re.compile(
         rb"^" + re.escape(os.fsencode(source)) + rb":([1-9]\d*):([1-9]\d*): \S"
@@ -81,15 +103,20 @@ def located(source, result):
     source_lines = source.read_bytes().split(b"\n")
     for header, snippet, caret in zip(lines, lines[1:], lines[2:]):
         match = diagnostic.match(header)
-        if match:
-            line, column = map(int, match.groups())
-            if (
-                line <= len(source_lines)
-                and snippet == source_lines[line - 1].removesuffix(b"\r")
-                and column <= len(source_lines[line - 1]) + 1
-                and re.fullmatch(rb"[ \t]*\^+", caret)
-            ):
-                return True
+        marker = re.fullmatch(rb"([ \t]*)\^+", caret)
+        if not match or not marker:
+            continue
+        line, column = map(int, match.groups())
+        if line > len(source_lines):
+            continue
+        source_line = source_lines[line - 1]
+        offset = column - 1
+        if offset > len(source_line) or snippet != source_line.removesuffix(b"\r"):
+            continue
+        if offset < len(source_line) and 0x80 <= source_line[offset] <= 0xBF:
+            continue
+        if len(marker[1].expandtabs(8)) == display_column(snippet[:offset]):
+            return True
     return False
 
 
