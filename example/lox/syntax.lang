@@ -1,0 +1,210 @@
+var LOX_MAX_DIAGNOSTICS i64 = 64;
+
+func lx_diagnostic(text *u8, start i64, end i64, message *u8) void {
+    var buf *StringBuilder = sb_new();
+    sb_str(buf, "Error at ");
+    if start == strlen(text) { sb_str(buf, "end"); }
+    else {
+        var stop i64 = start;
+        while stop < end && text[stop] != 10 && text[stop] != 13 { stop = stop + 1; }
+        sb_char(buf, 39);
+        sb_str(buf, str_dup_n(text + start, stop - start));
+        sb_char(buf, 39);
+    }
+    sb_str(buf, ": ");
+    sb_str(buf, message);
+    reader_error("reader-syntax-snippet", sb_finish(buf), "lox", text, start, end);
+}
+
+// Use the generated grammar for valid declarations and expressions. When a
+// declaration fails, follow its delimiters closely enough to resume at the
+// same statement boundaries as clox, even when a delimiter was never consumed.
+struct LoxRecovery {
+    tokens *Tokenizer; panic bool; previous_semi bool; errors i64;
+}
+func lx_recovery(tokens *Tokenizer) *LoxRecovery {
+    var r *LoxRecovery = alloc(32);
+    r.tokens = tokens; r.panic = false; r.previous_semi = false; r.errors = 0;
+    return r;
+}
+func lx_at(t *Tokenizer, spelling *u8) bool {
+    return str_eq_n(tok_text_ptr(t), tok_text_len(t), spelling, strlen(spelling));
+}
+func lx_advance(r *LoxRecovery) void {
+    r.previous_semi = lx_at(r.tokens, ";");
+    tok_next(r.tokens);
+}
+func lx_match(r *LoxRecovery, spelling *u8) bool {
+    if !lx_at(r.tokens, spelling) { return false; }
+    lx_advance(r);
+    return true;
+}
+func lx_expected(r *LoxRecovery, message *u8) void {
+    if r.panic || r.errors >= LOX_MAX_DIAGNOSTICS { return; }
+    r.panic = true;
+    r.errors = r.errors + 1;
+    var t *Tokenizer = r.tokens;
+    lx_diagnostic(t.input, tok_start_offset(t), tok_end_offset(t), message);
+}
+func lx_consume(r *LoxRecovery, spelling *u8, message *u8) void {
+    if !lx_match(r, spelling) { lx_expected(r, message); }
+}
+func lx_identifier(r *LoxRecovery, message *u8) void {
+    if tok_kind(r.tokens) == TOK_IDENT { lx_advance(r); }
+    else { lx_expected(r, message); }
+}
+func lx_decl_keyword(word *u8) bool {
+    return streq(word, "class") || streq(word, "fun") || streq(word, "var") ||
+        streq(word, "for") || streq(word, "if") || streq(word, "while") ||
+        streq(word, "print") || streq(word, "return");
+}
+func lx_synchronize(r *LoxRecovery) void {
+    r.panic = false;
+    while !tok_eof(r.tokens) && !r.previous_semi && !lx_decl_keyword(tok_text(r.tokens)) {
+        lx_advance(r);
+    }
+}
+func lx_seek(t *Tokenizer, offset i64) void {
+    var low i64 = 0;
+    var high i64 = t.stream_count;
+    while low < high {
+        var mid i64 = (low + high) / 2;
+        var start i64 = vec_get(t.stream, mid * 4 + 1);
+        if start < offset { low = mid + 1; }
+        else { high = mid; }
+    }
+    tok_reset(t, low);
+}
+func lx_clear_expectations(t *Tokenizer) void {
+    t.error_pos = -1; t.error_end = -1; t.error_expected_len = 0;
+    *t.error_expected = 0;
+}
+func lx_syntax(r *LoxRecovery) void {
+    var t *Tokenizer = r.tokens;
+    var start i64 = tok_error_offset(t);
+    var expected *u8 = tok_error_expected(t);
+    if start >= tok_start_offset(t) { lx_seek(t, start); }
+    var mark i64 = tok_mark(t);
+    var prior *u8 = "";
+    var earlier *u8 = "";
+    if mark > 0 { tok_reset(t, mark - 1); prior = tok_text(t); }
+    if mark > 1 { tok_reset(t, mark - 2); earlier = tok_text(t); }
+    tok_reset(t, mark);
+    var message *u8 = "Expect expression.";
+    if streq(expected, "symbol") {
+        message = "Expect identifier.";
+        if streq(prior, ".") {
+            message = "Expect property name after '.'.";
+            if streq(earlier, "super") { message = "Expect superclass method name."; }
+        } else if streq(prior, "var") { message = "Expect variable name."; }
+        else if streq(prior, "class") { message = "Expect class name."; }
+        else if streq(prior, "<") { message = "Expect superclass name."; }
+    } else if streq(expected, "'.'") && streq(prior, "super") {
+        message = "Expect '.' after 'super'.";
+    } else if streq(expected, "'{'") {
+        message = "Expect '{' before class body.";
+    } else if tok_expected_has(t, "';'", 3) != 0 {
+        message = "Expect ';' after expression.";
+    }
+    lx_expected(r, message);
+}
+func lx_recover_expression(r *LoxRecovery) void {
+    var value *PNode = parse_lx_assignment(r.tokens);
+    if value == nil {
+        lx_expected(r, "Expect expression.");
+        lx_advance(r);
+    } else {
+        r.previous_semi = false;
+    }
+}
+func lx_recover_for(r *LoxRecovery) void {
+    lx_consume(r, "(", "Expect '(' after 'for'.");
+    if !lx_match(r, ";") {
+        if lx_match(r, "var") {
+            lx_identifier(r, "Expect variable name.");
+            if lx_match(r, "=") { lx_recover_expression(r); }
+            lx_consume(r, ";", "Expect ';' after variable declaration.");
+        } else {
+            lx_recover_expression(r);
+            lx_consume(r, ";", "Expect ';' after expression.");
+        }
+    }
+    if !lx_match(r, ";") {
+        lx_recover_expression(r);
+        lx_consume(r, ";", "Expect ';' after loop condition.");
+    }
+    if !lx_match(r, ")") {
+        lx_recover_expression(r);
+        lx_consume(r, ")", "Expect ')' after for clauses.");
+    }
+    var body *PNode = parse_lx_stmt(r.tokens);
+    if body != nil { r.previous_semi = r.tokens.input[body.end - 1] == ';'; }
+    else {
+        lx_recover_expression(r);
+        lx_consume(r, ";", "Expect ';' after expression.");
+    }
+}
+func lx_recover_signature(r *LoxRecovery, name_error *u8) void {
+    lx_identifier(r, name_error);
+    lx_consume(r, "(", "Expect '(' after function name.");
+    if !lx_at(r.tokens, ")") {
+        lx_identifier(r, "Expect parameter name.");
+        while lx_match(r, ",") { lx_identifier(r, "Expect parameter name."); }
+    }
+    lx_consume(r, ")", "Expect ')' after parameters.");
+    lx_consume(r, "{", "Expect '{' before function body.");
+    lx_recover_block(r);
+}
+func lx_recover_class(r *LoxRecovery) void {
+    lx_identifier(r, "Expect class name.");
+    if lx_match(r, "<") { lx_identifier(r, "Expect superclass name."); }
+    lx_consume(r, "{", "Expect '{' before class body.");
+    if r.panic { return; }
+    while !tok_eof(r.tokens) && !lx_at(r.tokens, "}") && r.errors < LOX_MAX_DIAGNOSTICS {
+        lx_recover_signature(r, "Expect method name.");
+    }
+    lx_consume(r, "}", "Expect '}' after class body.");
+}
+func lx_recover_decl(r *LoxRecovery) void {
+    var t *Tokenizer = r.tokens;
+    var start i64 = tok_mark(t);
+    // The optional else branch can rewind after reaching its invalid body.
+    // Keep that deeper failure when the preceding if left the else behind.
+    if lx_at(t, "else") && tok_error_offset(t) > tok_start_offset(t) {
+        lx_syntax(r);
+        r.previous_semi = false;
+        lx_synchronize(r);
+        return;
+    }
+    lx_clear_expectations(t);
+    var node *PNode = parse_lx_decl(t);
+    if node != nil {
+        r.previous_semi = t.input[node.end - 1] == ';';
+    } else if lx_match(r, "fun") {
+        lx_recover_signature(r, "Expect function name.");
+    } else if lx_match(r, "class") {
+        lx_recover_class(r);
+    } else if lx_match(r, "{") {
+        lx_recover_block(r);
+    } else if lx_match(r, "for") {
+        lx_recover_for(r);
+    } else {
+        lx_syntax(r);
+        // The prefix can fail right at this token. Consume it before trying
+        // another declaration, even when it could begin one.
+        if tok_mark(t) == start { lx_advance(r); }
+        else { r.previous_semi = false; }
+    }
+    if r.panic { lx_synchronize(r); }
+}
+func lx_recover_block(r *LoxRecovery) void {
+    while !tok_eof(r.tokens) && !lx_at(r.tokens, "}") && r.errors < LOX_MAX_DIAGNOSTICS {
+        lx_recover_decl(r);
+    }
+    lx_consume(r, "}", "Expect '}' after block.");
+}
+func lx_recover_input(tokens *Tokenizer) void {
+    var r *LoxRecovery = lx_recovery(tokens);
+    while !tok_eof(tokens) && r.errors < LOX_MAX_DIAGNOSTICS { lx_recover_decl(r); }
+    if r.errors == 0 { lx_expected(r, "Expect expression."); }
+}

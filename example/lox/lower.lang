@@ -1,8 +1,13 @@
 // Resolve names against lexical scopes while emitting explicit runtime frames.
-struct LoxLocal { name *u8; depth i64; initializing bool; next *LoxLocal; }
+// Track clox's per-function resource limits alongside native lowering. The
+// byte count models instruction widths only.
+var LOX_BYTE_SLOTS i64 = 256;
+var LOX_MAX_JUMP i64 = 65535;
+struct LoxChunk { outer *LoxChunk; captures *u8; locals i64; constants i64; bytes i64; }
+struct LoxLocal { name *u8; depth i64; initializing bool; next *LoxLocal; owner *LoxChunk; }
 struct LoxLower {
     text *u8; locals *LoxLocal; depth i64; function_kind i64; class_kind i64;
-    functions *u8; unique i64; failed bool;
+    functions *u8; unique i64; failed bool; errors i64; tokens *Tokenizer; chunk *LoxChunk;
 }
 // Assignable expressions retain their binding or receiver until '=' is known.
 struct LoxExpr { code *u8; name *PNode; distance i64; object *u8; }
@@ -17,56 +22,47 @@ func lx_fresh(p *LoxLower, prefix *u8) *u8 {
 func lx_site(node *PNode) *u8 { return ast_int(node.start); }
 func lx_repeated(node *PNode, name *u8) *u8 { return pnode_require(node, name).children; }
 
-func lx_diagnostic(text *u8, start i64, end i64, message *u8) void {
-    var buf *StringBuilder = sb_new();
-    sb_str(buf, "Error at ");
-    if start == strlen(text) { sb_str(buf, "end"); }
-    else {
-        var stop i64 = start;
-        while stop < end && text[stop] != 10 && text[stop] != 13 { stop = stop + 1; }
-        sb_char(buf, 39);
-        sb_str(buf, str_dup_n(text + start, stop - start));
-        sb_char(buf, 39);
-    }
-    sb_str(buf, ": ");
-    sb_str(buf, message);
-    reader_error("reader-syntax-snippet", sb_finish(buf), "lox", text, start, end);
-}
 func lx_fail(p *LoxLower, node *PNode, message *u8) void {
-    p.failed = true;
+    if p.failed || p.errors >= LOX_MAX_DIAGNOSTICS { return; }
+    p.failed = true; p.errors = p.errors + 1;
     lx_diagnostic(p.text, node.start, node.end, message);
 }
-func lx_syntax(tokens *Tokenizer, text *u8) void {
-    var start i64 = tok_error_offset(tokens);
-    var end i64 = tok_error_end_offset(tokens);
-    if start < 0 { start = tok_start_offset(tokens); end = tok_end_offset(tokens); }
-    var expected *u8 = tok_error_expected(tokens);
-    var prior *u8 = "";
-    var earlier *u8 = "";
-    tok_reset(tokens, 0);
-    while !tok_eof(tokens) && tok_start_offset(tokens) < start {
-        earlier = prior;
-        prior = tok_text(tokens);
-        tok_next(tokens);
+func lx_chunk(outer *LoxChunk, reserved i64) *LoxChunk {
+    var chunk *LoxChunk = alloc(40);
+    chunk.outer = outer; chunk.captures = vec_new(8); chunk.locals = reserved;
+    chunk.constants = 0; chunk.bytes = 0;
+    return chunk;
+}
+func lx_bytes(p *LoxLower, count i64) void { p.chunk.bytes = p.chunk.bytes + count; }
+func lx_constant(p *LoxLower, name *PNode) void {
+    if p.chunk.constants >= LOX_BYTE_SLOTS { lx_fail(p, name, "Too many constants in one chunk."); }
+    p.chunk.constants = p.chunk.constants + 1;
+}
+func lx_final_token(p *LoxLower, node *PNode) *PNode {
+    var t *Tokenizer = p.tokens;
+    lx_seek(t, node.end);
+    tok_reset(t, tok_mark(t) - 1);
+    return pnode_atom_span(0, nil, tok_start_offset(t), tok_end_offset(t));
+}
+func lx_jump(p *LoxLower, start i64, end *PNode, message *u8) void {
+    if p.chunk.bytes - start > LOX_MAX_JUMP { lx_fail(p, lx_final_token(p, end), message); }
+}
+func lx_back_edge(p *LoxLower, start i64, end *PNode) void {
+    lx_bytes(p, 3);
+    lx_jump(p, start, end, "Loop body too large.");
+}
+func lx_capture(p *LoxLower, chunk *LoxChunk, local *LoxLocal, site *PNode) void {
+    if chunk == local.owner { return; }
+    var captures *u8 = chunk.captures;
+    var i i64 = 0;
+    while i < vec_len(captures) {
+        if vec_get(captures, i) == local { return; }
+        i = i + 1;
     }
-    var message *u8 = str_concat("Expected ", str_concat(expected, "."));
-    if streq(expected, "symbol") {
-        if streq(prior, ".") {
-            message = "Expect property name after '.'.";
-            if streq(earlier, "super") { message = "Expect superclass method name."; }
-        } else if streq(prior, "var") { message = "Expect variable name."; }
-        else if streq(prior, "fun") { message = "Expect function name."; }
-        else if streq(prior, "class") { message = "Expect class name."; }
-        else if streq(prior, "<") { message = "Expect superclass name."; }
-    } else if streq(expected, "'.'") && streq(prior, "super") {
-        message = "Expect '.' after 'super'.";
-    } else if streq(expected, "'{'") {
-        message = "Expect '{' before function or class body.";
-    } else if streq(expected, "end of input") || str_starts_with(expected, "'!' or '-' or number") ||
-               str_starts_with(expected, "'{' or 'if'") {
-        message = "Expect expression.";
-    }
-    lx_diagnostic(text, start, end, message);
+    // Carry the binding through every intervening closure.
+    lx_capture(p, chunk.outer, local, site);
+    if i == LOX_BYTE_SLOTS { lx_fail(p, site, "Too many closure variables in function."); }
+    else { vec_push(captures, local); }
 }
 func lx_declare(p *LoxLower, name *PNode) *LoxLocal {
     if p.depth == 0 { return nil; }
@@ -78,7 +74,13 @@ func lx_declare(p *LoxLower, name *PNode) *LoxLocal {
         }
         prior = prior.next;
     }
-    var local *LoxLocal = alloc(32);
+    if p.chunk.locals == LOX_BYTE_SLOTS {
+        lx_fail(p, name, "Too many local variables in function.");
+        return nil;
+    }
+    p.chunk.locals = p.chunk.locals + 1;
+    var local *LoxLocal = alloc(40);
+    local.owner = p.chunk;
     local.name = name.text; local.depth = p.depth;
     local.initializing = false; local.next = p.locals; p.locals = local;
     return local;
@@ -88,13 +90,16 @@ func lx_distance(p *LoxLower, name *PNode) i64 {
     while local != nil {
         if streq(local.name, name.text) {
             if local.initializing { lx_fail(p, name, "Can't read local variable in its own initializer."); }
+            lx_capture(p, p.chunk, local, name);
             return p.depth - local.depth;
         }
         local = local.next;
     }
+    lx_constant(p, name);
     return -1;
 }
 func lx_load(p *LoxLower, name *PNode) *u8 {
+    lx_bytes(p, 2);
     return ast_call3("lox_get", ast_int(lx_distance(p, name)), ast_string(name.text), lx_site(name));
 }
 func lx_enter(p *LoxLower, body *u8) void {
@@ -102,7 +107,11 @@ func lx_enter(p *LoxLower, body *u8) void {
     ast_push(body, ast_expr_stmt(ast_call0("lox_begin")));
 }
 func lx_leave(p *LoxLower, body *u8) void {
-    while p.locals != nil && p.locals.depth == p.depth { p.locals = p.locals.next; }
+    while p.locals != nil && p.locals.depth == p.depth {
+        p.locals = p.locals.next;
+        p.chunk.locals = p.chunk.locals - 1;
+        lx_bytes(p, 1);
+    }
     p.depth = p.depth - 1;
     ast_push(body, ast_expr_stmt(ast_call0("lox_end")));
 }
@@ -122,14 +131,18 @@ func lx_read(e *LoxExpr) *u8 {
 }
 func lx_primary_code(p *LoxLower, node *PNode) *LoxExpr {
     var branch *u8 = pnode_branch(node);
-    if streq(branch, "number_value") { return lx_value(ast_call1("lox_number", ast_string(node.text))); }
+    if streq(branch, "number_value") {
+        lx_constant(p, node); lx_bytes(p, 2);
+        return lx_value(ast_call1("lox_number", ast_string(node.text)));
+    }
     if streq(branch, "string_value") {
+        lx_constant(p, node); lx_bytes(p, 2);
         var text *u8 = node.text;
         return lx_value(ast_call1("lox_string", ast_string(str_dup_n(text + 1, strlen(text) - 2))));
     }
-    if streq(branch, "truth") { return lx_value(ast_call1("lox_bool", ast_int(1))); }
-    if streq(branch, "falsehood") { return lx_value(ast_call1("lox_bool", ast_int(0))); }
-    if streq(branch, "null_value") { return lx_value(ast_call0("lox_nil")); }
+    if streq(branch, "truth") { lx_bytes(p, 1); return lx_value(ast_call1("lox_bool", ast_int(1))); }
+    if streq(branch, "falsehood") { lx_bytes(p, 1); return lx_value(ast_call1("lox_bool", ast_int(0))); }
+    if streq(branch, "null_value") { lx_bytes(p, 1); return lx_value(ast_call0("lox_nil")); }
     if streq(branch, "group") { return lx_value(lx_expr(p, pnode_require(node, "value"))); }
     if streq(branch, "receiver") {
         if p.class_kind == 0 { lx_fail(p, node, "Can't use 'this' outside of a class."); }
@@ -141,16 +154,20 @@ func lx_primary_code(p *LoxLower, node *PNode) *LoxExpr {
         else if p.class_kind == 1 { lx_fail(p, keyword, "Can't use 'super' in a class with no superclass."); }
         var receiver *PNode = pnode_atom_span(PNODE_SYMBOL, "this", keyword.start, keyword.end);
         var name *PNode = pnode_require(node, "name");
+        lx_constant(p, name); lx_bytes(p, 2);
         return lx_value(ast_call4("lox_super", lx_load(p, keyword), lx_load(p, receiver),
                                  ast_string(name.text), lx_site(name)));
     }
     var value *LoxExpr = lx_value(nil);
     value.name = node;
     value.distance = lx_distance(p, node);
+    lx_bytes(p, 2);
     return value;
 }
 func lx_postfix_code(p *LoxLower, node *PNode) *LoxExpr {
-    var value *LoxExpr = lx_primary_code(p, pnode_require(node, "primary"));
+    var primary *PNode = pnode_require(node, "primary");
+    var value *LoxExpr = lx_primary_code(p, primary);
+    var method bool = pnode_is(primary, "superclass");
     var suffixes *u8 = lx_repeated(node, "suffixes");
     var i i64 = 0;
     while i < vec_len(suffixes) && !p.failed {
@@ -160,8 +177,13 @@ func lx_postfix_code(p *LoxLower, node *PNode) *LoxExpr {
             value = lx_value(nil);
             value.name = pnode_require(suffix, "name");
             value.object = receiver;
+            lx_constant(p, value.name); lx_bytes(p, 2);
+            method = true;
         } else {
             value = lx_value(lx_call_code(p, suffix, receiver));
+            // clox folds the preceding property access into the invocation.
+            if method { lx_bytes(p, 1); } else { lx_bytes(p, 2); }
+            method = false;
         }
         i = i + 1;
     }
@@ -213,6 +235,7 @@ func lx_precedence(p *LoxLower, node *PNode) *LoxExpr {
     if pnode_is(node, "prefix") {
         var op *PNode = pnode_require(node, "op");
         var rhs *u8 = lx_read(lx_precedence(p, pnode_require(node, "rhs")));
+        lx_bytes(p, 1);
         if streq(op.text, "!") { return lx_value(ast_call1("lox_not", rhs)); }
         return lx_value(ast_call2("lox_negate", rhs, lx_site(op)));
     }
@@ -224,8 +247,11 @@ func lx_precedence(p *LoxLower, node *PNode) *LoxExpr {
         var op *PNode = pnode_require(item, "op");
         var rhs *u8 = lx_read(lx_precedence(p, pnode_require(item, "rhs")));
         if streq(op.text, "or") || streq(op.text, "and") {
+            if streq(op.text, "or") { lx_bytes(p, 7); } else { lx_bytes(p, 4); }
             value = lx_value(lx_logical(p, op, lx_read(value), rhs));
         } else {
+            lx_bytes(p, 1);
+            if streq(op.text, "!=") || streq(op.text, "<=") || streq(op.text, ">=") { lx_bytes(p, 1); }
             value = lx_value(ast_call4("lox_binary", ast_string(op.text), lx_read(value), rhs, lx_site(op)));
         }
         i = i + 1;
@@ -261,6 +287,10 @@ func lx_parameter(p *LoxLower, body *u8, name *PNode, index i64) void {
 func lx_function(p *LoxLower, node *PNode, kind i64) *u8 {
     var locals *LoxLocal = p.locals;
     var previous i64 = p.function_kind;
+    var reserved i64 = 1;
+    if kind != 1 { reserved = 0; }
+    var chunk *LoxChunk = lx_chunk(p.chunk, reserved);
+    p.chunk = chunk;
     p.function_kind = kind;
     p.depth = p.depth + 1;
     var name *PNode = pnode_require(node, "name");
@@ -281,53 +311,80 @@ func lx_function(p *LoxLower, node *PNode, kind i64) *u8 {
     lx_decls(p, body, pnode_require(node, "body"));
     ast_push(body, ast_return(ast_call0("lox_nil")));
     p.locals = locals; p.depth = p.depth - 1; p.function_kind = previous;
+    p.chunk = chunk.outer;
+    lx_constant(p, pnode_require(pnode_require(node, "body"), "close"));
+    lx_bytes(p, 2 + 2 * vec_len(chunk.captures));
     var symbol *u8 = lx_fresh(p, "lox_guest_");
     ast_push(p.functions, ast_func(symbol, ast_vec(), ast_type_i64(), ast_block(body)));
     return ast_call3("lox_function", ast_addr(ast_ident(symbol)), ast_int(count), ast_string(name.text));
 }
 func lx_class_code(p *LoxLower, node *PNode, body *u8) void {
     var name *PNode = pnode_require(node, "name");
+    lx_constant(p, name); lx_bytes(p, 2);
     lx_declare(p, name);
+    if p.depth == 0 { lx_bytes(p, 2); }
     var previous i64 = p.class_kind;
-    p.class_kind = 1;
     var base *PNode = pnode_get(node, "base");
     var superclass *u8 = ast_int(0);
     var site *PNode = name;
     if base != nil {
-        p.class_kind = 2;
         var parent *PNode = pnode_require(base, "name");
         if streq(name.text, parent.text) { lx_fail(p, parent, "A class can't inherit from itself."); return; }
         superclass = lx_load(p, parent);
         site = parent;
     }
+    p.class_kind = 1;
     var class_id *u8 = lx_fresh(p, "lox_class_");
     ast_push(body, ast_var(class_id, ast_type_i64(), ast_call3("lox_class", ast_string(name.text), superclass, lx_site(site))));
     ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text), ast_ident(class_id))));
     if base != nil {
+        p.class_kind = 2;
         lx_enter(p, body);
-        lx_declare(p, pnode_atom_span(PNODE_SYMBOL, "super", base.start, base.end));
+        lx_declare(p, pnode_atom_span(PNODE_SYMBOL, "super", site.start, site.end));
+        lx_distance(p, name); lx_bytes(p, 3);
         ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string("super"),
                                               ast_call1("lox_superclass", ast_ident(class_id)))));
     }
+    lx_distance(p, name); lx_bytes(p, 2);
     var methods *u8 = lx_repeated(node, "methods");
     var i i64 = 0;
     while i < vec_len(methods) && !p.failed {
         var method *PNode = vec_get(methods, i);
         var method_name *PNode = pnode_require(method, "name");
+        lx_constant(p, method_name);
         var kind i64 = 2;
         if streq(method_name.text, "init") { kind = 3; }
         ast_push(body, ast_expr_stmt(ast_call2("lox_method", ast_ident(class_id), lx_function(p, method, kind))));
+        lx_bytes(p, 2);
         i = i + 1;
     }
+    lx_bytes(p, 1);
     if base != nil { lx_leave(p, body); }
     p.class_kind = previous;
 }
 func lx_decls(p *LoxLower, body *u8, node *PNode) void {
+    if p.failed { return; }
     var items *u8 = lx_repeated(node, "items");
+    var close *PNode = pnode_get(node, "close");
+    var next_offset i64 = 0;
     var i i64 = 0;
-    while i < vec_len(items) && !p.failed {
+    while i < vec_len(items) && p.errors < LOX_MAX_DIAGNOSTICS {
         var item *PNode = vec_get(items, i);
-        lx_stmt(p, item, body);
+        if item.start >= next_offset { lx_stmt(p, item, body); }
+        if p.failed {
+            p.failed = false;
+            var r *LoxRecovery = lx_recovery(p.tokens);
+            lx_seek(p.tokens, item.end);
+            r.previous_semi = p.text[item.end - 1] == ';';
+            lx_synchronize(r);
+            next_offset = tok_start_offset(p.tokens);
+            if close != nil && next_offset > close.start {
+                r.errors = p.errors;
+                lx_recover_block(r);
+                p.errors = r.errors;
+                return;
+            }
+        }
         i = i + 1;
     }
 }
@@ -340,13 +397,35 @@ func lx_for_code(p *LoxLower, node *PNode, body *u8) void {
     var init *PNode = pnode_require(node, "init");
     var scoped bool = !pnode_is(init, "empty");
     if scoped { lx_enter(p, body); lx_stmt(p, init, body); }
+    var back i64 = p.chunk.bytes;
     var test *PNode = pnode_get(node, "test");
     var cond *u8 = ast_bool(true);
-    if test != nil { cond = ast_call1("lox_truthy", lx_expr(p, test)); }
-    var loop *u8 = ast_vec();
-    lx_stmt(p, pnode_require(node, "body"), loop);
+    var exit_jump i64 = 0;
+    if test != nil {
+        cond = ast_call1("lox_truthy", lx_expr(p, test));
+        lx_bytes(p, 3);
+        exit_jump = p.chunk.bytes;
+        lx_bytes(p, 1);
+    }
     var step *PNode = pnode_get(node, "step");
-    if step != nil { ast_push(loop, ast_expr_stmt(lx_expr(p, step))); }
+    var increment *u8 = nil;
+    if step != nil {
+        lx_bytes(p, 3);
+        var increment_start i64 = p.chunk.bytes;
+        increment = ast_expr_stmt(lx_expr(p, step));
+        lx_bytes(p, 1);
+        lx_back_edge(p, back, pnode_require(node, "close"));
+        back = increment_start;
+    }
+    var loop *u8 = ast_vec();
+    var statement *PNode = pnode_require(node, "body");
+    lx_stmt(p, statement, loop);
+    if increment != nil { ast_push(loop, increment); }
+    lx_back_edge(p, back, statement);
+    if test != nil {
+        lx_jump(p, exit_jump, statement, "Too much code to jump over.");
+        lx_bytes(p, 1);
+    }
     ast_push(body, ast_while(cond, ast_block(loop)));
     if scoped { lx_leave(p, body); }
 }
@@ -358,16 +437,20 @@ func lx_stmt(p *LoxLower, node *PNode, body *u8) void {
         lx_leave(p, body);
     } else if pnode_is(node, "variable_decl") {
         var name *PNode = pnode_require(node, "name");
+        if p.depth == 0 { lx_constant(p, name); }
         var local *LoxLocal = lx_declare(p, name);
         if local != nil { local.initializing = true; }
         var value *u8 = ast_call0("lox_nil");
         var init *PNode = pnode_get(node, "init");
         if init != nil { value = lx_expr(p, pnode_require(init, "value")); }
+        else { lx_bytes(p, 1); }
+        if p.depth == 0 { lx_bytes(p, 2); }
         if local != nil { local.initializing = false; }
         ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text), value)));
     } else if pnode_is(node, "function_decl") {
         var signature *PNode = pnode_require(node, "signature");
         var name *PNode = pnode_require(signature, "name");
+        if p.depth == 0 { lx_constant(p, name); lx_bytes(p, 2); }
         lx_declare(p, name);
         ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text), lx_function(p, signature, 1))));
     } else if pnode_is(node, "class_decl") {
@@ -378,37 +461,59 @@ func lx_stmt(p *LoxLower, node *PNode, body *u8) void {
         if p.function_kind == 0 { lx_fail(p, keyword, "Can't return from top-level code."); }
         else if p.function_kind == 3 && result != nil { lx_fail(p, keyword, "Can't return a value from an initializer."); }
         var value *u8 = ast_call0("lox_nil");
-        if result != nil { value = lx_expr(p, result); }
+        if result != nil { value = lx_expr(p, result); lx_bytes(p, 1); }
+        else if p.function_kind == 3 { lx_bytes(p, 3); }
+        else { lx_bytes(p, 2); }
         ast_push(body, ast_return(value));
     } else if pnode_is(node, "conditional") {
         var test *u8 = ast_call1("lox_truthy", lx_expr(p, pnode_require(node, "test")));
-        var yes *u8 = lx_stmt_block(p, pnode_require(node, "yes"));
+        lx_bytes(p, 3);
+        var then_jump i64 = p.chunk.bytes;
+        lx_bytes(p, 1);
+        var yes_node *PNode = pnode_require(node, "yes");
+        var yes *u8 = lx_stmt_block(p, yes_node);
+        lx_bytes(p, 3);
+        var else_jump i64 = p.chunk.bytes;
+        lx_jump(p, then_jump, yes_node, "Too much code to jump over.");
+        lx_bytes(p, 1);
         var no *u8 = nil;
         var otherwise *PNode = pnode_get(node, "otherwise");
         if otherwise != nil { no = lx_stmt_block(p, pnode_require(otherwise, "body")); }
+        lx_jump(p, else_jump, node, "Too much code to jump over.");
         ast_push(body, ast_if(test, yes, no));
     } else if pnode_is(node, "while_loop") {
+        var back i64 = p.chunk.bytes;
         var test *u8 = ast_call1("lox_truthy", lx_expr(p, pnode_require(node, "test")));
-        ast_push(body, ast_while(test, lx_stmt_block(p, pnode_require(node, "body"))));
+        lx_bytes(p, 3);
+        var exit_jump i64 = p.chunk.bytes;
+        lx_bytes(p, 1);
+        var statement *PNode = pnode_require(node, "body");
+        var loop *u8 = lx_stmt_block(p, statement);
+        lx_back_edge(p, back, statement);
+        lx_jump(p, exit_jump, statement, "Too much code to jump over.");
+        lx_bytes(p, 1);
+        ast_push(body, ast_while(test, loop));
     } else if pnode_is(node, "for_loop") {
         lx_for_code(p, node, body);
     } else {
         var value *u8 = lx_expr(p, pnode_require(node, "value"));
         if pnode_is(node, "print_stmt") { value = ast_call1("lox_print", value); }
+        lx_bytes(p, 1);
         ast_push(body, ast_expr_stmt(value));
     }
 }
-func lx_program(tree *PNode, text *u8) *u8 {
-    var p *LoxLower = alloc(64);
-    p.text = text; p.locals = nil; p.depth = 0; p.function_kind = 0;
-    p.class_kind = 0; p.functions = ast_vec(); p.unique = 0; p.failed = false;
+func lx_program(tree *PNode, tokens *Tokenizer) *u8 {
+    var p *LoxLower = alloc(80);
+    p.tokens = tokens; p.chunk = lx_chunk(nil, 1);
+    p.text = tokens.input; p.locals = nil; p.depth = 0; p.function_kind = 0;
+    p.class_kind = 0; p.functions = ast_vec(); p.unique = 0; p.failed = false; p.errors = 0;
     var body *u8 = ast_vec();
     var params *u8 = ast_vec();
     ast_push(params, ast_param("argc", ast_type_i64()));
     ast_push(params, ast_param("argv", ast_type_ptr(ast_type_str())));
-    ast_push(body, ast_expr_stmt(ast_call3("lox_start", ast_ident("argc"), ast_ident("argv"), ast_string(text))));
+    ast_push(body, ast_expr_stmt(ast_call3("lox_start", ast_ident("argc"), ast_ident("argv"), ast_string(p.text))));
     lx_decls(p, body, tree);
-    if p.failed { return nil; }
+    if p.errors != 0 { return nil; }
     ast_push(body, ast_return(ast_int(0)));
     ast_push(p.functions, ast_func("main", params, ast_type_i64(), ast_block(body)));
     return ast_program(p.functions);

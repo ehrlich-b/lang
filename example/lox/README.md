@@ -32,16 +32,17 @@ make lox-score LOX_SUITE=/path/to/craftinginterpreters
 ```
 
 The scorer requires clox to pass all 246 cases, then scores the same cases
-against the Lang runner. The measured Lang score is 235/246, up from 58/246,
-with zero crashes and zero unlocated rejections.
+against the Lang runner. The measured Lang score is 246/246 with zero crashes and zero unlocated
+errors.
 
 ## Borders
 
 - The runner uses LLVM and system libc. The measured profile is Linux x86-64.
-- The compiler reports the first parse or semantic error. Some clox fixtures
-  expect multiple errors after recovery or exact wording from its Pratt parser.
-- Native functions have a 64-frame call limit including the script. Parser
-  work and nesting follow the shared toolkit budget. Native code has different
-  limits from clox's bytecode chunks, constants, locals and upvalue tables.
+- Syntax and semantic diagnostics recover at declaration boundaries and retain
+  the original guest spans.
+- Native functions have a 64-frame call limit including the script. The reader
+  checks clox's constant, local, capture and loop-jump limits while lowering to
+  native code. The standalone parser scales its default work budget with the
+  token count up to a fixed cap and honors explicit host limits.
 - Boxed values and captured frames live for the process lifetime. Long-running
   allocation-heavy programs can grow memory.

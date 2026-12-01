@@ -67,11 +67,11 @@ func lx_lex(text *u8) *Tokenizer {
 
     lx_stmt = block:lx_block | conditional:lx_if | while_loop:lx_while | for_loop:lx_for |
               return_stmt:lx_ret | print_stmt:lx_print | expr_stmt:lx_expr_stmt
-    lx_block = '{' items:lx_decl* '}'
+    lx_block = '{' items:lx_decl* close:'}'
     lx_if = 'if' '(' test:lx_assignment ')' yes:lx_stmt otherwise:lx_else?
     lx_else = 'else' body:lx_stmt
     lx_while = 'while' '(' test:lx_assignment ')' body:lx_stmt
-    lx_for = 'for' '(' init:lx_for_init test:lx_assignment? ';' step:lx_assignment? ')' body:lx_stmt
+    lx_for = 'for' '(' init:lx_for_init test:lx_assignment? ';' step:lx_assignment? close:')' body:lx_stmt
     lx_for_init = variable_decl:lx_var | expr_stmt:lx_expr_stmt | empty:';'
     lx_ret = keyword:'return' value:lx_assignment? ';'
     lx_print = 'print' value:lx_assignment ';'
@@ -105,15 +105,24 @@ func lx_lex(text *u8) *Tokenizer {
     lx_group = '(' value:lx_assignment ')'
 }
 
+include "example/lox/syntax.lang"
 include "example/lox/lower.lang"
 
 reader lox(text *u8) *u8 {
     var tokens *Tokenizer = lx_lex(text);
     if tokens == nil { return nil; }
+    // Scale the standalone default for wide inputs while honoring explicit
+    // host limits. A loop near the clox jump limit can have over 65,000 tokens.
+    var configured *u8 = getenv("LANG_PARSER_MAX_WORK");
+    if phase_recognition_work == 0 && (configured == nil || *configured == 0) {
+        var work i64 = tokens.stream_count * 96;
+        if work > 8000000 { work = 8000000; }
+        if work > tokens.parser_work_limit { tokens.parser_work_limit = work; }
+    }
     var tree *PNode = parse_lx_file(tokens);
     if tree == nil || !tok_expect_end(tokens) {
-        lx_syntax(tokens, text);
+        lx_recover_input(tokens);
         return nil;
     }
-    return lx_program(tree, text);
+    return lx_program(tree, tokens);
 }
