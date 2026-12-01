@@ -1,0 +1,6 @@
+include "std/parser_reader.lang"
+
+#parser{
+    first_rule = second_rule
+    second_rule = first_rule | number
+}

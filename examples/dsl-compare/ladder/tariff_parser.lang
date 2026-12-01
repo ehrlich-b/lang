@@ -1,0 +1,37 @@
+include "examples/dsl-compare/lang/common.lang"
+
+#parser{
+    !first;
+    tariff = functions:tariff_function+
+    tariff_function = signature:tariff_signature body:tariff_block
+    tariff_parameters = first:symbol rest:tariff_parameter_tail*
+    tariff_parameter_tail = ',' name:symbol
+    tariff_block = '{' items:tariff_statement* '}'
+    tariff_statement = bind:tariff_binding | cond:tariff_conditional | loop:tariff_loop | ret:tariff_return | assign:tariff_assignment
+    tariff_binding = 'let' name:symbol '=' value:tariff_expression ';'
+    tariff_assignment = name:symbol '=' value:tariff_expression ';'
+    tariff_conditional = 'if' '(' condition:tariff_expression ')' yes:tariff_block otherwise:tariff_else?
+    tariff_else = 'else' body:tariff_block
+    tariff_loop = 'while' '(' condition:tariff_expression ')' body:tariff_block
+    tariff_return = 'return' value:tariff_expression ';'
+    tariff_expression = tariff_equality
+    tariff_equality = left:tariff_equality op:('==' | '!=') right:tariff_comparison | tariff_comparison
+    tariff_comparison = left:tariff_comparison op:('<' | '>' | '<=' | '>=') right:tariff_addition | tariff_addition
+    tariff_addition = left:tariff_addition op:('+' | '-') right:tariff_remainder | tariff_remainder
+    tariff_remainder = left:tariff_remainder op:'%' right:tariff_product | tariff_product
+    tariff_product = left:tariff_product op:('*' | '/') right:tariff_unary | tariff_unary
+    tariff_unary = neg:tariff_negative | tariff_primary
+    tariff_negative = '-' value:tariff_unary
+    tariff_primary = num:number | call:tariff_call | ident:symbol | paren:tariff_paren
+    tariff_paren = '(' value:tariff_expression ')'
+    tariff_call = name:symbol '(' args:tariff_arguments? ')'
+    tariff_arguments = first:tariff_expression rest:tariff_argument_tail*
+    tariff_argument_tail = ',' value:tariff_expression
+    tariff_signature = 'fn' name:symbol '(' params:tariff_parameters? ')'
+}
+
+func tariff_binary(n *PNode) *u8 {
+    return ast_binop(pnode_require(n, "op").text,
+                     tariff_expr(pnode_require(n, "left")),
+                     tariff_expr(pnode_require(n, "right")));
+}

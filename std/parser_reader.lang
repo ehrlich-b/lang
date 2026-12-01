@@ -96,7 +96,10 @@
 //
 // RULE REFERENCES:
 //   list = '(' expr ')   // references the 'expr' rule
-//   Undefined/duplicate rules and left recursion fail at the offending token.
+//   Undefined/duplicate rules and indirect left recursion fail at the offending token.
+//   Direct left recursion folds a consuming suffix onto a non-recursive seed:
+//   sum = sum '+' product | product
+//   Add !first; to guard choices with one-token lookahead.
 //   Right recursion works: list = number list?
 //
 // GROUPING:

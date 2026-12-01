@@ -4,6 +4,7 @@
 //
 // Dependencies: std/tok.lang (tokenizer)
 include "std/tok.lang"
+include "std/emit.lang"
 
 // Parses simple grammar specifications:
 //   rule = alt1 | alt2
@@ -43,6 +44,7 @@ var GNODE_CAPTURE i64 = 11;   // name:element (named lowering capture)
 var GNODE_BRANCH i64 = 12;    // name:alternative (labeled choice branch)
 var GNODE_RECOVER i64 = 14;   // @recover(rule, terminator, stop)
 var GNODE_USERTOK i64 = 13;   // <name> (a token kind the reader defines)
+var GNODE_LEFT i64 = 15;      // leading self-reference supplied by the fold
 
 // ============================================================
 // Grammar Node Structure
@@ -84,12 +86,14 @@ struct Grammar {
     rule_names *u8; // Map of rule names to GNode
     contracts i64;  // opt-in checked capture generation
     inspect *u8;    // explicit complete-input rule, or nil
+    first i64;      // opt-in FIRST-set dispatch
 }
 
 func grammar_new() *Grammar {
-    var g *Grammar = alloc(32);
+    var g *Grammar = alloc(40);
     g.inspect = nil;
     g.contracts = 0;
+    g.first = 0;
     g.rules = vec_new(8);
     g.rule_names = map_new();
     return g;
@@ -609,7 +613,7 @@ func grammar_validate_branches(g *Grammar, gp *GrammarParser,
 
 func grammar_node_nullable(g *Grammar, node *GNode, nullable *u8) i64 {
     if node == nil { return 0; }
-    if node.kind == GNODE_OPT || node.kind == GNODE_STAR { return 1; }
+    if node.kind == GNODE_OPT || node.kind == GNODE_STAR || node.kind == GNODE_LEFT { return 1; }
     if node.kind == GNODE_CAPTURE || node.kind == GNODE_BRANCH ||
        node.kind == GNODE_PLUS || node.kind == GNODE_RECOVER || node.kind == GNODE_RULE {
         return grammar_node_nullable(g, node.child, nullable);
@@ -665,13 +669,63 @@ func grammar_nullable_rules(g *Grammar) *u8 {
     return nullable;
 }
 
+func grammar_sequence_head(alt *GNode) *GNode {
+    if alt.kind == GNODE_BRANCH { alt = alt.child; }
+    if alt.kind != GNODE_SEQ { return nil; }
+    var head *GNode = vec_get(alt.children, 0);
+    while head.kind == GNODE_CAPTURE { head = head.child; }
+    return head;
+}
+
+func grammar_growth(alt *GNode) bool {
+    var head *GNode = grammar_sequence_head(alt);
+    return head != nil && head.kind == GNODE_LEFT;
+}
+
+// Mark only the head of a top-level alternative. The original sequence,
+// captures and alternative index still describe the tree the fold produces.
+func grammar_mark_left(g *Grammar, gp *GrammarParser) i64 {
+    var i i64 = 0;
+    while i < vec_len(g.rules) {
+        var rule *GNode = vec_get(g.rules, i);
+        var body *GNode = rule.child;
+        if body.kind == GNODE_CHOICE {
+            var seeds i64 = 0;
+            var last *GNode = nil;
+            var j i64 = 0;
+            while j < vec_len(body.children) {
+                var head *GNode = grammar_sequence_head(vec_get(body.children, j));
+                if head != nil && head.kind == GNODE_REF &&
+                   str_eq_n(head.name, head.name_len, rule.name, rule.name_len) {
+                    head.kind = GNODE_LEFT;
+                    last = head;
+                } else { seeds = seeds + 1; }
+                j = j + 1;
+            }
+            if seeds == 0 {
+                tok_reset(gp.t, last.start);
+                gp_fail(gp, "non-recursive seed alternative");
+                return 0;
+            }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
 // Find a reference to target that can be reached before consuming a token.
 // Following nullable sequence prefixes makes this catch both ordinary cycles
 // and traps such as `expr = prefix? expr | number`.
 func grammar_left_reference(g *Grammar, node *GNode,
                             target *GNode, nullable *u8,
-                            visited *u8) *GNode {
+                            visited *u8, path *u8) *GNode {
     if node == nil { return nil; }
+    var skip_growth bool = false;
+    if node.kind == GNODE_RULE {
+        // With a consuming seed, growth starts beyond the rule's entry.
+        skip_growth = grammar_node_nullable(g, node, nullable) == 0;
+        node = node.child;
+    }
     if node.kind == GNODE_REF {
         if str_eq_n(node.name, node.name_len, target.name, target.name_len) {
             return node;
@@ -680,16 +734,21 @@ func grammar_left_reference(g *Grammar, node *GNode,
         map_set_n(visited, node.name, node.name_len, 1);
         var referenced *GNode = grammar_get_rule(g, node.name, node.name_len);
         if referenced == nil { return nil; }
-        return grammar_left_reference(
-            g, referenced.child, target, nullable, visited);
+        vec_push(path, referenced);
+        var found *GNode = grammar_left_reference(
+            g, referenced, target, nullable, visited, path);
+        if found == nil { vec_pop(path); }
+        return found;
     }
     if node.kind == GNODE_CHOICE {
         var count i64 = vec_len(node.children);
         var i i64 = 0;
         while i < count {
-            var found *GNode = grammar_left_reference(
-                g, vec_get(node.children, i), target, nullable, visited);
-            if found != nil { return found; }
+            var alt *GNode = vec_get(node.children, i);
+            if !skip_growth || !grammar_growth(alt) {
+                var found *GNode = grammar_left_reference(g, alt, target, nullable, visited, path);
+                if found != nil { return found; }
+            }
             i = i + 1;
         }
         return nil;
@@ -700,7 +759,7 @@ func grammar_left_reference(g *Grammar, node *GNode,
         while i < count {
             var child *GNode = vec_get(node.children, i);
             var found *GNode = grammar_left_reference(
-                g, child, target, nullable, visited);
+                g, child, target, nullable, visited, path);
             if found != nil { return found; }
             if grammar_node_nullable(g, child, nullable) == 0 { return nil; }
             i = i + 1;
@@ -710,7 +769,7 @@ func grammar_left_reference(g *Grammar, node *GNode,
     if node.kind == GNODE_CAPTURE || node.kind == GNODE_BRANCH ||
        node.kind == GNODE_OPT || node.kind == GNODE_STAR ||
        node.kind == GNODE_PLUS || node.kind == GNODE_RECOVER {
-        return grammar_left_reference(g, node.child, target, nullable, visited);
+        return grammar_left_reference(g, node.child, target, nullable, visited, path);
     }
     return nil;
 }
@@ -723,16 +782,101 @@ func grammar_validate_left_recursion(g *Grammar,
     while i < count {
         var rule *GNode = vec_get(g.rules, i);
         var visited *u8 = map_new();
+        var path *u8 = vec_new(4);
+        vec_push(path, rule);
         var found *GNode = grammar_left_reference(
-            g, rule.child, rule, nullable, visited);
+            g, rule, rule, nullable, visited, path);
         if found != nil {
-            tok_reset(gp.t, found.start);
-            gp_fail(gp, "non-left-recursive rule");
+            var cycle *StringBuilder = sb_new();
+            sb_str(cycle, "expected non-left-recursive rule, found ");
+            sb_str(cycle, str_dup_n(found.name, found.name_len));
+            sb_str(cycle, " (cycle: ");
+            var j i64 = 0;
+            while j < vec_len(path) {
+                var step *GNode = vec_get(path, j);
+                sb_str(cycle, str_dup_n(step.name, step.name_len));
+                sb_str(cycle, " -> ");
+                j = j + 1;
+            }
+            sb_str(cycle, str_dup_n(rule.name, rule.name_len));
+            sb_str(cycle, ")");
+            reader_error("reader-syntax", sb_finish(cycle), "parser", gp.t.input,
+                         found.start, found.start + found.name_len);
             return 0;
+        }
+        var body *GNode = rule.child;
+        if body.kind == GNODE_CHOICE {
+            var j i64 = 0;
+            while j < vec_len(body.children) {
+                var alt *GNode = vec_get(body.children, j);
+                if grammar_growth(alt) && grammar_node_nullable(g, alt, nullable) != 0 {
+                    tok_reset(gp.t, alt.start);
+                    gp_fail(gp, "left-recursive suffix that consumes a token");
+                    return 0;
+                }
+                j = j + 1;
+            }
         }
         i = i + 1;
     }
     return 1;
+}
+
+// Collect the terminals reachable before a token is consumed. A recovery
+// expression can succeed at a synchronizer even when its strict rule fails.
+func grammar_collect_first(g *Grammar, node *GNode, nullable *u8,
+                           visited *u8, terminals *u8) bool {
+    if node.kind == GNODE_LEFT { return true; }
+    if node.kind == GNODE_RECOVER { return false; }
+    if node.kind == GNODE_REF {
+        if map_get_n(visited, node.name, node.name_len) != 0 { return true; }
+        map_set_n(visited, node.name, node.name_len, 1);
+        var rule *GNode = grammar_get_rule(g, node.name, node.name_len);
+        var body *GNode = rule.child;
+        if body.kind != GNODE_CHOICE {
+            return grammar_collect_first(g, body, nullable, visited, terminals);
+        }
+        var i i64 = 0;
+        while i < vec_len(body.children) {
+            var alt *GNode = vec_get(body.children, i);
+            if !grammar_growth(alt) || grammar_node_nullable(g, node, nullable) != 0 {
+                if !grammar_collect_first(g, alt, nullable, visited, terminals) { return false; }
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.kind == GNODE_SEQ || node.kind == GNODE_CHOICE {
+        var i i64 = 0;
+        while i < vec_len(node.children) {
+            var child *GNode = vec_get(node.children, i);
+            if !grammar_collect_first(g, child, nullable, visited, terminals) { return false; }
+            if node.kind == GNODE_SEQ && grammar_node_nullable(g, child, nullable) == 0 { break; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.child != nil {
+        return grammar_collect_first(g, node.child, nullable, visited, terminals);
+    }
+    var i i64 = 0;
+    while i < vec_len(terminals) {
+        var term *GNode = vec_get(terminals, i);
+        if term.kind == node.kind && str_eq_n(term.name, term.name_len, node.name, node.name_len) {
+            return true;
+        }
+        i = i + 1;
+    }
+    vec_push(terminals, node);
+    return true;
+}
+
+func grammar_first(g *Grammar, node *GNode, nullable *u8) *u8 {
+    if grammar_node_nullable(g, node, nullable) != 0 { return nil; }
+    var terminals *u8 = vec_new(4);
+    if !grammar_collect_first(g, node, nullable, map_new(), terminals) { return nil; }
+    if vec_len(terminals) == 0 { return nil; }
+    return terminals;
 }
 
 // Parse a complete grammar
@@ -752,7 +896,10 @@ func grammar_parse(text *u8) *Grammar {
             tok_next(gp.t);
             if tok_kind(gp.t) != TOK_IDENT { gp_fail(gp, "inspection rule"); return nil; }
             g.inspect = tok_text(gp.t); tok_next(gp.t);
-        } else { gp_fail(gp, "captures or inspect"); return nil; }
+        } else if gp_is_keyword(gp, "first") {
+            if g.first != 0 { gp_fail(gp, "unique directive"); return nil; }
+            tok_next(gp.t); g.first = 1;
+        } else { gp_fail(gp, "captures, inspect or first"); return nil; }
         if tok_kind(gp.t) != TOK_SEMI { gp_fail(gp, "';'"); return nil; }
         tok_next(gp.t);
     }
@@ -794,7 +941,7 @@ func grammar_parse(text *u8) *Grammar {
         i = i + 1;
     }
 
-    if grammar_validate_left_recursion(g, gp) == 0 { return nil; }
+    if grammar_mark_left(g, gp) == 0 || grammar_validate_left_recursion(g, gp) == 0 { return nil; }
 
     return g;
 }

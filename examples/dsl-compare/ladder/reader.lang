@@ -1,0 +1,3 @@
+include "examples/dsl-compare/ladder/tariff_parser.lang"
+
+reader tariff(text *u8) *u8 { return tariff_read(text); }

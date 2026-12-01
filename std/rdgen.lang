@@ -27,14 +27,17 @@ struct RDGen {
     grammar *Grammar;   // grammar being generated
     indent i64;         // current indentation level
     next_temp i64;      // unique suffix for generated local names
+    nullable *u8;      // rules that can succeed without consuming input
 }
 
 func rdgen_new(g *Grammar) *RDGen {
-    var rd *RDGen = alloc(32);
+    var rd *RDGen = alloc(40);
     rd.sb = sb_new();
     rd.grammar = g;
     rd.indent = 0;
     rd.next_temp = 0;
+    rd.nullable = nil;
+    if g.first != 0 { rd.nullable = grammar_nullable_rules(g); }
     return rd;
 }
 
@@ -142,6 +145,123 @@ func rdgen_can_be_absent(node *GNode) i64 {
     return 0;
 }
 
+// The lookahead and consuming parser use the same predicates, including
+// whole-token literals and kinds supplied by a reader's token stream.
+func rdgen_terminal_test(rd *RDGen, node *GNode) void {
+    var name *u8 = node.name;
+    var name_len i64 = node.name_len;
+    if node.kind == GNODE_LITERAL {
+        if name_len == 1 {
+            var c i64 = *name;
+            sb_str(rd.sb, "tok_kind(t) == ");
+            if c == 40 { sb_str(rd.sb, "TOK_LPAREN"); }
+            else if c == 41 { sb_str(rd.sb, "TOK_RPAREN"); }
+            else if c == 91 { sb_str(rd.sb, "TOK_LBRACKET"); }
+            else if c == 93 { sb_str(rd.sb, "TOK_RBRACKET"); }
+            else if c == 123 { sb_str(rd.sb, "TOK_LBRACE"); }
+            else if c == 125 { sb_str(rd.sb, "TOK_RBRACE"); }
+            else if c == 43 { sb_str(rd.sb, "TOK_PLUS"); }
+            else if c == 45 { sb_str(rd.sb, "TOK_MINUS"); }
+            else if c == 42 { sb_str(rd.sb, "TOK_STAR"); }
+            else if c == 47 { sb_str(rd.sb, "TOK_SLASH"); }
+            else if c == 44 { sb_str(rd.sb, "TOK_COMMA"); }
+            else if c == 46 { sb_str(rd.sb, "TOK_DOT"); }
+            else if c == 61 { sb_str(rd.sb, "TOK_EQ"); }
+            else if c == 59 { sb_str(rd.sb, "TOK_SEMI"); }
+            else if c == 58 { sb_str(rd.sb, "TOK_COLON"); }
+            else if c == 60 { sb_str(rd.sb, "TOK_LT"); }
+            else if c == 62 { sb_str(rd.sb, "TOK_GT"); }
+            else if c == 33 { sb_str(rd.sb, "TOK_BANG"); }
+            else if c == 37 { sb_str(rd.sb, "TOK_PERCENT"); }
+            else if c == 38 { sb_str(rd.sb, "TOK_AMP"); }
+            else if c == 124 { sb_str(rd.sb, "TOK_PIPE"); }
+            else if c == 63 { sb_str(rd.sb, "TOK_QUESTION"); }
+            else if c == 126 { sb_str(rd.sb, "TOK_TILDE"); }
+            else {
+                sb_int(rd.sb, c);
+            }
+            sb_str(rd.sb, " && tok_text_len(t) == 1");
+        } else {
+            sb_str(rd.sb, "str_eq_n(tok_text_ptr(t), tok_text_len(t), \"");
+            var ki i64 = 0;
+            while ki < name_len {
+                sb_char(rd.sb, *(name + ki));
+                ki = ki + 1;
+            }
+            sb_str(rd.sb, "\", ");
+            sb_int(rd.sb, name_len);
+            sb_str(rd.sb, ")");
+        }
+    } else if node.kind == GNODE_USERTOK {
+        sb_str(rd.sb, "tok_kind(t) == TOK_");
+        rdgen_upper(rd, name, name_len);
+    } else {
+        sb_str(rd.sb, "tok_kind(t) == ");
+        if str_eq_n(name, name_len, "number", 6) {
+            sb_str(rd.sb, "TOK_NUMBER");
+        }
+        else if str_eq_n(name, name_len, "symbol", 6) {
+            sb_str(rd.sb, "TOK_IDENT");
+        }
+        else if str_eq_n(name, name_len, "ident", 5) {
+            sb_str(rd.sb, "TOK_IDENT");
+        }
+        else if str_eq_n(name, name_len, "string", 6) {
+            sb_str(rd.sb, "TOK_STRING");
+        }
+        else if str_eq_n(name, name_len, "operator", 8) {
+            // operator matches +, -, *, /, %, <, >, =, !, &, |, ^, ~
+            sb_str(rd.sb, "TOK_PLUS || tok_kind(t) == TOK_MINUS || tok_kind(t) == TOK_STAR || tok_kind(t) == TOK_SLASH || tok_kind(t) == TOK_PERCENT || tok_kind(t) == TOK_LT || tok_kind(t) == TOK_GT || tok_kind(t) == TOK_EQ || tok_kind(t) == TOK_BANG || tok_kind(t) == TOK_AMP || tok_kind(t) == TOK_PIPE || tok_kind(t) == TOK_CARET || tok_kind(t) == TOK_TILDE");
+        }
+    }
+}
+
+func rdgen_first_guard(rd *RDGen, node *GNode) void {
+    if rd.grammar.first == 0 { return; }
+    var first *u8 = grammar_first(rd.grammar, node, rd.nullable);
+    if first == nil { return; }
+    sb_str(rd.sb, " && (");
+    var i i64 = 0;
+    while i < vec_len(first) {
+        if i != 0 { sb_str(rd.sb, " || "); }
+        sb_str(rd.sb, "(");
+        rdgen_terminal_test(rd, vec_get(first, i));
+        sb_str(rd.sb, ")");
+        i = i + 1;
+    }
+    sb_str(rd.sb, ")");
+}
+
+func rdgen_alternative_open(rd *RDGen, alt *GNode, result_var *u8) void {
+    rdgen_indent(rd);
+    sb_str(rd.sb, "if ");
+    sb_str(rd.sb, result_var);
+    sb_str(rd.sb, " == nil");
+    rdgen_first_guard(rd, alt);
+    sb_str(rd.sb, " {");
+    rdgen_newline(rd);
+    rd.indent = rd.indent + 1;
+}
+
+func rdgen_alternative_index(rd *RDGen, result_var *u8, index i64) void {
+    if rd.grammar.contracts == 0 { return; }
+    rdgen_indent(rd);
+    sb_str(rd.sb, "if ");
+    sb_str(rd.sb, result_var);
+    sb_str(rd.sb, " != nil { _alternative = ");
+    sb_int(rd.sb, index);
+    sb_str(rd.sb, "; }");
+    rdgen_newline(rd);
+}
+
+func rdgen_expected_rule(rd *RDGen, rule *GNode, result_var *u8) void {
+    rdgen_indent(rd);
+    sb_str(rd.sb, "if "); sb_str(rd.sb, result_var);
+    sb_str(rd.sb, " == nil && tok_error_offset(t) < tok_start_offset(t) { tok_note_expected(t, \"");
+    rdgen_strn(rd, rule.name, rule.name_len);
+    sb_str(rd.sb, "\"); }"); rdgen_newline(rd);
+}
+
 // Generate code for an expression using iterative stack
 func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) void {
     if root == nil {
@@ -171,37 +291,11 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
         if kind == GNODE_LITERAL {
             var lit *u8 = node.name;
             var len i64 = node.name_len;
+            rdgen_indent(rd);
+            sb_str(rd.sb, "if ");
+            rdgen_terminal_test(rd, node);
             if len == 1 {
-                var c i64 = *lit;
-                rdgen_indent(rd);
-                sb_str(rd.sb, "if tok_kind(t) == ");
-                if c == 40 { sb_str(rd.sb, "TOK_LPAREN"); }
-                else if c == 41 { sb_str(rd.sb, "TOK_RPAREN"); }
-                else if c == 91 { sb_str(rd.sb, "TOK_LBRACKET"); }
-                else if c == 93 { sb_str(rd.sb, "TOK_RBRACKET"); }
-                else if c == 123 { sb_str(rd.sb, "TOK_LBRACE"); }
-                else if c == 125 { sb_str(rd.sb, "TOK_RBRACE"); }
-                else if c == 43 { sb_str(rd.sb, "TOK_PLUS"); }
-                else if c == 45 { sb_str(rd.sb, "TOK_MINUS"); }
-                else if c == 42 { sb_str(rd.sb, "TOK_STAR"); }
-                else if c == 47 { sb_str(rd.sb, "TOK_SLASH"); }
-                else if c == 44 { sb_str(rd.sb, "TOK_COMMA"); }
-                else if c == 46 { sb_str(rd.sb, "TOK_DOT"); }
-                else if c == 61 { sb_str(rd.sb, "TOK_EQ"); }
-                else if c == 59 { sb_str(rd.sb, "TOK_SEMI"); }
-                else if c == 58 { sb_str(rd.sb, "TOK_COLON"); }
-                else if c == 60 { sb_str(rd.sb, "TOK_LT"); }
-                else if c == 62 { sb_str(rd.sb, "TOK_GT"); }
-                else if c == 33 { sb_str(rd.sb, "TOK_BANG"); }
-                else if c == 37 { sb_str(rd.sb, "TOK_PERCENT"); }
-                else if c == 38 { sb_str(rd.sb, "TOK_AMP"); }
-                else if c == 124 { sb_str(rd.sb, "TOK_PIPE"); }
-                else if c == 63 { sb_str(rd.sb, "TOK_QUESTION"); }
-                else if c == 126 { sb_str(rd.sb, "TOK_TILDE"); }
-                else {
-                    sb_int(rd.sb, c);
-                }
-                sb_str(rd.sb, " && tok_text_len(t) == 1 { ");
+                sb_str(rd.sb, " { ");
                 sb_str(rd.sb, result_var);
                 // Marker keeps its matched text (kind stays 0, so `kind != 0`
                 // skip-checks are unaffected) so converters can tell '(' from '['.
@@ -211,18 +305,7 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
                 rdgen_newline(rd);
             }
             else {
-                // Multi-char literals match exact token text. This covers both
-                // keywords (`return`) and operators (`==`, `->`, `++`).
-                rdgen_indent(rd);
-                sb_str(rd.sb, "if str_eq_n(tok_text_ptr(t), tok_text_len(t), \"");
-                var ki i64 = 0;
-                while ki < len {
-                    sb_char(rd.sb, *(lit + ki));
-                    ki = ki + 1;
-                }
-                sb_str(rd.sb, "\", ");
-                sb_int(rd.sb, len);
-                sb_str(rd.sb, ") { ");
+                sb_str(rd.sb, " { ");
                 sb_str(rd.sb, result_var);
                 sb_str(rd.sb, " = pnode_atom_span(2, tok_text(t), tok_start_offset(t), tok_end_offset(t)); tok_next(t); } else { tok_note_expected(t, \"'");
                 rdgen_strn(rd, lit, len);
@@ -237,23 +320,8 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
             var name_len i64 = node.name_len;
 
             rdgen_indent(rd);
-            sb_str(rd.sb, "if tok_kind(t) == ");
-            if str_eq_n(name, name_len, "number", 6) {
-                sb_str(rd.sb, "TOK_NUMBER");
-            }
-            else if str_eq_n(name, name_len, "symbol", 6) {
-                sb_str(rd.sb, "TOK_IDENT");
-            }
-            else if str_eq_n(name, name_len, "ident", 5) {
-                sb_str(rd.sb, "TOK_IDENT");
-            }
-            else if str_eq_n(name, name_len, "string", 6) {
-                sb_str(rd.sb, "TOK_STRING");
-            }
-            else if str_eq_n(name, name_len, "operator", 8) {
-                // operator matches +, -, *, /, %, <, >, =, !, &, |, ^, ~
-                sb_str(rd.sb, "TOK_PLUS || tok_kind(t) == TOK_MINUS || tok_kind(t) == TOK_STAR || tok_kind(t) == TOK_SLASH || tok_kind(t) == TOK_PERCENT || tok_kind(t) == TOK_LT || tok_kind(t) == TOK_GT || tok_kind(t) == TOK_EQ || tok_kind(t) == TOK_BANG || tok_kind(t) == TOK_AMP || tok_kind(t) == TOK_PIPE || tok_kind(t) == TOK_CARET || tok_kind(t) == TOK_TILDE");
-            }
+            sb_str(rd.sb, "if ");
+            rdgen_terminal_test(rd, node);
             sb_str(rd.sb, " {");
             rdgen_newline(rd);
 
@@ -290,8 +358,8 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
         // USERTOK: <indent>, a token kind the reader defined and supplied
         else if kind == GNODE_USERTOK {
             rdgen_indent(rd);
-            sb_str(rd.sb, "if tok_kind(t) == TOK_");
-            rdgen_upper(rd, node.name, node.name_len);
+            sb_str(rd.sb, "if ");
+            rdgen_terminal_test(rd, node);
             sb_str(rd.sb, " {");
             rdgen_newline(rd);
 
@@ -306,6 +374,14 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
             sb_str(rd.sb, "} else { tok_note_expected(t, \"");
             rdgen_strn(rd, node.name, node.name_len);
             sb_str(rd.sb, "\"); }");
+            rdgen_newline(rd);
+        }
+
+        // LEFT: the leading reference of a growth alternative.
+        else if kind == GNODE_LEFT {
+            rdgen_indent(rd);
+            sb_str(rd.sb, result_var);
+            sb_str(rd.sb, " = result;");
             rdgen_newline(rd);
         }
 
@@ -537,6 +613,24 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
             }
         }
 
+        // In a predictive choice, each viable branch still runs in order.
+        // A failed branch restores its own checkpoint, including when two
+        // alternatives have overlapping FIRST sets.
+        else if kind == GNODE_CHOICE && rd.grammar.first != 0 {
+            if phase > 0 {
+                if node == rule.child { rdgen_alternative_index(rd, result_var, phase - 1); }
+                rd.indent = rd.indent - 1;
+                rdgen_line(rd, "}");
+            }
+            if phase < vec_len(node.children) {
+                var alt *GNode = vec_get(node.children, phase);
+                rdgen_alternative_open(rd, alt, result_var);
+                work.phase = phase + 1;
+                vec_push(stack, work);
+                vec_push(stack, genwork_new(alt, result_var));
+            } else { rdgen_expected_rule(rd, rule, result_var); }
+        }
+
         // CHOICE: alternatives (multi-phase)
         else if kind == GNODE_CHOICE {
             var children *u8 = node.children;
@@ -552,7 +646,7 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
                 rdgen_newline(rd);
             }
 
-            if rd.grammar.contracts != 0 && node == root && phase > 0 {
+            if rd.grammar.contracts != 0 && node == rule.child && phase > 0 {
                 rdgen_indent(rd);
                 sb_str(rd.sb, "if result != nil && _alternative == -1 { _alternative = ");
                 sb_int(rd.sb, phase - 1);
@@ -847,6 +941,49 @@ func rdgen_gen_expr(rd *RDGen, rule *GNode, root *GNode, root_result_var *u8) vo
     }
 }
 
+func rdgen_capture_tree(rd *RDGen, rule *GNode, result_var *u8) void {
+    if rd.grammar.contracts == 0 { return; }
+    rdgen_indent(rd);
+    sb_str(rd.sb, result_var); sb_str(rd.sb, " = capture_tree(");
+    sb_str(rd.sb, result_var); sb_str(rd.sb, ", \"");
+    rdgen_strn(rd, rule.name, rule.name_len);
+    sb_str(rd.sb, "\", _alternative);"); rdgen_newline(rd);
+}
+
+func rdgen_left_alternatives(rd *RDGen, rule *GNode, grows bool, result_var *u8) void {
+    var body *GNode = rule.child;
+    var i i64 = 0;
+    while i < vec_len(body.children) {
+        var alt *GNode = vec_get(body.children, i);
+        if grammar_growth(alt) == grows {
+            rdgen_alternative_open(rd, alt, result_var);
+            rdgen_gen_expr(rd, rule, alt, result_var);
+            rdgen_alternative_index(rd, result_var, i);
+            rd.indent = rd.indent - 1;
+            rdgen_line(rd, "}");
+        }
+        i = i + 1;
+    }
+}
+
+func rdgen_left_rule(rd *RDGen, rule *GNode) void {
+    rdgen_left_alternatives(rd, rule, false, "result");
+    if rd.grammar.first != 0 { rdgen_expected_rule(rd, rule, "result"); }
+    rdgen_capture_tree(rd, rule, "result");
+    rdgen_line(rd, "while result != nil {");
+    rd.indent = rd.indent + 1;
+    rdgen_line(rd, "var _left_mark i64 = tok_mark(t);");
+    rdgen_line(rd, "var _grown *PNode = nil;");
+    rdgen_left_alternatives(rd, rule, true, "_grown");
+    // Recovery or an unusual synthetic stream may report success without
+    // advancing. Leave the previous successful tree in place in that case.
+    rdgen_line(rd, "if _grown == nil || tok_mark(t) == _left_mark { break; }");
+    rdgen_capture_tree(rd, rule, "_grown");
+    rdgen_line(rd, "result = _grown;");
+    rd.indent = rd.indent - 1;
+    rdgen_line(rd, "}");
+}
+
 // Generate a single parser function
 func rdgen_gen_rule(rd *RDGen, rule *GNode) void {
     rdgen_indent(rd);
@@ -872,16 +1009,20 @@ func rdgen_gen_rule(rd *RDGen, rule *GNode) void {
     rdgen_strn(rd, rule.name, rule.name_len);
     sb_str(rd.sb, "\", "); sb_int(rd.sb, rule.start);
     sb_str(rd.sb, ");"); rdgen_newline(rd);
-    rdgen_gen_expr(rd, rule, rule.child, "result");
+    var body *GNode = rule.child;
+    var left bool = false;
+    if body.kind == GNODE_CHOICE {
+        var i i64 = 0;
+        while i < vec_len(body.children) {
+            if grammar_growth(vec_get(body.children, i)) { left = true; break; }
+            i = i + 1;
+        }
+    }
+    if left { rdgen_left_rule(rd, rule); }
+    else { rdgen_gen_expr(rd, rule, body, "result"); }
     rdgen_line(rd, "tok_parser_leave(t);");
 
-    if rd.grammar.contracts != 0 {
-        rdgen_indent(rd);
-        sb_str(rd.sb, "result = capture_tree(result, \"");
-        rdgen_strn(rd, rule.name, rule.name_len);
-        sb_str(rd.sb, "\", _alternative);");
-        rdgen_newline(rd);
-    }
+    if !left { rdgen_capture_tree(rd, rule, "result"); }
     if inspecting != 0 {
         rdgen_indent(rd); sb_str(rd.sb, "parser_inspect_end(t, result, \"");
         rdgen_strn(rd, rule.name, rule.name_len); sb_str(rd.sb, "\");"); rdgen_newline(rd);

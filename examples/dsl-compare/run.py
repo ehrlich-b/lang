@@ -118,6 +118,13 @@ class Experiment:
             if build_compiler:
                 self.call(['make', 'build'], timeout=180)
             compiler = self.sdk / 'bin/lang' if arm == 'lang-sdk' else self.root / 'out/lang_next'
+            if arm == 'lang-sdk':
+                for include in ('tariff_parser.lang', 'common.lang'):
+                    dependency = source / include
+                    if dependency.is_file():
+                        local = target / 'examples/dsl-compare/lang' / include
+                        local.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(dependency, local)
             ir = target / 'reader.ll'
             self.call([compiler, source / 'tariff.lang', '-o', ir],
                       cwd=target if arm == 'lang-sdk' else None)
@@ -252,7 +259,7 @@ class Experiment:
                 compiler = self.sdk / 'bin/lang' if arm == 'lang-sdk' else self.root / 'out/lang_next'
                 row['loc_expansion'] = self.call([compiler,
                                                  source / 'tariff.lang', '--emit-expanded-ast', '-o', expanded],
-                                                 cwd=armroot if arm == 'lang-sdk' else None)
+                                                 cwd=armroot / 'build' if arm == 'lang-sdk' else None)
                 build['generated'].append(expanded)
             row.update(status='PASS', clean_to_binary_seconds=build['seconds'] + sample['seconds'],
                        build_seconds=build['seconds'], sample=sample,

@@ -71,6 +71,32 @@ Validate all three successful scale pipelines and the relocated evidence:
 nice -n 10 python3 examples/dsl-compare/check.py report --relocate --report ../evidence/compare.json
 ```
 
+## Precedence ladder
+
+[`ladder/tariff.lang`](ladder/tariff.lang) uses the ANTLR precedence levels in
+`#parser{}`. Equality, comparison, addition, remainder and product each fold a
+left-recursive alternative. Unary and primary complete the ladder. The ladder
+shares the tokenizer, statement lowering and native harness with the table
+version. Its `ladder/reader.lang` entry point supports the same trusted
+in-process AST handoff as `lang/reader.lang`. `9 - 3 - 2` evaluates to **4**.
+
+```sh
+nice -n 10 python3 -B test/parser_ladders.py parity
+nice -n 10 python3 -B test/parser_ladders.py benchmark
+```
+
+The scale probe generates the same 100,000-line input as the comparison above.
+It times `parse_tariff` after tokenization, before AST lowering, using the
+median of five fresh processes per parser. A separate counted build reports
+token-stream loads beyond one pass through the input. One run on Linux x86-64
+with Clang 19.1.7 `-O2` measured:
+
+| Parser | Token re-reads | Median parse time |
+| --- | ---: | ---: |
+| Table at `0d5b786` | 2,899,946 | 362.726 ms |
+| Table with `!first;` enabled for the probe | 399,999 | 255.303 ms |
+| Ladder with `!first;` | 200,001 | 197.865 ms |
+
 ## Versioned SDK arm
 
 After packaging and extracting an SDK from the same committed HEAD, add

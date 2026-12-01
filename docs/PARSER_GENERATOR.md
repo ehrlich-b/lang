@@ -2,7 +2,7 @@
 
 `#parser{}` turns a compact grammar into recursive-descent functions. It is a
 good fit for token grammars, including alternatives that share a prefix.
-Operator precedence stays out of the grammar: keep one flat rule and resolve it
+Put precedence in a ladder of rules, or keep one flat rule and resolve it
 with the [precedence table](#operator-precedence). For contextual syntax, copy the manual recursive-descent pattern in
 [`example/calc/calc.lang`](../example/calc/calc.lang).
 
@@ -318,10 +318,20 @@ one-based. `tok_error_end_offset` is the exclusive UTF-8 byte end of that
 complete token, so diagnostics can select it exactly. Expectations from alternatives failing at the same furthest token
 are combined (`number or string`).
 
-Choice remains ordered—the first successful branch wins. Direct, indirect, and
-nullable-prefix left recursion are rejected at the reference that closes the
-cycle; right recursion works. Use a hand-written parser when the grammar needs
-semantic lookahead. Editor statement recovery is opt-in below.
+Choice remains ordered. The first successful branch wins. Add `!first;` at the
+top of a grammar to generate a one-token FIRST-set check before each
+alternative. These checks use whole-token literals, built-in token kinds and
+reader-defined kinds. They follow rule references and include the FIRST sets of
+elements after a nullable prefix. Overlapping alternatives still try in source
+order and roll back on failure. Nullable alternatives and recovery with unknown
+lookahead remain eligible without a guard. Skipped alternatives do not record
+terminal failures or spend the parser work budget, so opting in can change
+expectations and work counts.
+
+Direct left recursion is supported as described below. Indirect and
+nullable-prefix cycles report the rule path at the reference that closes the
+cycle. Right recursion also works. Use a hand-written parser when the grammar
+needs semantic lookahead.
 
 ## Editor statement recovery
 
@@ -389,9 +399,33 @@ same fragment; unselected verification retains its integration checks.
 
 ## Operator precedence
 
-A precedence ladder written as grammar rules is left-recursive, so `#parser{}`
-rejects it. Write one flat rule instead and give the operators their binding
-powers in `std/prec.lang`:
+Write one rule per precedence level, from loosest to tightest:
+
+```lang
+#parser{
+    !first;
+    addition = left:addition op:('+' | '-') right:product | product
+    product  = left:product op:('*' | '/') right:unary | unary
+    unary    = neg:('-' value:unary) | primary
+    primary  = num:number | paren:('(' value:addition ')')
+}
+```
+
+The generator parses a seed (`product` in `addition`) and then tries the
+growth alternatives in source order. The leading self-reference gets the
+current tree. Each successful suffix wraps it in the usual sequence and
+extends its span. For `9 - 3 - 2`, the outer node's `left` capture is the tree
+for `9 - 3`. A failed suffix rewinds to the end of the previous successful
+tree. Use `tok_expect_end` to detect a dangling operator at the input boundary.
+
+A left-recursive rule needs at least one non-recursive seed and a consuming
+suffix on every growth alternative. The recursive reference must be the first
+element of a top-level alternative and may be captured or appear inside a
+labeled sequence. The [Tariff ladder](../examples/dsl-compare/ladder/tariff.lang)
+uses this form for equality, comparison, addition, remainder and product.
+
+You can also write one flat rule and give the operators their binding powers
+in `std/prec.lang`:
 
 ```lang
 #parser{
@@ -453,7 +487,7 @@ exceptions—postfix operators, a ternary tail—belong.
 
 The grammar itself is checked before code generation. Missing `=`, groups or
 capture elements, trailing `|`, duplicate rules or captures, undefined rules,
-and left recursion report `#parser:line:column` at the offending grammar token.
+and unsupported recursive cycles report `#parser:line:column` at the offending grammar token.
 They do not fall through to a missing function, a broken reader wrapper, or a
 parser that recurses forever.
 

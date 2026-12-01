@@ -1201,10 +1201,10 @@ include "std/parser_reader.lang"
     thing = (value:number | symbol) value:number
 }
 BAD_GRAMMAR
-    cat >"$tmp/direct_left_recursion.lang" <<'BAD_GRAMMAR'
+    cat >"$tmp/empty_left_recursion.lang" <<'BAD_GRAMMAR'
 include "std/parser_reader.lang"
 #parser{
-    thing = thing number | number
+    thing = thing number? | number
 }
 BAD_GRAMMAR
     cat >"$tmp/indirect_left_recursion.lang" <<'BAD_GRAMMAR'
@@ -1249,9 +1249,9 @@ BAD_GRAMMAR
         "dangling_capture|expected grammar element after capture, found end of input"
         "duplicate_capture|expected capture name used once per branch, found value"
         "branch_duplicate_capture|expected capture name used once per branch, found value"
-        "direct_left_recursion|expected non-left-recursive rule, found thing"
-        "indirect_left_recursion|expected non-left-recursive rule, found thing"
-        "nullable_left_recursion|expected non-left-recursive rule, found thing"
+        "empty_left_recursion|expected left-recursive suffix that consumes a token"
+        "indirect_left_recursion|cycle: thing -> other -> thing"
+        "nullable_left_recursion|cycle: thing -> thing"
         "unnamed_token|expected token name, found end of input"
         "unclosed_token|expected '>', found number"
         "nested_branch_label|expected branch label on a rule that does not label its own alternatives, found a"

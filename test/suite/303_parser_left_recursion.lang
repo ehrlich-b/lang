@@ -1,0 +1,56 @@
+// expect: 0
+include "std/parser_reader.lang"
+
+#parser{
+    subtraction = subtraction '-' number | number
+}
+
+#parser{
+    !first;
+    !captures;
+    sum = add:(left:sum '+' right:number) | base:number | sub:(left:sum '-' right:number)
+    command = assignment:('do' symbol '=' number) | call:('do' symbol '(' number ')') | bare:symbol
+    prefixed = optional:('maybe'? number) | text:string
+    nullable_seed = nullable_seed 'more' | 'start'*
+    outer = nullable_seed 'end' | number
+    custom = layout:<layout> | string | operator
+    chain = chain chain 'end' | number
+}
+
+var TOK_LAYOUT i64 = 100; // TOK_USER
+
+func main() i64 {
+    var tokens *Tokenizer = tok_new("9 - 3 - 2");
+    var tree *PNode = parse_subtraction(tokens);
+    if tree == nil || !tok_eof(tokens) || tree.start != 0 || tree.end != 9 { return 1; }
+    var earlier *PNode = pnode_child(tree, 0);
+    if earlier == nil || earlier.start != 0 || earlier.end != 5 { return 2; }
+    if !streq(pnode_child(earlier, 0).text, "9") || !streq(pnode_child(tree, 2).text, "2") { return 3; }
+
+    tokens = tok_new("9 + 3 - 2 +");
+    tree = parse_sum(tokens);
+    if tree == nil || !pnode_is(tree, "sub") || !tok_match(tokens, TOK_PLUS) || !tok_eof(tokens) { return 4; }
+    earlier = capture_sum_required(tree, "left");
+    if !pnode_is(earlier, "add") || !streq(capture_sum_required(earlier, "right").text, "3") { return 5; }
+    if !pnode_is(capture_sum_required(earlier, "left"), "base") { return 6; }
+    if tok_error_offset(tokens) != 11 || !streq(tok_error_expected(tokens), "number") { return 7; }
+
+    tokens = tok_new("do work(42)");
+    if !pnode_is(parse_command(tokens), "call") || !tok_eof(tokens) { return 8; }
+    tokens = tok_new("doable");
+    if !pnode_is(parse_command(tokens), "bare") || !tok_eof(tokens) { return 9; }
+    tokens = tok_new("42");
+    if !pnode_is(parse_prefixed(tokens), "optional") || !tok_eof(tokens) { return 10; }
+    tokens = tok_new("more end");
+    if parse_outer(tokens) == nil || !tok_eof(tokens) { return 11; }
+
+    var stream *u8 = tok_stream_new();
+    tok_stream_push(stream, TOK_LAYOUT, 0, 0, "synthetic");
+    tokens = tok_new_stream("", stream);
+    if !pnode_is(parse_custom(tokens), "layout") || !tok_eof(tokens) { return 12; }
+    tokens = tok_new("*");
+    if parse_custom(tokens) == nil || !tok_eof(tokens) { return 13; }
+    tokens = tok_new("1 2 end");
+    if parse_chain(tokens) == nil || !tok_eof(tokens) { return 14; }
+    return 0;
+}
