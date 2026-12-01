@@ -98,7 +98,7 @@ def main():
             print(f"{name} | {passed}/{count}")
         passed = sum(section[0] for section in results.values())
         print(f"TOTAL {passed}/652")
-        return int(crashes != 0 or passed * 4 < 652 * 3)
+        return int(crashes != 0 or passed != len(tests))
 
     cases = json.loads((HERE / "fixtures.json").read_text(encoding="utf-8"))
     tests = [dict(case, example=index, name=case["section"], section="Fixtures")
