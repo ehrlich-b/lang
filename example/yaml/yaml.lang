@@ -1,0 +1,373 @@
+include "std/parser_reader.lang"
+include "std/ast.lang"
+include "std/reader_diagnostics.lang"
+include "example/yaml/lex.lang"
+include "example/yaml/layout.lang"
+include "example/yaml/grammar.lang"
+
+struct YamlLower {
+    scan *YamlScan;
+    anchors *u8;
+    output *StringBuilder;
+}
+
+func yaml_json_string(sb *StringBuilder, value *u8) void {
+    var hex *u8 = "0123456789abcdef";
+    sb_char(sb, 34);
+    while *value != 0 {
+        var c i64 = *value;
+        if c == 255 { c = 0; }
+        if c < 32 {
+            sb_str(sb, "\\u00");
+            sb_char(sb, *(hex + c / 16));
+            sb_char(sb, *(hex + c % 16));
+        } else {
+            if c == 34 || c == 92 { sb_char(sb, 92); }
+            sb_char(sb, c);
+        }
+        value = value + 1;
+    }
+    sb_char(sb, 34);
+}
+
+// Normalize numeric spelling without a floating-point round trip.
+func yaml_decimal(text *u8, integer bool) *u8 {
+    var sb *StringBuilder = sb_new();
+    var i i64 = 0;
+    if *text == 45 { sb_char(sb, 45); i = 1; }
+    if *text == 43 { i = 1; }
+    var start i64 = i;
+    while tok_is_digit(*(text + i)) { i = i + 1; }
+    var digits i64 = i - start;
+    if digits == 0 { sb_char(sb, 48); }
+    else {
+        while start + 1 < i && *(text + start) == 48 { start = start + 1; }
+        while start < i { sb_char(sb, *(text + start)); start = start + 1; }
+    }
+    if !integer && *(text + i) == 46 {
+        sb_char(sb, 46);
+        i = i + 1;
+        start = i;
+        while tok_is_digit(*(text + i)) { sb_char(sb, *(text + i)); i = i + 1; }
+        digits = digits + i - start;
+        if start == i { sb_char(sb, 48); }
+    }
+    if digits == 0 { return nil; }
+    if !integer && (*(text + i) == 69 || *(text + i) == 101) {
+        sb_char(sb, 101);
+        i = i + 1;
+        if *(text + i) == 43 || *(text + i) == 45 { sb_char(sb, *(text + i)); i = i + 1; }
+        start = i;
+        while tok_is_digit(*(text + i)) { sb_char(sb, *(text + i)); i = i + 1; }
+        if i == start { return nil; }
+    }
+    if *(text + i) != 0 { return nil; }
+    return sb_finish(sb);
+}
+
+func yaml_radix(text *u8) *u8 {
+    if *text != 48 { return nil; }
+    var base i64 = 0;
+    if *(text + 1) == 111 { base = 8; }
+    if *(text + 1) == 120 { base = 16; }
+    if base == 0 || *(text + 2) == 0 { return nil; }
+    var digits *u8 = vec_new(16);
+    vec_push(digits, 0);
+    text = text + 2;
+    while *text != 0 {
+        var carry i64 = yaml_hex(*text);
+        if carry < 0 || carry >= base { return nil; }
+        var i i64 = 0;
+        while i < vec_len(digits) {
+            carry = carry + vec_get(digits, i) * base;
+            vec_set(digits, i, carry % 10);
+            carry = carry / 10;
+            i = i + 1;
+        }
+        while carry > 0 {
+            vec_push(digits, carry % 10);
+            carry = carry / 10;
+        }
+        text = text + 1;
+    }
+    var sb *StringBuilder = sb_new();
+    var last i64 = vec_len(digits);
+    while last > 0 { last = last - 1; sb_char(sb, 48 + vec_get(digits, last)); }
+    return sb_finish(sb);
+}
+
+func yaml_core_scalar(text *u8, tag *u8) *u8 {
+    if tag == nil || streq(tag, "tag:yaml.org,2002:null") {
+        if *text == 0 || streq(text, "~") || streq(text, "null") ||
+           streq(text, "Null") || streq(text, "NULL") { return "null"; }
+    }
+    if tag == nil || streq(tag, "tag:yaml.org,2002:bool") {
+        if streq(text, "true") || streq(text, "True") || streq(text, "TRUE") { return "true"; }
+        if streq(text, "false") || streq(text, "False") || streq(text, "FALSE") { return "false"; }
+    }
+    if tag == nil || streq(tag, "tag:yaml.org,2002:int") {
+        var radix *u8 = yaml_radix(text);
+        if radix != nil { return radix; }
+        if tag != nil { return yaml_decimal(text, true); }
+    }
+    if tag == nil || streq(tag, "tag:yaml.org,2002:float") {
+        return yaml_decimal(text, false);
+    }
+    return nil;
+}
+
+func yaml_known_scalar_tag(tag *u8) bool {
+    return streq(tag, "tag:yaml.org,2002:null") || streq(tag, "tag:yaml.org,2002:bool") ||
+           streq(tag, "tag:yaml.org,2002:int") || streq(tag, "tag:yaml.org,2002:float");
+}
+
+func yaml_nonfinite(text *u8) bool {
+    var signed bool = *text == 43 || *text == 45;
+    if signed { text = text + 1; }
+    if streq(text, ".inf") || streq(text, ".Inf") || streq(text, ".INF") { return true; }
+    return !signed && (streq(text, ".nan") || streq(text, ".NaN") || streq(text, ".NAN"));
+}
+
+func yaml_lower_scalar(state *YamlLower, node *PNode, tag *u8, key bool) void {
+    var text *u8 = pnode_unwrap(node).text;
+    if key {
+        if *text == 0 && pnode_is(node, "plain") && tag == nil {
+            yaml_json_string(state.output, "null");
+        } else { yaml_json_string(state.output, text); }
+        return;
+    }
+    if tag == nil && pnode_is(node, "quoted") {
+        yaml_json_string(state.output, text);
+        return;
+    }
+    if str_starts_with(text, "0x") || str_starts_with(text, "0o") {
+        if strlen(text) > 4096 {
+            yaml_fail_at(state.scan, node.start, "radix integer exceeds 4096 bytes");
+            return;
+        }
+    }
+    var number *u8 = yaml_core_scalar(text, tag);
+    if number != nil { sb_str(state.output, number); return; }
+    if tag != nil && yaml_known_scalar_tag(tag) {
+        yaml_fail_at(state.scan, node.start, "scalar does not match its YAML tag");
+    } else if tag == nil && yaml_nonfinite(text) {
+        yaml_fail_at(state.scan, node.start, "non-finite number has no JSON representation");
+    } else {
+        yaml_json_string(state.output, text);
+    }
+}
+
+// Store both representations of anchored scalars. An alias used as a key
+// needs a string even when the anchored value has a numeric or boolean type.
+struct YamlAnchor {
+    json *u8;
+    key *u8;
+}
+func yaml_lower_node(state *YamlLower, node *PNode, key bool) void {
+    var scan *YamlScan = state.scan;
+    if scan.error != nil { return; }
+    if state.output.len > 262144 {
+        yaml_fail_at(scan, node.start, "expanded JSON exceeds 256 KiB");
+        return;
+    }
+    var props *u8 = capture_yaml_node_repeated(node, "properties");
+    var value *PNode = capture_yaml_node_required(node, "value");
+    var anchor *u8 = nil;
+    var tag *u8 = nil;
+    var i i64 = 0;
+    while i < vec_len(props) {
+        var prop *PNode = vec_get(props, i);
+        if pnode_is(prop, "anchor") {
+            if anchor != nil { yaml_fail_at(scan, prop.start, "duplicate anchor property"); return; }
+            anchor = pnode_unwrap(prop).text;
+        } else {
+            if tag != nil { yaml_fail_at(scan, prop.start, "duplicate tag property"); return; }
+            tag = pnode_unwrap(prop).text;
+        }
+        i = i + 1;
+    }
+    var output *StringBuilder = state.output;
+    var start i64 = output.len;
+    var scalar bool = pnode_is(value, "plain") || pnode_is(value, "quoted");
+    if pnode_is(value, "alias") {
+        if anchor != nil || tag != nil { yaml_fail_at(scan, node.start, "an alias cannot have properties"); return; }
+        var entry *YamlAnchor = map_get(state.anchors, pnode_unwrap(value).text);
+        if entry == nil || entry.json == nil {
+            yaml_fail_at(scan, value.start, "undefined or recursive alias");
+            return;
+        }
+        var alias *u8 = entry.json;
+        if key { alias = entry.key; }
+        if alias == nil { yaml_fail_at(scan, value.start, "JSON mapping keys must be scalars"); return; }
+        if strlen(alias) > 262144 - output.len {
+            yaml_fail_at(scan, value.start, "expanded JSON exceeds 256 KiB");
+            return;
+        }
+        sb_str(output, alias);
+        return;
+    }
+    var entry *YamlAnchor = nil;
+    if anchor != nil {
+        entry = alloc(16);
+        entry.json = nil;
+        entry.key = nil;
+        map_set(state.anchors, anchor, entry);
+    }
+    if scalar {
+        if tag != nil && (streq(tag, "tag:yaml.org,2002:map") || streq(tag, "tag:yaml.org,2002:seq")) {
+            yaml_fail_at(scan, value.start, "collection tag applied to scalar");
+            return;
+        }
+        yaml_lower_scalar(state, value, tag, key);
+    } else if key {
+        yaml_fail_at(scan, value.start, "JSON mapping keys must be scalars");
+        return;
+    } else {
+        yaml_lower_collection(state, value, tag);
+    }
+    if entry != nil && scan.error == nil {
+        if scalar {
+            var buffer *StringBuilder = sb_new();
+            state.output = buffer;
+            yaml_lower_scalar(state, value, tag, true);
+            entry.key = sb_finish(buffer);
+            if key {
+                buffer = sb_new();
+                state.output = buffer;
+                yaml_lower_scalar(state, value, tag, false);
+                entry.json = sb_finish(buffer);
+            }
+            state.output = output;
+        }
+        if entry.json == nil { entry.json = str_dup_n(output.buf + start, output.len - start); }
+    }
+}
+
+func yaml_lower_flow_entry(state *YamlLower, entry *PNode) void {
+    var key *PNode = capture_yaml_flow_entry_required(entry, "key");
+    var field *PNode = capture_yaml_flow_entry_optional(entry, "field");
+    if field == nil {
+        yaml_lower_node(state, key, false);
+        return;
+    }
+    sb_char(state.output, 123);
+    yaml_lower_node(state, key, true);
+    sb_char(state.output, 58);
+    yaml_lower_node(state, capture_yaml_flow_field_required(field, "value"), false);
+    sb_char(state.output, 125);
+}
+
+func yaml_lower_collection(state *YamlLower, node *PNode, tag *u8) void {
+    var output *StringBuilder = state.output;
+    var mapping bool = pnode_is(node, "map");
+    var flow bool = pnode_is(node, "flowseq");
+    if tag != nil && (yaml_known_scalar_tag(tag) || streq(tag, "tag:yaml.org,2002:str") ||
+       (mapping && streq(tag, "tag:yaml.org,2002:seq")) ||
+       (!mapping && streq(tag, "tag:yaml.org,2002:map"))) {
+        yaml_fail_at(state.scan, node.start, "YAML tag does not match collection");
+        return;
+    }
+    var items *u8 = nil;
+    var keys *u8 = nil;
+    if mapping {
+        sb_char(output, 123);
+        keys = map_new();
+        items = capture_yaml_value_repeated(node, "pairs");
+    } else {
+        sb_char(output, 91);
+        if flow { items = capture_yaml_value_repeated(node, "entries"); }
+        else { items = capture_yaml_value_repeated(node, "items"); }
+    }
+    var i i64 = 0;
+    while i < vec_len(items) && state.scan.error == nil {
+        if i > 0 { sb_char(output, 44); }
+        var item *PNode = vec_get(items, i);
+        if mapping {
+            var key *PNode = capture_yaml_pair_required(item, "key");
+            var start i64 = output.len;
+            yaml_lower_node(state, key, true);
+            if state.scan.error != nil { return; }
+            var spelling *u8 = str_dup_n(output.buf + start, output.len - start);
+            if map_has(keys, spelling) {
+                yaml_fail_at(state.scan, key.start, "duplicate JSON mapping key");
+                return;
+            }
+            map_set(keys, spelling, 1);
+            sb_char(output, 58);
+            yaml_lower_node(state, capture_yaml_pair_required(item, "value"), false);
+        } else if flow { yaml_lower_flow_entry(state, item); }
+        else { yaml_lower_node(state, item, false); }
+        i = i + 1;
+    }
+    if mapping { sb_char(output, 125); }
+    else { sb_char(output, 93); }
+}
+
+func yaml_diagnostic(scan *YamlScan) *u8 {
+    var offset i64 = scan.offset;
+    // Error spans at malformed UTF-8 still need a boundary the host can render.
+    while yaml_byte(scan, offset) >= 128 && yaml_byte(scan, offset) < 192 {
+        offset = offset + 1;
+    }
+    reader_error("reader-syntax-snippet", scan.error, "yaml", scan.text, offset, offset);
+    return nil;
+}
+
+reader yaml(text *u8) *u8 {
+    var scan *YamlScan = alloc(64);
+    scan.text = text;
+    scan.size = strlen(text);
+    scan.pos = 0;
+    scan.prefix_end = 0;
+    scan.tokens = tok_stream_new();
+    scan.error = nil;
+    if scan.size > 262144 {
+        yaml_fail(scan, "YAML source exceeds 256 KiB");
+        return yaml_diagnostic(scan);
+    }
+    while scan.pos < scan.size {
+        var ch i64 = yaml_ch(scan);
+        if (ch < 32 && !yaml_space(ch)) || ch == 127 {
+            yaml_fail(scan, "control character in YAML source");
+            return yaml_diagnostic(scan);
+        }
+        var width i64 = yaml_utf8_width(scan, scan.pos);
+        if width == 0 {
+            yaml_fail(scan, "invalid UTF-8 in YAML source");
+            return yaml_diagnostic(scan);
+        }
+        scan.pos = scan.pos + width;
+    }
+    scan.pos = 0;
+    yaml_scan(scan);
+    if scan.error != nil { return yaml_diagnostic(scan); }
+    var tokens *Tokenizer = tok_new_stream(text, scan.tokens);
+    var tree *PNode = parse_yaml_stream(tokens);
+    if tree == nil || !tok_expect_end(tokens) {
+        tok_print_error_snippet(tokens, "yaml");
+        return nil;
+    }
+    var documents *u8 = capture_yaml_stream_repeated(tree, "documents");
+    var statements *u8 = ast_vec();
+    var state *YamlLower = alloc(24);
+    state.scan = scan;
+    var total i64 = 0;
+    var i i64 = 0;
+    while i < vec_len(documents) {
+        var document *PNode = vec_get(documents, i);
+        state.anchors = map_new();
+        state.output = sb_new();
+        yaml_lower_node(state, capture_yaml_document_required(document, "root"), false);
+        if scan.error != nil { return yaml_diagnostic(scan); }
+        total = total + state.output.len;
+        if total > 262144 {
+            yaml_fail_at(scan, document.start, "expanded JSON stream exceeds 256 KiB");
+            return yaml_diagnostic(scan);
+        }
+        var print_node *u8 = ast_call1("yaml_print_document", ast_string(sb_finish(state.output)));
+        ast_push(statements, ast_span(ast_expr_stmt(print_node), document.start, document.end));
+        i = i + 1;
+    }
+    ast_push(statements, ast_return(ast_int(0)));
+    return ast_program1(ast_func("main", ast_vec(), ast_type_i64(), ast_block(statements)));
+}

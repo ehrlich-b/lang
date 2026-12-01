@@ -1,0 +1,384 @@
+// Normalization keeps collection boundaries and pairs explicit while leaving
+// scalar resolution and anchor scope to lowering.
+func yaml_skip_lines(s *YamlScan) void {
+    while s.error == nil && s.pos < s.size {
+        var line i64 = s.pos;
+        s.pos = yaml_margin(s, line);
+        if yaml_ch(s) == 9 {
+            var indent i64 = s.pos - line;
+            yaml_hspace(s);
+            var ch i64 = yaml_ch(s);
+            if !yaml_separation(ch) && ch != 35 && ch != 91 && ch != 123 &&
+               (indent == 0 || yaml_block_colon(s, s.pos) >= 0 ||
+               yaml_indicator(s, s.pos, 45) || yaml_indicator(s, s.pos, 63)) {
+                yaml_fail_at(s, line, "tab cannot indent a block node");
+                return;
+            }
+        }
+        if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+        if !yaml_break(yaml_ch(s)) { return; }
+        s.pos = yaml_next_line(s, s.pos);
+    }
+}
+
+func yaml_finish_line(s *YamlScan) void {
+    var before i64 = s.pos;
+    yaml_hspace(s);
+    if yaml_ch(s) == 35 && s.pos > before { s.pos = yaml_line_end(s, s.pos); }
+    if yaml_ch(s) != 0 && !yaml_break(yaml_ch(s)) {
+        yaml_fail(s, "unexpected content after node");
+        return;
+    }
+    s.pos = yaml_next_line(s, s.pos);
+    yaml_skip_lines(s);
+}
+
+func yaml_flow_space(s *YamlScan, min_indent i64) void {
+    // '#' immediately following a node or comma is not a comment.
+    var separated bool = yaml_space(yaml_ch(s));
+    while true {
+        yaml_hspace(s);
+        if separated && yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+        if !yaml_break(yaml_ch(s)) { return; }
+        s.pos = yaml_next_line(s, s.pos);
+        var line i64 = s.pos;
+        s.pos = yaml_margin(s, line);
+        if yaml_boundary(s, s.pos) {
+            yaml_fail(s, "document boundary inside flow collection");
+            return;
+        }
+        var indent i64 = s.pos - line;
+        yaml_hspace(s);
+        if indent < min_indent && !yaml_separation(yaml_ch(s)) && yaml_ch(s) != 35 {
+            yaml_fail(s, "insufficient indentation in flow collection");
+            return;
+        }
+        separated = true;
+    }
+}
+
+// Scan only the opening line to disambiguate a compact block mapping from
+// a scalar. Quotes in the middle of a plain scalar have no special meaning.
+func yaml_block_colon(s *YamlScan, pos i64) i64 {
+    var nesting i64 = 0;
+    var at_node bool = true;
+    var plain bool = false;
+    var quote i64 = 0;
+    while pos < s.size && !yaml_break(yaml_byte(s, pos)) {
+        var c i64 = yaml_byte(s, pos);
+        if quote != 0 {
+            if c == 92 && quote == 34 && !yaml_separation(yaml_byte(s, pos + 1)) {
+                pos = pos + 1;
+            } else if c == quote {
+                if quote == 39 && yaml_byte(s, pos + 1) == 39 { pos = pos + 1; }
+                else { quote = 0; }
+            }
+        } else if c == 35 && (at_node || yaml_horizontal(yaml_byte(s, pos - 1))) {
+            return -1;
+        } else if c == 58 && nesting == 0 && yaml_separation(yaml_byte(s, pos + 1)) {
+            return pos;
+        } else if at_node && (c == 34 || c == 39) {
+            quote = c;
+            at_node = false;
+        } else if at_node && (c == 38 || c == 33 || c == 42) {
+            var end i64 = yaml_property_end(s, pos + 1, nesting > 0, c == 33);
+            pos = end - 1;
+            at_node = c != 42;
+            plain = false;
+        } else if !plain && (c == 91 || c == 123) {
+            nesting = nesting + 1;
+            at_node = true;
+        } else if nesting > 0 && (c == 93 || c == 125) {
+            nesting = nesting - 1;
+            at_node = false;
+            plain = false;
+        } else if nesting > 0 && (c == 44 || c == 58 && yaml_separation(yaml_byte(s, pos + 1))) {
+            at_node = true;
+            plain = false;
+        } else if !yaml_horizontal(c) {
+            at_node = false;
+            plain = true;
+        }
+        pos = pos + 1;
+    }
+    return -1;
+}
+
+func yaml_properties(s *YamlScan, flow bool, min_indent i64) void {
+    var anchor bool = false;
+    var tag bool = false;
+    while yaml_ch(s) == 38 || yaml_ch(s) == 33 {
+        var pos i64 = s.pos;
+        var kind i64 = yaml_property(s, flow);
+        if (kind == TOK_YAML_ANCHOR && anchor) || (kind == TOK_YAML_TAG && tag) {
+            yaml_fail_at(s, pos, "duplicate node property");
+            return;
+        }
+        if kind == TOK_YAML_ANCHOR { anchor = true; }
+        else { tag = true; }
+        if flow { yaml_flow_space(s, min_indent); }
+        else { yaml_hspace(s); }
+    }
+}
+
+func yaml_flow_collection(s *YamlScan, min_indent i64, depth i64) void {
+    var sequence bool = yaml_ch(s) == 91;
+    var close i64 = 125;
+    if sequence { close = 93; yaml_symbol(s, TOK_YAML_FLOW_SEQ, "["); }
+    else { yaml_symbol(s, TOK_YAML_MAP, "{"); }
+    s.pos = s.pos + 1;
+    yaml_flow_space(s, min_indent);
+    while yaml_ch(s) != 0 && yaml_ch(s) != close {
+        var start i64 = s.pos;
+        var explicit bool = yaml_indicator(s, s.pos, 63);
+        if explicit { s.pos = s.pos + 1; yaml_flow_space(s, min_indent); }
+        var c i64 = yaml_ch(s);
+        var next i64 = yaml_byte(s, s.pos + 1);
+        if (c == 58 && (yaml_separation(next) || yaml_delimiter(next))) ||
+           (explicit && (c == 44 || c == close)) { yaml_empty(s); }
+        else { yaml_inline(s, true, min_indent, depth, true); }
+        yaml_flow_space(s, min_indent);
+        if s.error != nil { return; }
+        if yaml_ch(s) == 58 {
+            if sequence && !explicit && yaml_line(s, start) != yaml_line(s, s.pos) {
+                yaml_fail(s, "implicit flow key must be on one line");
+                return;
+            }
+            if sequence { yaml_symbol(s, TOK_YAML_PAIR, ":"); }
+            s.pos = s.pos + 1;
+            yaml_flow_space(s, min_indent);
+            c = yaml_ch(s);
+            if c == close || c == 44 { yaml_empty(s); }
+            else { yaml_inline(s, true, min_indent, depth, true); }
+        } else if !sequence || explicit {
+            if sequence { yaml_symbol(s, TOK_YAML_PAIR, ":"); }
+            yaml_empty(s);
+        }
+        yaml_flow_space(s, min_indent);
+        if yaml_ch(s) != 44 { break; }
+        s.pos = s.pos + 1;
+        yaml_flow_space(s, min_indent);
+    }
+    if yaml_ch(s) != close { yaml_fail(s, "expected comma or flow collection end"); return; }
+    yaml_token(s, TOK_YAML_CLOSE, s.pos, s.pos + 1, nil);
+    s.pos = s.pos + 1;
+}
+
+func yaml_inline(s *YamlScan, flow bool, min_indent i64, depth i64, folded bool) void {
+    if depth > 24 { yaml_fail(s, "YAML nesting exceeds 24 levels"); return; }
+    var before i64 = s.pos;
+    yaml_properties(s, flow, min_indent);
+    var c i64 = yaml_ch(s);
+    if c == 42 {
+        if s.pos != before { yaml_fail(s, "an alias cannot have properties"); return; }
+        yaml_property(s, flow);
+    } else if c == 34 || c == 39 { yaml_quoted(s, min_indent); }
+    else if c == 91 || c == 123 { yaml_flow_collection(s, min_indent, depth + 1); }
+    else if s.pos != before && (yaml_separation(c) || c == 35 || c == 58 || flow && yaml_delimiter(c)) {
+        yaml_empty(s);
+    } else { yaml_plain(s, flow, min_indent, folded); }
+}
+
+func yaml_nested(s *YamlScan, parent i64, depth i64, indentless bool) void {
+    yaml_finish_line(s);
+    var indent i64 = s.pos - yaml_line(s, s.pos);
+    if yaml_ch(s) == 0 || yaml_boundary(s, s.pos) ||
+       (indent <= parent && !(indentless && indent == parent && yaml_indicator(s, s.pos, 45))) {
+        yaml_empty(s);
+        return;
+    }
+    yaml_block(s, indent, parent, depth, true);
+}
+
+func yaml_block_sequence(s *YamlScan, indent i64, depth i64) void {
+    yaml_symbol(s, TOK_YAML_SEQ, "[");
+    while yaml_ch(s) != 0 && s.pos - yaml_line(s, s.pos) == indent && yaml_indicator(s, s.pos, 45) {
+        s.pos = s.pos + 1;
+        var space i64 = s.pos;
+        yaml_hspace(s);
+        if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+        if yaml_ch(s) == 0 || yaml_break(yaml_ch(s)) { yaml_nested(s, indent, depth, false); }
+        else {
+            if yaml_indicator(s, s.pos, 45) || yaml_block_colon(s, s.pos) >= 0 {
+                var i i64 = space;
+                while i < s.pos {
+                    if yaml_byte(s, i) == 9 { yaml_fail_at(s, i, "tab cannot indent a compact collection"); return; }
+                    i = i + 1;
+                }
+            }
+            yaml_block(s, s.pos - yaml_line(s, s.pos), indent, depth, true);
+        }
+    }
+    yaml_symbol(s, TOK_YAML_CLOSE, "]");
+}
+
+func yaml_block_value(s *YamlScan, indent i64, depth i64, compact bool) void {
+    s.pos = s.pos + 1;
+    yaml_hspace(s);
+    if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+    if yaml_ch(s) == 0 || yaml_break(yaml_ch(s)) {
+        yaml_nested(s, indent, depth, true);
+    } else {
+        yaml_block(s, s.pos - yaml_line(s, s.pos), indent, depth, compact);
+    }
+}
+
+func yaml_block_map(s *YamlScan, indent i64, depth i64) void {
+    yaml_symbol(s, TOK_YAML_MAP, "{");
+    while yaml_ch(s) != 0 && s.pos - yaml_line(s, s.pos) == indent && !yaml_boundary(s, s.pos) {
+        if yaml_indicator(s, s.pos, 63) {
+            s.pos = s.pos + 1;
+            yaml_hspace(s);
+            if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+            if yaml_separation(yaml_ch(s)) { yaml_nested(s, indent, depth, false); }
+            else { yaml_block(s, s.pos - yaml_line(s, s.pos), indent, depth, true); }
+            if s.pos - yaml_line(s, s.pos) == indent && yaml_indicator(s, s.pos, 58) {
+                yaml_block_value(s, indent, depth, true);
+            } else { yaml_empty(s); }
+        } else {
+            var colon i64 = yaml_block_colon(s, s.pos);
+            if colon < 0 { break; }
+            if s.pos == colon { yaml_empty(s); }
+            else { yaml_inline(s, false, indent + 1, depth, false); }
+            yaml_hspace(s);
+            if s.pos != colon { yaml_fail(s, "expected a single-line mapping key"); return; }
+            yaml_block_value(s, indent, depth, false);
+        }
+    }
+    yaml_symbol(s, TOK_YAML_CLOSE, "}");
+}
+
+func yaml_block(s *YamlScan, indent i64, parent i64, depth i64, compact bool) void {
+    if depth > 24 { yaml_fail(s, "YAML nesting exceeds 24 levels"); return; }
+    if compact && yaml_indicator(s, s.pos, 45) {
+        yaml_block_sequence(s, indent, depth + 1);
+        return;
+    }
+    if compact && (yaml_indicator(s, s.pos, 63) || yaml_block_colon(s, s.pos) >= 0) {
+        yaml_block_map(s, indent, depth + 1);
+        return;
+    }
+
+    var start i64 = s.pos;
+    yaml_properties(s, false, 0);
+    var property bool = s.pos != start;
+    var c i64 = yaml_ch(s);
+    if property && (yaml_break(c) || c == 35 || c == 0) {
+        if c == 35 { s.pos = yaml_line_end(s, s.pos); }
+        yaml_nested(s, parent, depth + 1, indent > parent);
+        return;
+    }
+    if c == 124 || c == 62 {
+        yaml_block_scalar(s, parent);
+        yaml_skip_lines(s);
+        return;
+    }
+    if c == 0 { yaml_empty(s); return; }
+    if property && c == 42 { yaml_fail(s, "an alias cannot have properties"); return; }
+    yaml_inline(s, false, parent + 1, depth + 1, true);
+    yaml_finish_line(s);
+}
+
+func yaml_directive(s *YamlScan, profile *TokProfile, seen *u8) void {
+    var start i64 = s.pos;
+    var end i64 = yaml_line_end(s, start);
+    var line *u8 = str_dup_n(s.text + start, end - start);
+    var t *Tokenizer = tok_new_profile(line, profile);
+    tok_next(t);
+    var name *u8 = tok_text(t);
+    var name_end i64 = tok_end_offset(t);
+    tok_next(t);
+    if streq(name, "YAML") {
+        if map_has(seen, name) || !yaml_horizontal(yaml_byte(s, start + name_end)) ||
+           tok_kind(t) != TOK_NUMBER {
+            yaml_fail(s, "invalid or repeated YAML directive");
+            return;
+        }
+        var version_start i64 = start + tok_start_offset(t);
+        var trailing i64 = version_start;
+        while trailing < end && !yaml_horizontal(yaml_byte(s, trailing)) {
+            trailing = trailing + 1;
+        }
+        var version *u8 = str_dup_n(s.text + version_start, trailing - version_start);
+        while trailing < end && yaml_horizontal(yaml_byte(s, trailing)) { trailing = trailing + 1; }
+        if strlen(version) != 3 || *version != 49 || *(version + 1) != 46 ||
+           !tok_is_digit(*(version + 2)) || (trailing < end && yaml_byte(s, trailing) != 35) {
+            yaml_fail(s, "invalid YAML version directive");
+            return;
+        }
+        map_set(seen, name, 1);
+    } else if streq(name, "TAG") {
+        var handle_start i64 = start + name_end;
+        while yaml_horizontal(yaml_byte(s, handle_start)) { handle_start = handle_start + 1; }
+        var handle_end i64 = handle_start;
+        while handle_end < end && !yaml_horizontal(yaml_byte(s, handle_end)) { handle_end = handle_end + 1; }
+        var prefix i64 = handle_end;
+        while yaml_horizontal(yaml_byte(s, prefix)) { prefix = prefix + 1; }
+        var prefix_end i64 = prefix;
+        while prefix_end < end && !yaml_horizontal(yaml_byte(s, prefix_end)) { prefix_end = prefix_end + 1; }
+        var tail i64 = prefix_end;
+        while yaml_horizontal(yaml_byte(s, tail)) { tail = tail + 1; }
+        var tag_handle *u8 = str_dup_n(s.text + handle_start, handle_end - handle_start);
+        if handle_start == handle_end || yaml_byte(s, handle_start) != 33 ||
+           yaml_byte(s, handle_end - 1) != 33 || prefix == prefix_end ||
+           yaml_byte(s, prefix) == 35 || (tail < end && yaml_byte(s, tail) != 35) || map_has(seen, tag_handle) {
+            yaml_fail(s, "invalid or repeated TAG directive");
+            return;
+        }
+        map_set(seen, tag_handle, 1);
+        map_set(s.tags, tag_handle, str_dup_n(s.text + prefix, prefix_end - prefix));
+    }
+    s.pos = yaml_next_line(s, end);
+    yaml_skip_lines(s);
+}
+
+func yaml_scan(s *YamlScan) void {
+    // Directive names and version tokens fit the shared scanner profile.
+    // Everything below the directive line uses the YAML token stream.
+    var profile *TokProfile = tok_profile_new(TOK_NUM_DEFAULT, "-", "#", nil, nil);
+    yaml_skip_lines(s);
+    var permit_directives bool = true;
+    var implicit bool = true;
+    while yaml_ch(s) != 0 {
+        // A prefix resets the logical margin without moving any source spans.
+        while yaml_bom(s, s.pos) {
+            s.pos = s.pos + 3;
+            s.prefix_end = s.pos;
+            yaml_skip_lines(s);
+        }
+        if yaml_ch(s) == 0 { return; }
+        s.tags = map_new();
+        map_set(s.tags, "!", "!");
+        map_set(s.tags, "!!", "tag:yaml.org,2002:");
+        var directives *u8 = map_new();
+        var had_directive bool = false;
+        while yaml_ch(s) == 37 && s.pos == yaml_line(s, s.pos) && permit_directives {
+            had_directive = true;
+            yaml_directive(s, profile, directives);
+        }
+        var explicit bool = yaml_marker(s, s.pos, 45);
+        if had_directive && !explicit { yaml_fail(s, "expected '---' after directives"); return; }
+        if yaml_marker(s, s.pos, 46) {
+            s.pos = s.pos + 3;
+            yaml_finish_line(s);
+            permit_directives = true;
+            implicit = true;
+            continue;
+        }
+        if !explicit && !implicit { yaml_fail(s, "expected document start marker"); return; }
+        if s.error != nil { return; }
+        yaml_symbol(s, TOK_YAML_DOC, "document");
+        if explicit {
+            s.pos = s.pos + 3;
+            yaml_hspace(s);
+            if yaml_ch(s) == 35 { s.pos = yaml_line_end(s, s.pos); }
+            if yaml_separation(yaml_ch(s)) { yaml_nested(s, -1, 0, false); }
+            else { yaml_block(s, s.pos - yaml_line(s, s.pos), -1, 0, false); }
+        } else {
+            yaml_block(s, s.pos - yaml_line(s, s.pos), -1, 0, true);
+        }
+        yaml_symbol(s, TOK_YAML_END, "document end");
+        permit_directives = false;
+        implicit = false;
+    }
+}

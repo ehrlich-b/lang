@@ -539,6 +539,8 @@ verify: build
 else ifeq ($(VERIFY_CASE),two-readers)
 verify:
 	python3 -B test/reader_author/lexer_profile.py --case two-readers
+else ifeq ($(VERIFY_CASE),yaml)
+verify: yaml-test
 else ifeq ($(VERIFY_CASE),contracts)
 verify:
 	python3 -B test/reader_author/captures.py --case contracts
@@ -561,7 +563,9 @@ else ifeq ($(VERIFY_CASE),zig)
 verify: build
 	python3 -B example/zig/score.py --compiler $(LANG_NEXT)
 else
+# The YAML development build shares generated inputs with bootstrap verification.
 verify: bootstrap-verify
+	$(MAKE) yaml-test
 	$(MAKE) c-reader-test C_LANG=$(BOOTSTRAP_VERIFY_DIR)/kernel2
 	python3 -B test/reader_author/editor.py --compiler $(BOOTSTRAP_VERIFY_DIR)/kernel2
 	python3 -B test/reader_author/demo.py --case stranger
@@ -869,3 +873,15 @@ SCALE_DIR ?= out/scale-tariff
 SCALE_LINES ?= 100000 1000000
 scale-tariff: build
 	python3 examples/dsl-compare/scale.py --work "$(SCALE_DIR)" --lines $(SCALE_LINES) --clang "$(CLANG)" $(if $(SCALE_BASE),--base "$(SCALE_BASE)") $(if $(SCALE_RUNS),--runs "$(SCALE_RUNS)") $(if $(filter 1,$(SCALE_ASSERT)),--assert-scale)
+
+# Standalone YAML reader and its native-program checks.
+.PHONY: yaml yaml-test yaml-score
+yaml: build
+	$(LANG_NEXT) compiler yaml example/yaml/yaml.lang --runtime example/yaml/runtime.lang -o out/yamlc
+
+yaml-test: yaml
+	python3 -B example/yaml/test/check.py out/yamlc
+
+yaml-score: yaml
+	@test -n "$(YAML_TEST_SUITE)" || { echo "Set YAML_TEST_SUITE to a yaml-test-suite data directory" >&2; exit 1; }
+	python3 -B example/yaml/test/check.py out/yamlc --suite "$(YAML_TEST_SUITE)"

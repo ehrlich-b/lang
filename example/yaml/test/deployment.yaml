@@ -1,0 +1,13 @@
+# Deployment settings retain their types and document boundaries.
+%YAML 1.2
+---
+service:
+  name: 'map''s edge'
+  enabled: TRUE
+  limits: [0x20, .75, 1e+2, null]
+labels:
+- blue
+- green
+...
+mirror: {name: "caf\u00e9", ports: [8080, 8443,]}
+checks: [listener: healthy, idle]

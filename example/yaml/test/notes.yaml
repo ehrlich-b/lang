@@ -1,0 +1,12 @@
+saved: &profile
+  name: elk
+  literal: |-
+    quiet
+    path
+  folded: >+
+    across the
+    valley
+
+deployed: *profile
+forced: !!str 007
+controls: "a\0b\t"

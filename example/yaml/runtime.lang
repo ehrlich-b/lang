@@ -1,0 +1,6 @@
+include "std/core.lang"
+
+// Each argument is a validated JSON document compiled into the executable.
+func yaml_print_document(json *u8) void {
+    println(json);
+}

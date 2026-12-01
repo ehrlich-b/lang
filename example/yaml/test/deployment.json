@@ -1,0 +1,2 @@
+{"service":{"name":"map's edge","enabled":true,"limits":[32,0.75,100,null]},"labels":["blue","green"]}
+{"mirror":{"name":"café","ports":[8080,8443]},"checks":[{"listener":"healthy"},"idle"]}
