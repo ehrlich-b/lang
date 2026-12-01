@@ -14,6 +14,9 @@ HERE = Path(__file__).resolve().parent
 TOP = HERE.parent.parent
 RUN_DIRECTIVE = re.compile(rb"^// run[ \t\r]*$", re.MULTILINE)
 EXPECTED = re.compile(r"^// Output: (.+)$", re.MULTILINE)
+CORPUS_TOTAL = 112
+UPSTREAM_TOTAL = 145
+UPSTREAM_MINIMUM = 38
 
 
 def command(args, env, seconds=35):
@@ -93,9 +96,9 @@ def check_group(title, sources, compiler, work, env, oracle, minimum, total, all
 
     print(f"{title} {counts.get('pass', 0)}/{len(sources)} pass, "
           f"{counts.get('refused', 0)} refused, {counts.get('crash', 0)} crashes", flush=True)
-    good = counts.get("pass", 0) >= minimum and len(sources) >= total
+    good = counts.get("pass", 0) >= minimum and len(sources) == total
     if allow_refusal:
-        good &= counts.get("pass", 0) + counts.get("refused", 0) == total == len(sources)
+        good &= counts.get("pass", 0) + counts.get("refused", 0) == total
     else:
         good &= counts.get("pass", 0) == len(sources)
     return good, results
@@ -152,13 +155,15 @@ def main():
     good = True
     if args.group in {"all", "corpus", "verify"}:
         corpus = sorted((HERE / "corpus").glob("*.go"))
-        good, _ = check_group("corpus", corpus, compiler, work, env, oracle, 100, 100, False)
+        good, _ = check_group("corpus", corpus, compiler, work, env, oracle,
+                              CORPUS_TOTAL, CORPUS_TOTAL, False)
     if args.group == "verify":
         check_refusals(compiler, work, env)
     if args.group in {"all", "upstream"}:
         suite = sorted(path for path in (args.goroot.resolve() / "test").glob("*.go")
                        if RUN_DIRECTIVE.search(path.read_bytes()))
-        upstream, results = check_group("upstream", suite, compiler, work, env, oracle, 30, 145, True)
+        upstream, results = check_group("upstream", suite, compiler, work, env, oracle,
+                                        UPSTREAM_MINIMUM, UPSTREAM_TOTAL, True)
         good &= upstream
         if args.check_readme:
             good &= check_readme(results)
