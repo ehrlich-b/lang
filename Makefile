@@ -576,6 +576,7 @@ verify: bootstrap-verify
 	$(MAKE) kaleidoscope-verify KALEIDOSCOPE_COMPILER="$(BOOTSTRAP_VERIFY_DIR)/kernel2"
 ifeq ($(PLATFORM)-$(BUILD_ARCH),linux-x86_64)
 	python3 -B example/zig/score.py --compiler $(BOOTSTRAP_VERIFY_DIR)/kernel2
+	$(MAKE) go-verify GO_LANG=$(BOOTSTRAP_VERIFY_DIR)/kernel2
 endif
 	$(MAKE) commonmark-test COMMONMARK_LANG="$(BOOTSTRAP_VERIFY_DIR)/kernel2"
 endif
@@ -890,6 +891,27 @@ lox-score: build
 .PHONY: scoreboard
 scoreboard:
 	JOBS=2 python3 scripts/scoreboard.py
+
+# Build and score the Go reader using the public standalone-compiler driver.
+.PHONY: go-reader go-score go-verify
+GO_WORK ?= $(abspath out/go-work)
+GO_LANG ?= out/lang_next
+GO_SCORE_GROUP ?= all
+
+go-reader:
+	@test -x "$(GO_LANG)" || { $(MAKE) init && $(MAKE) build; }
+	@mkdir -p out "$(GO_WORK)/tmp"
+	@set -e; staged=$$(mktemp -d out/.go-reader.XXXXXX); \
+	trap 'rm -rf "$$staged"' EXIT; \
+	env TMPDIR="$(GO_WORK)/tmp" LANGBE=llvm LANGOS=linux "$(GO_LANG)" compiler go example/go/reader.lang --runtime example/go/runtime.lang -o "$$staged/go-reader"; \
+	mv -f "$$staged/go-reader" out/go-reader
+
+go-score: go-reader
+	@test -n "$(GOROOT_REF)" || { echo "Set GOROOT_REF to the reference Go distribution"; exit 1; }
+	python3 -B test/go/score.py --compiler out/go-reader --work "$(GO_WORK)" --goroot "$(GOROOT_REF)" --group "$(GO_SCORE_GROUP)" $(GO_SCORE_FLAGS)
+
+go-verify: go-reader
+	python3 -B test/go/score.py --compiler out/go-reader --work "$(GO_WORK)" --group verify
 
 .PHONY: scale-tariff
 SCALE_DIR ?= out/scale-tariff

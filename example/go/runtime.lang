@@ -1,0 +1,1268 @@
+// Native data model for the Go reader. Generated code owns control flow.
+include "std/core.lang"
+
+struct GoType { kind i64; key i64; elem i64; count i64; name *u8; fields *u8; }
+struct GoValue {
+    typ i64;
+    bits u64;
+    real i64;
+    text *u8;
+    cells **GoCell;
+    len i64;
+    cap i64;
+    table *GoMap;
+    ref *GoCell;
+    code fn(*GoEnv, *GoValue) *GoValue;
+    env *GoEnv;
+    recv *GoValue;
+    spread *GoValue;
+}
+struct GoCell { typ i64; value *GoValue; }
+struct GoTarget { cell *GoCell; map *GoValue; key *GoValue; }
+struct GoEnv { parent *GoEnv; name i64; cell *GoCell; }
+struct GoEntry { key *GoValue; cell *GoCell; live i64; }
+struct GoMap { entries *u8; }
+struct GoMethod { owner i64; name *u8; callable *GoValue; }
+struct GoDefer { next *GoDefer; callable *GoValue; args *GoValue; }
+
+extern func strtod(s *u8, end **u8) f64;
+extern func strtoull(s *u8, end **u8, base i32) u64;
+extern func strfromd(dst *u8, length i64, format *u8, val f64) i64;
+
+var go_types *u8 = nil;
+var go_methods *u8 = nil;
+var go_globals *GoEnv = nil;
+var go_error_type i64 = 0;
+
+func go_trap(why *u8) void {
+    eprint("panic: ");
+    eprintln(why);
+    exit(2);
+}
+
+func go_type_get(t i64) *GoType { return vec_get(go_types, t); }
+func go_kind(t i64) i64 {
+    if t == -6 { return 14; } // Untyped string constants have string operations.
+    if t < 0 { return t; }
+    return go_type_get(t).kind;
+}
+func go_add_type(kind i64, key i64, elem i64, count i64, name *u8) i64 {
+    if go_types == nil {
+        go_types = vec_new(32);
+        go_methods = vec_new(8);
+    }
+    var typ *GoType = calloc(1, 8 * 6);
+    typ.kind = kind;
+    typ.key = key;
+    typ.elem = elem;
+    typ.count = count;
+    typ.name = name;
+    typ.fields = vec_new(4);
+    var index i64 = vec_len(go_types);
+    vec_push(go_types, typ);
+    return index;
+}
+func go_add_field(typ i64, name *u8, field i64) void {
+    var spec *GoType = calloc(1, 8 * 6);
+    spec.elem = field;
+    spec.name = name;
+    vec_push(go_type_get(typ).fields, spec);
+}
+func go_shape(kind i64, key i64, elem i64, count i64) i64 {
+    var i i64 = 0;
+    while i < vec_len(go_types) {
+        var t *GoType = go_type_get(i);
+        if *t.name == 0 && t.kind == kind && t.key == key && t.elem == elem && t.count == count { return i; }
+        i = i + 1;
+    }
+    return go_add_type(kind, key, elem, count, "");
+}
+
+func go_value(typ i64) *GoValue {
+    var v *GoValue = calloc(1, 8 * 13);
+    v.typ = typ;
+    return v;
+}
+// The core's legacy dereference assignment stores a single word.
+func go_clone(v *GoValue, typ i64) *GoValue {
+    var copy *GoValue = go_value(typ);
+    copy.bits = v.bits; copy.real = v.real; copy.text = v.text;
+    copy.cells = v.cells; copy.len = v.len; copy.cap = v.cap;
+    copy.table = v.table; copy.ref = v.ref; copy.code = v.code;
+    copy.env = v.env; copy.recv = v.recv; copy.spread = v.spread;
+    return copy;
+}
+func go_int(typ i64, bits u64) *GoValue {
+    var v *GoValue = go_value(typ);
+    var k i64 = go_kind(typ);
+    if k == 2 { bits = cast(u64, cast(i64, cast(i8, bits))); }
+    if k == 3 { bits = cast(u64, cast(i64, cast(i16, bits))); }
+    if k == 4 { bits = cast(u64, cast(i64, cast(i32, bits))); }
+    if k == 7 { bits = bits & 255; }
+    if k == 8 { bits = bits & 65535; }
+    if k == 9 { bits = bits & 4294967295; }
+    v.bits = bits;
+    return v;
+}
+func go_integer(digits *u8, base i64, typ i64) *GoValue {
+    return go_int(typ, strtoull(digits, nil, cast(i32, base)));
+}
+func go_float(typ i64, number f64) *GoValue {
+    var v *GoValue = go_value(typ);
+    if go_kind(typ) == 12 { number = cast(f64, cast(f32, number)); }
+    v.real = bitcast(i64, number);
+    return v;
+}
+func go_real(v *GoValue) f64 { var bits i64 = v.real; return bitcast(f64, bits); }
+func go_constant_number(v *GoValue) *GoValue {
+    // Go's numeric constants have no negative zero.
+    if v.real == (cast(i64, 1) << 63) { return go_float(v.typ, cast(f64, 0)); }
+    return v;
+}
+func go_decimal(text *u8) *GoValue { return go_float(-3, strtod(text, nil)); }
+func go_bool(flag bool) *GoValue {
+    if flag { return go_int(13, 1); }
+    return go_int(13, 0);
+}
+func go_truth(v *GoValue) bool { return v.bits != 0; }
+func go_text_len(s *u8, n i64) *GoValue {
+    var v *GoValue = go_value(14);
+    v.text = s;
+    v.len = n;
+    return v;
+}
+func go_string(s *u8) *GoValue { return go_text_len(s, strlen(s)); }
+func go_untyped_string(v *GoValue) *GoValue { return go_clone(v, -6); }
+func go_concat(a *GoValue, b *GoValue) *GoValue {
+    var buf *u8 = calloc(a.len + b.len + 1, 1);
+    if a.len != 0 { memcpy(buf, a.text, a.len); }
+    if b.len != 0 { memcpy(buf + a.len, b.text, b.len); }
+    return go_text_len(buf, a.len + b.len);
+}
+func go_codepoint(n i64) *GoValue {
+    if n < 0 || n > 1114111 || (n >= 55296 && n < 57344) { n = 65533; }
+    var out *u8 = calloc(5, 1);
+    if n < 128 { out[0] = cast(u8, n); return go_text_len(out, 1); }
+    if n < 2048 {
+        out[0] = cast(u8, 192 | (n >> 6)); out[1] = cast(u8, 128 | (n & 63));
+        return go_text_len(out, 2);
+    }
+    if n < 65536 {
+        out[0] = cast(u8, 224 | (n >> 12)); out[1] = cast(u8, 128 | ((n >> 6) & 63));
+        out[2] = cast(u8, 128 | (n & 63)); return go_text_len(out, 3);
+    }
+    out[0] = cast(u8, 240 | (n >> 18)); out[1] = cast(u8, 128 | ((n >> 12) & 63));
+    out[2] = cast(u8, 128 | ((n >> 6) & 63)); out[3] = cast(u8, 128 | (n & 63));
+    return go_text_len(out, 4);
+}
+
+func go_cell(typ i64, value *GoValue) *GoCell {
+    var c *GoCell = calloc(1, 8 * 2);
+    c.typ = typ;
+    c.value = value;
+    return c;
+}
+func go_storage(typ i64, length i64, capacity i64) *GoValue {
+    if length < 0 || capacity < length || capacity > 10000000 { go_trap("invalid size"); }
+    var v *GoValue = go_value(typ);
+    v.len = length;
+    v.cap = capacity;
+    v.cells = calloc(capacity + 1, 8);
+    return v;
+}
+func go_zero(typ i64) *GoValue {
+    var k i64 = go_kind(typ);
+    if k == 14 {
+        var s *GoValue = go_string("");
+        s.typ = typ;
+        return s;
+    }
+    if k == 19 || k == 20 {
+        var t *GoType = go_type_get(typ);
+        var n i64 = t.count;
+        if k == 20 { n = vec_len(t.fields); }
+        var v *GoValue = go_storage(typ, n, n);
+        if k == 19 { return v; }
+        {
+            var i i64 = 0;
+            while i < n {
+                var elem i64 = t.elem;
+                if k == 20 {
+                    var spec *GoType = vec_get(t.fields, i);
+                    elem = spec.elem;
+                }
+                v.cells[i] = go_cell(elem, go_zero(elem));
+                i = i + 1;
+            }
+        }
+        return v;
+    }
+    return go_value(typ);
+}
+func go_element(v *GoValue, index i64) *GoCell {
+    var c *GoCell = v.cells[index];
+    if c == nil {
+        var elem i64 = go_type_get(v.typ).elem;
+        c = go_cell(elem, go_zero(elem));
+        v.cells[index] = c;
+    }
+    return c;
+}
+func go_copy(v *GoValue) *GoValue {
+    var k i64 = go_kind(v.typ);
+    if k != 19 && k != 20 { return v; }
+    var copy *GoValue = go_storage(v.typ, v.len, v.len);
+    {
+        var i i64 = 0;
+        while i < v.len {
+            var c *GoCell = v.cells[i];
+            if c != nil { copy.cells[i] = go_cell(c.typ, go_copy(c.value)); }
+            i = i + 1;
+        }
+    }
+    return copy;
+}
+func go_number(v *GoValue) f64 {
+    var k i64 = go_kind(v.typ);
+    if k == 11 || k == 12 || k == -3 { return go_real(v); }
+    if k >= 6 && k <= 10 { return cast(f64, v.bits); }
+    return cast(f64, cast(i64, v.bits));
+}
+func go_default(v *GoValue) *GoValue {
+    if v.typ == -2 { return go_int(1, v.bits); }
+    if v.typ == -3 { return go_float(11, go_real(v)); }
+    if v.typ == -4 { return go_int(4, v.bits); }
+    if v.typ == -6 { return go_clone(v, 14); }
+    return v;
+}
+func go_dynamic(v *GoValue) *GoValue {
+    if go_kind(v.typ) != 15 { return v; }
+    if v.recv == nil { return go_value(0); }
+    return v.recv;
+}
+func go_convert(typ i64, v *GoValue) *GoValue {
+    if typ < 0 { return go_default(v); }
+    if v.typ == typ { return v; }
+    var k i64 = go_kind(typ);
+    v = go_dynamic(v);
+    if k == 15 {
+        var box *GoValue = go_value(typ);
+        if v.typ != 0 { box.recv = go_copy(go_default(v)); }
+        return box;
+    }
+    var old i64 = go_kind(v.typ);
+    if v.typ == typ { return v; }
+    if k == 11 || k == 12 { return go_float(typ, go_number(v)); }
+    if k >= 1 && k <= 10 {
+        var bits u64 = v.bits;
+        if old == 11 || old == 12 || old == -3 {
+            if k >= 6 { bits = cast(u64, go_real(v)); } else { bits = cast(u64, cast(i64, go_real(v))); }
+        }
+        return go_int(typ, bits);
+    }
+    if k == 17 && old == 14 { return go_string_slice(typ, v); }
+    if k == 14 && old != 14 {
+        var str *GoValue = nil;
+        if old == 17 { str = go_slice_string(v); }
+        else { str = go_codepoint(cast(i64, v.bits)); }
+        str.typ = typ;
+        return str;
+    }
+    return go_clone(v, typ);
+}
+func go_put(slot *GoCell, v *GoValue) void {
+    if slot == nil { return; }
+    if slot.typ < 0 { slot.typ = go_default(v).typ; }
+    var converted *GoValue = go_convert(slot.typ, v);
+    var k i64 = go_kind(converted.typ);
+    // Preserve addresses of existing fields/array elements on aggregate assignment.
+    if (k == 19 || k == 20) && slot.value != nil && slot.value.typ == converted.typ {
+        {
+            var i i64 = 0;
+            while i < converted.len {
+                var dst *GoCell = slot.value.cells[i];
+                var src *GoCell = converted.cells[i];
+                if src != nil { go_put(go_element(slot.value, i), src.value); }
+                else if dst != nil { go_put(dst, go_zero(dst.typ)); }
+                i = i + 1;
+            }
+        }
+    } else { slot.value = go_copy(converted); }
+}
+func go_bind(env *GoEnv, name i64, typ i64, value *GoValue) *GoEnv {
+    var scope *GoEnv = calloc(1, 8 * 3);
+    scope.parent = env;
+    scope.name = name;
+    if value.typ == -5 { scope.cell = go_cell(-1, value); return scope; }
+    if typ < 0 { typ = go_default(value).typ; }
+    scope.cell = go_cell(typ, nil);
+    go_put(scope.cell, value);
+    return scope;
+}
+func go_lookup(env *GoEnv, name i64) *GoCell {
+    while env != nil {
+        if env.name == name { return env.cell; }
+        env = env.parent;
+    }
+    go_trap("unbound variable");
+    return nil;
+}
+func go_load(c *GoCell) *GoValue { return c.value; }
+func go_address(c *GoCell) *GoValue {
+    var v *GoValue = go_value(go_shape(21, 0, c.typ, 0));
+    v.ref = c;
+    return v;
+}
+func go_deref(v *GoValue) *GoCell {
+    if v.ref == nil { go_trap("nil pointer dereference"); }
+    return v.ref;
+}
+
+func go_list() *GoValue { return go_storage(-1, 0, 4); }
+func go_list_push(list *GoValue, v *GoValue) *GoValue {
+    if list.len == list.cap {
+        var next **GoCell = calloc(list.cap * 2, 8);
+        {
+            var i i64 = 0;
+            while i < list.len {
+                next[i] = list.cells[i];
+                i = i + 1;
+            }
+        }
+        free(list.cells);
+        list.cells = next;
+        list.cap = list.cap * 2;
+    }
+    list.cells[list.len] = go_cell(-1, go_copy(v));
+    list.len = list.len + 1;
+    return list;
+}
+func go_item(values *GoValue, i i64) *GoValue {
+    if values.typ == -1 {
+        if i >= values.len { go_trap("missing value"); }
+        return values.cells[i].value;
+    }
+    if i != 0 { go_trap("expected multiple values"); }
+    return values;
+}
+func go_flatten(values *GoValue) *GoValue {
+    if values.spread == nil && values.len == 1 && go_item(values, 0).typ == -1 { return go_item(values, 0); }
+    return values;
+}
+func go_result(values *GoValue) *GoValue {
+    if values.len == 1 { return go_item(values, 0); }
+    return values;
+}
+
+func go_zero_size(typ i64) bool {
+    var k i64 = go_kind(typ);
+    if k == 19 { return go_type_get(typ).count == 0 || go_zero_size(go_type_get(typ).elem); }
+    if k == 20 { return vec_len(go_type_get(typ).fields) == 0; }
+    return false;
+}
+func go_compare(a *GoValue, b *GoValue) i64 {
+    var k i64 = go_kind(a.typ);
+    var other i64 = go_kind(b.typ);
+    if k == 15 || other == 15 {
+        a = go_default(go_dynamic(a));
+        b = go_default(go_dynamic(b));
+        if a.typ != b.typ { return 1; }
+        return go_compare(a, b);
+    }
+    if k == 14 && other == 14 {
+        var n i64 = a.len;
+        if n > b.len { n = b.len; }
+        {
+            var i i64 = 0;
+            while i < n {
+                var x i64 = cast(i64, a.text[i]);
+                var y i64 = cast(i64, b.text[i]);
+                if x < y { return -1; }
+                if x > y { return 1; }
+                i = i + 1;
+            }
+        }
+        if a.len < b.len { return -1; }
+        if a.len > b.len { return 1; }
+        return 0;
+    }
+    if k == 11 || k == 12 || k == -3 || other == 11 || other == 12 || other == -3 {
+        var x f64 = go_number(a); var y f64 = go_number(b);
+        if x < y { return -1; }
+        if x > y { return 1; }
+        if x == y { return 0; }
+        return 2;
+    }
+    if k == 19 || k == 20 {
+        if a.typ != b.typ { return 1; }
+        {
+            var i i64 = 0;
+            while i < a.len {
+                if go_compare(go_element(a, i).value, go_element(b, i).value) != 0 { return 1; }
+                i = i + 1;
+            }
+        }
+        return 0;
+    }
+    if k == 21 && other == 21 {
+        if a.ref == b.ref { return 0; }
+        if a.typ == b.typ && a.ref != nil && b.ref != nil && go_zero_size(a.ref.typ) { return 0; }
+        return 1;
+    }
+    if k == 23 && other == 23 {
+        if a == b { return 0; }
+        return 1;
+    }
+    if k == 0 || other == 0 {
+        var v *GoValue = a;
+        if k == 0 { v = b; k = other; }
+        if k == 0 || (k == 16 && v.code == nil && v.text == nil) ||
+           (k == 17 && v.cells == nil) || (k == 18 && v.table == nil) || (k == 21 && v.ref == nil) {
+            return 0;
+        }
+        return 1;
+    }
+    if (k >= 6 && k <= 10) || (other >= 6 && other <= 10) {
+        if a.bits < b.bits { return -1; }
+        if a.bits > b.bits { return 1; }
+        return 0;
+    }
+    if cast(i64, a.bits) < cast(i64, b.bits) { return -1; }
+    if cast(i64, a.bits) > cast(i64, b.bits) { return 1; }
+    return 0;
+}
+func go_binary(op *u8, a *GoValue, b *GoValue) *GoValue {
+    if streq(op, "==") { return go_bool(go_compare(a, b) == 0); }
+    if streq(op, "!=") { return go_bool(go_compare(a, b) != 0); }
+    if streq(op, "<") { return go_bool(go_compare(a, b) < 0); }
+    if streq(op, "<=") { return go_bool(go_compare(a, b) <= 0); }
+    if streq(op, ">") { return go_bool(go_compare(a, b) == 1); }
+    if streq(op, ">=") { var cmp i64 = go_compare(a, b); return go_bool(cmp == 0 || cmp == 1); }
+    var typ i64 = a.typ;
+    if typ < 0 && (b.typ >= 0 || b.typ == -3 || (typ == -2 && b.typ == -4)) { typ = b.typ; }
+    if streq(op, "<<") || streq(op, ">>") { typ = a.typ; }
+    var k i64 = go_kind(typ);
+    if k == 14 {
+        var s *GoValue = go_concat(a, b);
+        s.typ = typ;
+        return s;
+    }
+    if k == -3 || k == 11 || k == 12 {
+        var x f64 = go_number(a); var y f64 = go_number(b);
+        if streq(op, "+") { return go_float(typ, x + y); }
+        if streq(op, "-") { return go_float(typ, x - y); }
+        if streq(op, "*") { return go_float(typ, x * y); }
+        return go_float(typ, x / y);
+    }
+    var x u64 = a.bits;
+    var y u64 = b.bits;
+    var res u64 = 0;
+    if streq(op, "+") { res = x + y; }
+    else if streq(op, "-") { res = x - y; }
+    else if streq(op, "*") { res = x * y; }
+    else if streq(op, "&") { res = x & y; }
+    else if streq(op, "&^") { res = x & (y ^ cast(u64, -1)); }
+    else if streq(op, "|") { res = x | y; }
+    else if streq(op, "^") { res = x ^ y; }
+    else if streq(op, "<<") {
+        if y < 64 { res = x << y; }
+    } else if streq(op, ">>") {
+        if k >= 6 && k <= 10 {
+            if y < 64 { res = __core_numeric("shr", "u64", "u64", x, y); }
+        } else {
+            if y > 63 { y = 63; }
+            res = cast(u64, cast(i64, x) >> cast(i64, y));
+        }
+    } else {
+        if y == 0 { go_trap("integer divide by zero"); }
+        if k >= 6 && k <= 10 {
+            if streq(op, "/") { res = __core_numeric("div", "u64", "u64", x, y); } else { res = __core_numeric("rem", "u64", "u64", x, y); }
+        } else if x == (cast(u64, 1) << 63) && y == cast(u64, -1) {
+            if streq(op, "/") { res = x; }
+        } else {
+            if streq(op, "/") { res = cast(u64, cast(i64, x) / cast(i64, y)); }
+            else { res = cast(u64, cast(i64, x) % cast(i64, y)); }
+        }
+    }
+    return go_int(typ, res);
+}
+func go_unary(op *u8, x *GoValue) *GoValue {
+    if streq(op, "!") { return go_bool(!go_truth(x)); }
+    if streq(op, "^") { return go_int(x.typ, (x.bits ^ cast(u64, -1))); }
+    if streq(op, "-") {
+        var k i64 = go_kind(x.typ);
+        if k == 11 || k == 12 || k == -3 {
+            var negated *GoValue = go_value(x.typ);
+            negated.real = x.real ^ (cast(i64, 1) << 63);
+            return negated;
+        }
+        return go_int(x.typ, 0 - x.bits);
+    }
+    return x;
+}
+
+func go_map_find(map *GoValue, key *GoValue, create bool) *GoCell {
+    var spec *GoType = go_type_get(map.typ);
+    if map.table == nil {
+        if create { go_trap("assignment to nil map"); }
+        return nil;
+    }
+    key = go_convert(spec.key, key);
+    var entries *u8 = map.table.entries;
+    {
+        var i i64 = 0;
+        while i < vec_len(entries) {
+            var entry *GoEntry = vec_get(entries, i);
+            if entry.live != 0 && entry.key.typ == key.typ && go_compare(entry.key, key) == 0 { return entry.cell; }
+            i = i + 1;
+        }
+    }
+    if !create { return nil; }
+    var e *GoEntry = calloc(1, 8 * 3);
+    e.live = 1;
+    e.key = go_copy(key);
+    e.cell = go_cell(spec.elem, go_zero(spec.elem));
+    vec_push(entries, e);
+    return e.cell;
+}
+func go_index_slot(v *GoValue, key *GoValue) *GoCell {
+    var k i64 = go_kind(v.typ);
+    if k == 21 { v = go_load(go_deref(v)); k = go_kind(v.typ); }
+    var i i64 = cast(i64, key.bits);
+    if (k != 17 && k != 19) || i < 0 || i >= v.len { go_trap("index out of range"); }
+    return go_element(v, i);
+}
+func go_index(v *GoValue, key *GoValue, pair bool) *GoValue {
+    var k i64 = go_kind(v.typ);
+    if k == 18 {
+        var found *GoCell = go_map_find(v, key, false);
+        var value *GoValue = nil;
+        if found == nil { value = go_zero(go_type_get(v.typ).elem); }
+        else { value = go_copy(found.value); }
+        if pair { return go_list_push(go_list_push(go_list(), value), go_bool(found != nil)); }
+        return value;
+    }
+    if k == 14 {
+        var i i64 = cast(i64, key.bits);
+        if i < 0 || i >= v.len { go_trap("string index out of range"); }
+        return go_int(7, cast(u64, v.text[i]));
+    }
+    return go_load(go_index_slot(v, key));
+}
+func go_cell_target(cell *GoCell) *GoTarget {
+    var target *GoTarget = calloc(1, 8 * 3);
+    target.cell = cell;
+    return target;
+}
+func go_index_target(v *GoValue, key *GoValue) *GoTarget {
+    if go_kind(v.typ) != 18 { return go_cell_target(go_index_slot(v, key)); }
+    // Keep the original map and key through RHS evaluation, then resolve the entry on store.
+    var target *GoTarget = calloc(1, 8 * 3);
+    target.map = v;
+    target.key = go_copy(key);
+    return target;
+}
+func go_target_load(target *GoTarget) *GoValue {
+    if target.map != nil { return go_index(target.map, target.key, false); }
+    return go_load(target.cell);
+}
+func go_target_put(target *GoTarget, v *GoValue) void {
+    if target.map != nil { go_put(go_map_find(target.map, target.key, true), v); }
+    else { go_put(target.cell, v); }
+}
+func go_slice(v *GoValue, low *GoValue, high *GoValue, max *GoValue) *GoValue {
+    if go_kind(v.typ) == 21 { v = go_load(go_deref(v)); }
+    var a i64 = 0; var b i64 = v.len; var c i64 = v.cap;
+    var k i64 = go_kind(v.typ);
+    if k == 14 { c = v.len; }
+    if low.typ != 0 { a = cast(i64, low.bits); }
+    if high.typ != 0 { b = cast(i64, high.bits); }
+    if max.typ != 0 { c = cast(i64, max.bits); }
+    if a < 0 || b < a || c < b || (k == 14 && c > v.len) || (k != 14 && c > v.cap) { go_trap("slice bounds out of range"); }
+    if k == 14 { return go_text_len(str_dup_n(v.text + a, b - a), b - a); }
+    var t i64 = v.typ;
+    if k == 19 { t = go_shape(17, 0, go_type_get(t).elem, 0); }
+    var result *GoValue = go_value(t);
+    if v.cells != nil { result.cells = v.cells + a; }
+    result.len = b - a;
+    result.cap = c - a;
+    return result;
+}
+func go_make(typ i64, length i64, capacity i64) *GoValue {
+    var k i64 = go_kind(typ);
+    if k == 18 {
+        var m *GoValue = go_value(typ);
+        m.table = calloc(1, 8);
+        m.table.entries = vec_new(4);
+        return m;
+    }
+    if k != 17 { go_trap("make requires slice or map"); }
+    var v *GoValue = go_storage(typ, length, capacity);
+    var elem i64 = go_type_get(typ).elem;
+    {
+        var i i64 = 0;
+        while i < capacity {
+            v.cells[i] = go_cell(elem, go_zero(elem));
+            i = i + 1;
+        }
+    }
+    return v;
+}
+func go_append(v *GoValue, values *GoValue, start i64) *GoValue {
+    var n i64 = v.len + values.len - start;
+    var result *GoValue = go_clone(v, v.typ);
+    if n > v.cap {
+        var capacity i64 = v.cap * 2;
+        if capacity < n { capacity = n; }
+        result = go_make(v.typ, n, capacity);
+        {
+            var i i64 = 0;
+            while i < v.len {
+                var source *GoCell = v.cells[i];
+                if source != nil { go_put(result.cells[i], source.value); }
+                i = i + 1;
+            }
+        }
+    }
+    result.len = n;
+    {
+        var i i64 = start;
+        while i < values.len {
+            go_put(go_element(result, v.len + i - start), go_item(values, i));
+            i = i + 1;
+        }
+    }
+    return result;
+}
+func go_field_slot(v *GoValue, name *u8) *GoCell {
+    var typ i64 = v.typ;
+    var ptr bool = go_kind(typ) == 21;
+    if ptr { typ = go_type_get(typ).elem; }
+    if go_kind(typ) != 20 { return nil; }
+    var fields *u8 = go_type_get(typ).fields;
+    {
+        var i i64 = 0;
+        while i < vec_len(fields) {
+            var field *GoType = vec_get(fields, i);
+            if streq(field.name, name) {
+                if ptr { v = go_load(go_deref(v)); }
+                return v.cells[i];
+            }
+            i = i + 1;
+        }
+    }
+    return nil;
+}
+func go_set_member(v *GoValue, key *GoValue, value *GoValue) *GoValue {
+    var k i64 = go_kind(v.typ);
+    if k == 20 {
+        if key.typ == 14 { go_put(go_field_slot(v, key.text), value); }
+        else { go_put(v.cells[cast(i64, key.bits)], value); }
+    } else if k == 18 { go_put(go_map_find(v, key, true), value); }
+    else { go_put(go_index_slot(v, key), value); }
+    return v;
+}
+
+func go_closure(code fn(*GoEnv, *GoValue) *GoValue, env *GoEnv, typ i64) *GoValue {
+    var v *GoValue = go_value(typ);
+    v.code = code;
+    v.env = env;
+    return v;
+}
+func go_builtin(name *u8, typ i64) *GoValue {
+    var v *GoValue = go_value(typ);
+    v.text = name;
+    return v;
+}
+func go_caster(typ i64) *GoValue { var v *GoValue = go_value(22); v.bits = cast(u64, typ); return v; }
+func go_register(owner i64, name *u8, value *GoValue) void {
+    var method *GoMethod = calloc(1, 8 * 3);
+    method.owner = owner; method.name = name; method.callable = value;
+    vec_push(go_methods, method);
+}
+func go_register_error(typ i64, method_type i64) void {
+    go_error_type = typ;
+    go_register(23, "Error", go_builtin("error.Error", method_type));
+}
+func go_select(v *GoValue, name *u8, slot *GoCell) *GoValue {
+    v = go_dynamic(v);
+    var field *GoCell = go_field_slot(v, name);
+    if field != nil { return field.value; }
+    var typ i64 = v.typ;
+    var ptr bool = go_kind(typ) == 21;
+    if ptr { typ = go_type_get(v.typ).elem; }
+    {
+        var i i64 = 0;
+        while i < vec_len(go_methods) {
+            var method *GoMethod = vec_get(go_methods, i);
+            var owner i64 = method.owner;
+            var needs_ptr bool = go_kind(owner) == 21;
+            if needs_ptr { owner = go_type_get(owner).elem; }
+            if owner == typ && streq(method.name, name) {
+                var bound *GoValue = go_clone(method.callable, method.callable.typ);
+                if ptr && !needs_ptr { v = go_load(go_deref(v)); }
+                if !ptr && needs_ptr {
+                    if slot == nil { go_trap("pointer receiver requires addressable value"); }
+                    v = go_address(slot);
+                }
+                bound.recv = go_copy(v);
+                return bound;
+            }
+            i = i + 1;
+        }
+    }
+    go_trap(str_concat("unknown selector ", name));
+    return nil;
+}
+func go_assert(v *GoValue, typ i64, pair bool) *GoValue {
+    v = go_dynamic(v);
+    var ok bool = v.typ == typ;
+    if !ok {
+        if !pair { go_trap("type assertion failed"); }
+        v = go_zero(typ);
+    }
+    if pair { return go_list_push(go_list_push(go_list(), v), go_bool(ok)); }
+    return v;
+}
+
+func go_unsigned(n u64, radix u64, upper bool) *u8 {
+    var digits *u8 = "0123456789abcdef";
+    if upper { digits = "0123456789ABCDEF"; }
+    var out *u8 = calloc(65, 1);
+    var i i64 = 64;
+    while true {
+        i = i - 1;
+        out[i] = digits[__core_numeric("rem", "u64", "u64", n, radix)];
+        n = __core_numeric("div", "u64", "u64", n, radix);
+        if n == 0 { return out + i; }
+    }
+    return out + i;
+}
+func go_signed(v *GoValue, radix u64, upper bool) *u8 {
+    var k i64 = go_kind(v.typ);
+    if (k < 6 || k > 10) && cast(i64, v.bits) < 0 {
+        return str_concat("-", go_unsigned(0 - v.bits, radix, upper));
+    }
+    return go_unsigned(v.bits, radix, upper);
+}
+func go_format_float(v *GoValue, verb i64, precision i64) *GoValue {
+    var out *u8 = calloc(420, 1);
+    var format *u8 = calloc(16, 1);
+    format[0] = '%';
+    format[1] = '.';
+    var n f64 = go_real(v);
+    if n != n { return go_string("NaN"); }
+    if n > cast(f64, 0) && n * cast(f64, 0) != cast(f64, 0) { return go_string("+Inf"); }
+    if n < cast(f64, 0) && n * cast(f64, 0) != cast(f64, 0) { return go_string("-Inf"); }
+    if precision < 0 && (verb == 'g' || verb == 'G') {
+        var count i64 = 1;
+        while count <= 17 {
+            format[2] = cast(u8, '0' + count / 10);
+            format[3] = cast(u8, '0' + count % 10);
+            format[4] = cast(u8, verb);
+            strfromd(out, 420, format, n);
+            var rounded f64 = strtod(out, nil);
+            if go_kind(v.typ) == 12 { rounded = cast(f64, cast(f32, rounded)); }
+            if rounded == n { break; }
+            count = count + 1;
+        }
+        var magnitude f64 = n;
+        if n < cast(f64, 0) { magnitude = cast(f64, 0) - n; }
+        if magnitude >= strtod("0.0001", nil) && magnitude < cast(f64, 1000000) {
+            var exponent i64 = 0;
+            while magnitude >= cast(f64, 10) { exponent = exponent + 1; magnitude = magnitude / cast(f64, 10); }
+            while magnitude < cast(f64, 1) { exponent = exponent - 1; magnitude = magnitude * cast(f64, 10); }
+            var places i64 = count - 1 - exponent;
+            if places < 0 { places = 0; }
+            format[2] = cast(u8, '0' + places / 10);
+            format[3] = cast(u8, '0' + places % 10);
+            format[4] = 'f';
+            strfromd(out, 420, format, n);
+        }
+    } else {
+        if precision < 0 { precision = 6; }
+        if precision > 99 { go_trap("format precision exceeds 99"); }
+        format[2] = cast(u8, '0' + precision / 10);
+        format[3] = cast(u8, '0' + precision % 10);
+        format[4] = cast(u8, verb);
+        strfromd(out, 420, format, n);
+    }
+    return go_string(out);
+}
+func go_quote(v *GoValue) *GoValue {
+    var out *GoValue = go_string("\"");
+    {
+        var i i64 = 0;
+        while i < v.len {
+            var c i64 = v.text[i];
+            if c == 7 { out = go_concat(out, go_string("\\a")); }
+            else if c == 8 { out = go_concat(out, go_string("\\b")); }
+            else if c == 10 { out = go_concat(out, go_string("\\n")); }
+            else if c == 13 { out = go_concat(out, go_string("\\r")); }
+            else if c == 9 { out = go_concat(out, go_string("\\t")); }
+            else if c == 11 { out = go_concat(out, go_string("\\v")); }
+            else if c == 12 { out = go_concat(out, go_string("\\f")); }
+            else if c == 34 { out = go_concat(out, go_string("\\\"")); }
+            else if c == 92 { out = go_concat(out, go_string("\\\\")); }
+            else if c < 32 || c == 127 {
+                var hex *u8 = "0123456789abcdef";
+                var escaped *u8 = calloc(5, 1);
+                escaped[0] = 92; escaped[1] = 'x';
+                escaped[2] = hex[c / 16]; escaped[3] = hex[c % 16];
+                out = go_concat(out, go_string(escaped));
+            } else { out = go_concat(out, go_text_len(v.text + i, 1)); }
+            i = i + 1;
+        }
+    }
+    return go_concat(out, go_string("\""));
+}
+func go_display(v *GoValue, verb i64, precision i64) *GoValue {
+    v = go_dynamic(v);
+    var k i64 = go_kind(v.typ);
+    if verb == 'T' {
+        if k == 0 { return go_string("<nil>"); }
+        return go_string(go_type_get(go_default(v).typ).name);
+    }
+    if k == 0 { return go_string("<nil>"); }
+    if v.typ == 23 { return go_text_len(v.text, v.len); }
+    if verb == 'v' || verb == 's' || verb == 'q' {
+        var i i64 = 0;
+        while i < vec_len(go_methods) {
+            var m *GoMethod = vec_get(go_methods, i);
+            if m.owner == v.typ && streq(m.name, "String") {
+                var args *GoValue = go_list_push(go_list(), v);
+                var rendered *GoValue = go_invoke(m.callable, args);
+                if verb == 'q' { return go_quote(rendered); }
+                return rendered;
+            }
+            i = i + 1;
+        }
+    }
+    if k == 13 {
+        if v.bits != 0 { return go_string("true"); }
+        return go_string("false");
+    }
+    if k == 14 {
+        if verb == 'q' { return go_quote(v); }
+        return v;
+    }
+    if k == 11 || k == 12 || k == -3 {
+        if verb == 'v' { verb = 'g'; }
+        return go_format_float(v, verb, precision);
+    }
+    if k == 17 || k == 19 || k == 20 {
+        var out *GoValue = go_string("[");
+        var close *u8 = "]";
+        if k == 20 { out = go_string("{"); close = "}"; }
+        {
+            var i i64 = 0;
+            while i < v.len {
+                if i != 0 { out = go_concat(out, go_string(" ")); }
+                out = go_concat(out, go_display(go_element(v, i).value, 'v', -1));
+                i = i + 1;
+            }
+        }
+        return go_concat(out, go_string(close));
+    }
+    if k < -1 || (k >= 1 && k <= 10) {
+        if verb == 'c' { return go_codepoint(cast(i64, v.bits)); }
+        if verb == 'x' || verb == 'X' { return go_string(go_signed(v, 16, verb == 'X')); }
+        if verb == 'b' { return go_string(go_signed(v, 2, false)); }
+        if verb == 'o' { return go_string(go_signed(v, 8, false)); }
+        return go_string(go_signed(v, 10, false));
+    }
+    if k == 22 { return go_string(go_type_get(cast(i64, v.bits)).name); }
+    return go_string("<nil>");
+}
+func go_format(args *GoValue) *GoValue {
+    var fmt *GoValue = go_item(args, 0);
+    var out *GoValue = go_string("");
+    var arg i64 = 1;
+    var i i64 = 0;
+    while i < fmt.len {
+        if fmt.text[i] != '%' {
+            out = go_concat(out, go_text_len(fmt.text + i, 1));
+            i = i + 1;
+        } else {
+            i = i + 1;
+            if i >= fmt.len { go_trap("incomplete format verb"); }
+            if fmt.text[i] == '%' {
+                out = go_concat(out, go_string("%"));
+                i = i + 1;
+            } else {
+                var pad i64 = ' ';
+                var left bool = false;
+                if fmt.text[i] == '-' { left = true; i = i + 1; }
+                if fmt.text[i] == '0' { pad = '0'; i = i + 1; }
+                var width i64 = 0;
+                while i < fmt.len && fmt.text[i] >= '0' && fmt.text[i] <= '9' {
+                    width = width * 10 + fmt.text[i] - '0'; i = i + 1;
+                    if width > 4096 { go_trap("format width exceeds 4096"); }
+                }
+                var precision i64 = -1;
+                if i < fmt.len && fmt.text[i] == '.' {
+                    precision = 0; i = i + 1;
+                    while i < fmt.len && fmt.text[i] >= '0' && fmt.text[i] <= '9' {
+                        precision = precision * 10 + fmt.text[i] - '0'; i = i + 1;
+                        if precision > 99 { go_trap("format precision exceeds 99"); }
+                    }
+                }
+                if i >= fmt.len { go_trap("incomplete format verb"); }
+                var rendered *GoValue = go_display(go_item(args, arg), fmt.text[i], precision);
+                var spaces i64 = width;
+                var j i64 = 0;
+                while spaces > 0 && j < rendered.len {
+                    spaces = spaces - 1;
+                    j = go_range_step(rendered, j);
+                }
+                if pad == '0' && rendered.len > 0 && rendered.text[0] == '-' && spaces > 0 && !left {
+                    out = go_concat(out, go_string("-"));
+                    rendered = go_text_len(rendered.text + 1, rendered.len - 1);
+                }
+                if left { out = go_concat(out, rendered); }
+                if spaces > 0 {
+                    var padding *u8 = calloc(spaces + 1, 1);
+                    {
+                        var j i64 = 0;
+                        while j < spaces {
+                            padding[j] = cast(u8, pad);
+                            j = j + 1;
+                        }
+                    }
+                    out = go_concat(out, go_text_len(padding, spaces));
+                }
+                if !left { out = go_concat(out, rendered); }
+                arg = arg + 1; i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+func go_render(args *GoValue, newline bool, spaces bool) *GoValue {
+    var out *GoValue = go_string("");
+    var prev i64 = 14;
+    {
+        var i i64 = 0;
+        while i < args.len {
+            var value *GoValue = go_item(args, i);
+            var k i64 = go_kind(go_dynamic(value).typ);
+            if i != 0 && (spaces || (prev != 14 && k != 14)) { out = go_concat(out, go_string(" ")); }
+            out = go_concat(out, go_display(value, 'v', -1));
+            prev = k;
+            i = i + 1;
+        }
+    }
+    if newline { out = go_concat(out, go_string("\n")); }
+    return out;
+}
+
+func go_length(v *GoValue) i64 {
+    if go_kind(v.typ) == 18 {
+        if v.table == nil { return 0; }
+        var count i64 = 0;
+        var i i64 = 0;
+        while i < vec_len(v.table.entries) {
+            var e *GoEntry = vec_get(v.table.entries, i);
+            if e.live != 0 { count = count + 1; }
+            i = i + 1;
+        }
+        return count;
+    }
+    if go_kind(v.typ) == 21 { return go_type_get(go_type_get(v.typ).elem).count; }
+    return v.len;
+}
+func go_delete(m *GoValue, key *GoValue) void {
+    var found *GoCell = go_map_find(m, key, false);
+    if found == nil { return; }
+    var entries *u8 = m.table.entries;
+    var i i64 = 0;
+    while i < vec_len(entries) {
+        var e *GoEntry = vec_get(entries, i);
+        if e.cell == found { e.live = 0; return; }
+        i = i + 1;
+    }
+}
+func go_spread(values *GoValue) *GoValue {
+    values.spread = go_item(values, values.len - 1);
+    values.len = values.len - 1;
+    return values;
+}
+func go_expand(values *GoValue) *GoValue {
+    var seq *GoValue = values.spread;
+    if seq == nil { return values; }
+    var expanded *GoValue = go_list();
+    {
+        var i i64 = 0;
+        while i < values.len {
+            go_list_push(expanded, go_item(values, i));
+            i = i + 1;
+        }
+    }
+    {
+        var i i64 = 0;
+        while i < seq.len {
+            go_list_push(expanded, go_index(seq, go_int(1, cast(u64, i)), false));
+            i = i + 1;
+        }
+    }
+    return expanded;
+}
+func go_variadic(typ i64, args *GoValue, start i64) *GoValue {
+    if args.spread != nil { return go_convert(typ, args.spread); }
+    if start == args.len { return go_zero(typ); }
+    return go_append(go_zero(typ), args, start);
+}
+func go_print_result(length i64) *GoValue {
+    return go_list_push(go_list_push(go_list(), go_int(1, cast(u64, length))), go_zero(go_error_type));
+}
+func go_native(name *u8, args *GoValue) *GoValue {
+    if streq(name, "fmt.Println") || streq(name, "fmt.Print") || streq(name, "fmt.Sprint") ||
+       streq(name, "print") || streq(name, "println") {
+        var line bool = streq(name, "fmt.Println") || streq(name, "println");
+        var msg *GoValue = go_render(args, line, line);
+        if streq(name, "fmt.Sprint") { return msg; }
+        var fd i64 = 1;
+        if streq(name, "print") || streq(name, "println") { fd = 2; }
+        os_write(fd, msg.text, msg.len);
+        return go_print_result(msg.len);
+    }
+    if streq(name, "fmt.Printf") || streq(name, "fmt.Sprintf") {
+        var msg *GoValue = go_format(args);
+        if streq(name, "fmt.Sprintf") { return msg; }
+        os_write(1, msg.text, msg.len);
+        return go_print_result(msg.len);
+    }
+    var first *GoValue = go_item(args, 0);
+    if streq(name, "error.Error") { return go_text_len(first.text, first.len); }
+    if streq(name, "panic") { go_trap(go_display(first, 'v', -1).text); }
+    if streq(name, "os.Exit") { exit(cast(i64, first.bits)); }
+    if streq(name, "os.Getenv") {
+        var val *u8 = getenv(first.text);
+        if val == nil { val = ""; }
+        return go_string(val);
+    }
+    if streq(name, "utf8.DecodeRune") || streq(name, "utf8.DecodeRuneInString") {
+        var str *GoValue = first;
+        if go_kind(first.typ) == 17 {
+            var bytes *u8 = calloc(first.len + 1, 1);
+            var i i64 = 0;
+            while i < first.len {
+                bytes[i] = cast(u8, go_element(first, i).value.bits);
+                i = i + 1;
+            }
+            str = go_text_len(bytes, first.len);
+        }
+        var rune *GoValue = go_int(4, 65533);
+        if str.len != 0 { rune = go_utf8(str, 0); }
+        var width i64 = rune.len;
+        if width == 0 && str.len != 0 { width = 1; }
+        return go_list_push(go_list_push(go_list(), rune), go_int(1, cast(u64, width)));
+    }
+    if streq(name, "errors.New") {
+        var e *GoValue = go_value(23);
+        e.text = first.text; e.len = first.len;
+        return go_convert(go_error_type, e);
+    }
+    if streq(name, "len") { return go_int(1, cast(u64, go_length(first))); }
+    if streq(name, "cap") {
+        if go_kind(first.typ) == 21 { return go_int(1, cast(u64, go_length(first))); }
+        return go_int(1, cast(u64, first.cap));
+    }
+    if streq(name, "append") { return go_append(first, args, 1); }
+    if streq(name, "delete") { go_delete(first, go_item(args, 1)); return go_value(0); }
+    if streq(name, "new") {
+        if first.typ != 22 {
+            var init *GoValue = go_default(first);
+            return go_address(go_cell(init.typ, go_copy(init)));
+        }
+        var typ i64 = cast(i64, first.bits);
+        return go_address(go_cell(typ, go_zero(typ)));
+    }
+    if streq(name, "make") {
+        var length i64 = 0;
+        var capacity i64 = 0;
+        if args.len > 1 { length = cast(i64, go_item(args, 1).bits); capacity = length; }
+        if args.len > 2 { capacity = cast(i64, go_item(args, 2).bits); }
+        return go_make(cast(i64, first.bits), length, capacity);
+    }
+    go_trap(str_concat("unsupported builtin ", name));
+    return nil;
+}
+func go_invoke(callee *GoValue, args *GoValue) *GoValue {
+    args = go_flatten(args);
+    if callee.typ == 22 { return go_convert(cast(i64, callee.bits), go_item(args, 0)); }
+    if callee.recv != nil {
+        var bound *GoValue = go_list_push(go_list(), callee.recv);
+        {
+            var i i64 = 0;
+            while i < args.len {
+                go_list_push(bound, go_item(args, i));
+                i = i + 1;
+            }
+        }
+        bound.spread = args.spread;
+        args = bound;
+    }
+    if callee.text != nil { return go_native(callee.text, go_expand(args)); }
+    if callee.code == nil { go_trap("call of nil function"); }
+    var fnptr fn(*GoEnv, *GoValue) *GoValue = callee.code;
+    return fnptr(callee.env, args);
+}
+func go_defer(stack *GoDefer, callable *GoValue, args *GoValue) *GoDefer {
+    var d *GoDefer = calloc(1, 8 * 3);
+    d.next = stack; d.callable = callable; d.args = args;
+    return d;
+}
+func go_drain(stack *GoDefer) void {
+    while stack != nil {
+        go_invoke(stack.callable, stack.args);
+        stack = stack.next;
+    }
+}
+func go_is_type(v *GoValue, typ i64) bool { return go_dynamic(v).typ == typ; }
+
+func go_range_size(v *GoValue) i64 {
+    var k i64 = go_kind(v.typ);
+    if k == -2 || k == -4 || (k >= 1 && k <= 10) { return cast(i64, v.bits); }
+    if k == 18 && v.table != nil { return vec_len(v.table.entries); }
+    return go_length(v);
+}
+func go_range_seek(v *GoValue, index i64, size i64) i64 {
+    if go_kind(v.typ) != 18 { return index; }
+    while index < size {
+        var e *GoEntry = vec_get(v.table.entries, index);
+        if e.live != 0 { return index; }
+        index = index + 1;
+    }
+    return index;
+}
+func go_range_key(v *GoValue, i i64) *GoValue {
+    var k i64 = go_kind(v.typ);
+    if k == 18 {
+        var e *GoEntry = vec_get(v.table.entries, i);
+        return e.key;
+    }
+    if k == -2 || k == -4 || (k >= 1 && k <= 10) { return go_default(go_int(v.typ, cast(u64, i))); }
+    return go_int(1, cast(u64, i));
+}
+func go_utf8(v *GoValue, i i64) *GoValue {
+    var first i64 = v.text[i];
+    if first < 128 {
+        var ascii *GoValue = go_int(4, cast(u64, first));
+        ascii.len = 1;
+        return ascii;
+    }
+    var width i64 = 1;
+    var code i64 = 65533;
+    if first >= 194 && first <= 223 { width = 2; code = first & 31; }
+    if first >= 224 && first <= 239 { width = 3; code = first & 15; }
+    if first >= 240 && first <= 244 { width = 4; code = first & 7; }
+    if i + width > v.len { return go_int(4, 65533); }
+    {
+        var j i64 = 1;
+        while j < width {
+            var next i64 = v.text[i + j];
+            if next < 128 || next > 191 { return go_int(4, 65533); }
+            code = (code << 6) | (next & 63);
+            j = j + 1;
+        }
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+       (code >= 55296 && code < 57344) || code > 1114111 { return go_int(4, 65533); }
+    var result *GoValue = go_int(4, cast(u64, code));
+    result.len = width;
+    return result;
+}
+func go_range_value(v *GoValue, i i64) *GoValue {
+    var k i64 = go_kind(v.typ);
+    if k == 18 {
+        var e *GoEntry = vec_get(v.table.entries, i);
+        return e.cell.value;
+    }
+    if k == 14 { return go_utf8(v, i); }
+    return go_index(v, go_int(1, cast(u64, i)), false);
+}
+func go_range_step(v *GoValue, i i64) i64 {
+    if go_kind(v.typ) == 14 {
+        var width i64 = go_utf8(v, i).len;
+        if width > 0 { return i + width; }
+    }
+    return i + 1;
+}
+
+func go_hex_digit(c i64) i64 {
+    if c <= '9' { return c - '0'; }
+    return c - 'a' + 10;
+}
+func go_bytes(hex *u8) *GoValue {
+    var n i64 = strlen(hex) / 2;
+    var bytes *u8 = calloc(n + 1, 1);
+    var i i64 = 0;
+    while i < n {
+        bytes[i] = cast(u8, go_hex_digit(hex[i * 2]) * 16 + go_hex_digit(hex[i * 2 + 1]));
+        i = i + 1;
+    }
+    return go_text_len(bytes, n);
+}
+func go_rune(hex *u8) *GoValue {
+    var v *GoValue = go_utf8(go_bytes(hex), 0);
+    return go_int(-4, v.bits);
+}
+
+func go_select_slot(slot *GoCell, name *u8) *GoValue {
+    return go_select(slot.value, name, slot);
+}
+func go_select_target(target *GoTarget, name *u8) *GoValue {
+    return go_select(go_target_load(target), name, target.cell);
+}
+func go_require_field(v *GoValue, name *u8) *GoCell {
+    var slot *GoCell = go_field_slot(v, name);
+    if slot == nil { go_trap(str_concat("unknown field ", name)); }
+    return slot;
+}
+func go_uninitialized() *GoValue { return go_value(-5); }
+
+func go_root() *GoEnv { return go_globals; }
+func go_set_root(env *GoEnv) void { go_globals = env; }
+
+func go_slice_string(v *GoValue) *GoValue {
+    var kind i64 = go_kind(go_type_get(v.typ).elem);
+    if kind == 7 {
+        var text *u8 = calloc(v.len + 1, 1);
+        var i i64 = 0;
+        while i < v.len {
+            text[i] = cast(u8, go_element(v, i).value.bits);
+            i = i + 1;
+        }
+        return go_text_len(text, v.len);
+    }
+    if kind != 4 { go_trap("string conversion requires a byte or rune slice"); }
+    var result *GoValue = go_string("");
+    var i i64 = 0;
+    while i < v.len {
+        result = go_concat(result, go_codepoint(cast(i64, go_element(v, i).value.bits)));
+        i = i + 1;
+    }
+    return result;
+}
+func go_string_slice(typ i64, text *GoValue) *GoValue {
+    var kind i64 = go_kind(go_type_get(typ).elem);
+    if kind != 4 && kind != 7 { go_trap("slice conversion requires byte or rune elements"); }
+    var data *GoValue = go_make(typ, text.len, text.len);
+    var at i64 = 0;
+    var count i64 = 0;
+    while at < text.len {
+        var v *GoValue = nil;
+        if kind == 7 {
+            v = go_int(7, cast(u64, text.text[at]));
+            at = at + 1;
+        } else {
+            v = go_utf8(text, at);
+            at = go_range_step(text, at);
+        }
+        go_put(data.cells[count], v);
+        count = count + 1;
+    }
+    data.len = count;
+    return data;
+}

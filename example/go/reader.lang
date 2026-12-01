@@ -1,0 +1,1323 @@
+include "example/go/grammar.lang"
+include "std/ast.lang"
+
+struct GoReader { source *u8; serial i64; types *u8; decls *u8; shapes *u8; }
+struct GoSpec { kind i64; key i64; elem i64; count i64; name *u8; fields *u8; }
+struct GoParam { name *PNode; typ i64; variadic bool; }
+struct GoBinding {
+    name *u8; id i64; kind i64; typ i64;
+    constant *u8; function_name *u8;
+}
+struct GoScope {
+    reader_state *GoReader; parent *GoScope; bindings *u8; env *u8; out *u8; locals *u8;
+    returns *u8; result_ids *u8; loop *u8; post *u8; stop *u8; fall *u8;
+    iota_value i64;
+}
+struct GoExpr { value *u8; slot *u8; target *u8; typ i64; cast_type i64; pkg *u8; constant bool; builtin_len bool; }
+
+func g_error(r *GoReader, node *PNode, why *u8) void {
+    pnode_print_error(node, r.source, "go", why);
+    exit(1);
+}
+func g_fail(s *GoScope, node *PNode, why *u8) void { g_error(s.reader_state, node, why); }
+
+// Unnamed grammar sequences and repetitions form transparent containers.
+// Stop at the first captured or labeled boundary.
+func g_collect(n *PNode, name *u8, out *u8) void {
+    if n == nil { return; }
+    if n.kind == PNODE_CAPTURE {
+        if streq(n.text, name) { vec_push(out, pnode_unwrap(n)); }
+        return;
+    }
+    if n.kind != PNODE_LIST { return; }
+    var i i64 = 0;
+    while i < vec_len(n.children) {
+        var child *PNode = vec_get(n.children, i);
+        if child.kind == PNODE_CAPTURE || child.branch == nil { g_collect(child, name, out); }
+        else if streq(child.branch, name) { vec_push(out, child); }
+        i = i + 1;
+    }
+}
+func g_all(n *PNode, name *u8) *u8 {
+    var matches *u8 = vec_new(4);
+    g_collect(n, name, matches);
+    return matches;
+}
+func g_get(n *PNode, name *u8) *PNode {
+    var found *u8 = g_all(n, name);
+    var result *PNode = nil;
+    if vec_len(found) > 0 { result = vec_get(found, 0); }
+    vec_free(found);
+    return result;
+}
+func g_join(a *u8, b *u8) *u8 {
+    var i i64 = 0;
+    while i < vec_len(b) { vec_push(a, vec_get(b, i)); i = i + 1; }
+    return a;
+}
+func g_items(n *PNode, rest *u8) *u8 { return g_join(g_all(n, "first"), g_all(n, rest)); }
+func g_specs(n *PNode) *u8 {
+    return g_join(g_join(g_all(n, "spec"), g_all(n, "spec_list")), g_all(n, "spec_last"));
+}
+func g_loc(n *PNode, code *u8) *u8 {
+    if n != nil && n.start >= 0 { return ast_span(code, n.start, n.end); }
+    return code;
+}
+func g_serial(r *GoReader) i64 {
+    r.serial = r.serial + 1;
+    return r.serial;
+}
+func g_name(r *GoReader, prefix *u8) *u8 {
+    var b *StringBuilder = sb_new();
+    sb_str(b, prefix); sb_int(b, g_serial(r));
+    return sb_finish(b);
+}
+func g_ptr(n *u8) *u8 { return ast_type_ptr(ast_type(n)); }
+func g_call(name *u8, a *u8, b *u8, c *u8, d *u8, e *u8) *u8 {
+    var args *u8 = ast_vec();
+    if a != nil { ast_push(args, a); }
+    if b != nil { ast_push(args, b); }
+    if c != nil { ast_push(args, c); }
+    if d != nil { ast_push(args, d); }
+    if e != nil { ast_push(args, e); }
+    return ast_call_named(name, args);
+}
+func g_emit(s *GoScope, stmt *u8) void { ast_push(s.out, stmt); }
+func g_effect(s *GoScope, expr *u8) void { g_emit(s, ast_expr_stmt(expr)); }
+func g_temp(s *GoScope, typ *u8, val *u8) *u8 {
+    var name *u8 = g_name(s.reader_state, "go_temp_");
+    ast_push(s.locals, ast_var(name, typ, nil));
+    g_emit(s, ast_assign(ast_ident(name), val));
+    return name;
+}
+func g_hold(s *GoScope, typ *u8, val *u8) *u8 { return ast_ident(g_temp(s, typ, val)); }
+func g_scope(parent *GoScope, out *u8, env *u8) *GoScope {
+    var s *GoScope = calloc(1, 13 * 8);
+    if parent != nil {
+        s.reader_state = parent.reader_state; s.locals = parent.locals;
+        s.returns = parent.returns; s.result_ids = parent.result_ids;
+        s.loop = parent.loop; s.post = parent.post; s.stop = parent.stop; s.fall = parent.fall;
+        s.iota_value = parent.iota_value;
+    } else { s.iota_value = -1; s.locals = ast_vec(); }
+    s.parent = parent; s.out = out; s.env = env; s.bindings = vec_new(8);
+    return s;
+}
+func g_child(s *GoScope) *GoScope {
+    var child *GoScope = g_scope(s, ast_vec(), g_name(s.reader_state, "go_scope_"));
+    ast_push(child.locals, ast_var(child.env, g_ptr("GoEnv"), nil));
+    g_emit(child, ast_assign(ast_ident(child.env), ast_ident(s.env)));
+    return child;
+}
+func g_bind_find(s *GoScope, name *u8, here bool) *GoBinding {
+    while s != nil {
+        var i i64 = vec_len(s.bindings);
+        while i > 0 {
+            i = i - 1;
+            var b *GoBinding = vec_get(s.bindings, i);
+            if streq(b.name, name) { return b; }
+        }
+        if here { return nil; }
+        s = s.parent;
+    }
+    return nil;
+}
+func g_define(s *GoScope, name *u8, kind i64, typ i64) *GoBinding {
+    var b *GoBinding = calloc(1, 6 * 8);
+    b.name = name; b.id = g_serial(s.reader_state); b.kind = kind; b.typ = typ;
+    if !streq(name, "_") { vec_push(s.bindings, b); }
+    return b;
+}
+func g_slot(s *GoScope, b *GoBinding) *u8 {
+    if b == nil || streq(b.name, "_") { return ast_nil(); }
+    return ast_call2("go_lookup", ast_ident(s.env), ast_int(b.id));
+}
+func g_bind_runtime(s *GoScope, b *GoBinding, value *u8) void {
+    if streq(b.name, "_") { g_effect(s, value); return; }
+    var bound *u8 = ast_call4("go_bind", ast_ident(s.env), ast_int(b.id), ast_int(b.typ), value);
+    g_emit(s, ast_assign(ast_ident(s.env), bound));
+}
+
+func g_spec(r *GoReader, typ i64) *GoSpec { return vec_get(r.types, typ); }
+func g_type_add(r *GoReader, kind i64, key i64, elem i64, count i64, name *u8, fields *u8) i64 {
+    if *name == 0 && kind != 20 && kind != 15 && kind != 16 {
+        var i i64 = 0;
+        while i < vec_len(r.types) {
+            var old *GoSpec = g_spec(r, i);
+            if *old.name == 0 && old.kind == kind && old.key == key && old.elem == elem && old.count == count {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    var spec *GoSpec = calloc(1, 6 * 8);
+    spec.kind = kind; spec.key = key; spec.elem = elem; spec.count = count;
+    spec.name = name; spec.fields = fields;
+    var id i64 = vec_len(r.types);
+    vec_push(r.types, spec);
+    return id;
+}
+func g_intern_type(r *GoReader, kind i64, shape *u8, fields *u8) i64 {
+    var id i64 = map_get(r.shapes, shape);
+    if id != 0 { return id; }
+    id = g_type_add(r, kind, 0, 0, 0, "", fields);
+    map_set(r.shapes, shape, id);
+    return id;
+}
+func g_primitive(s *GoScope, name *u8) i64 {
+    var kind i64 = vec_len(s.reader_state.types);
+    var id i64 = g_type_add(s.reader_state, kind, 0, 0, 0, name, nil);
+    g_define(s, name, 1, id);
+    return id;
+}
+func g_primitives(s *GoScope) void {
+    g_primitive(s, "nil"); g_primitive(s, "int"); g_primitive(s, "int8");
+    g_primitive(s, "int16"); g_primitive(s, "int32"); g_primitive(s, "int64");
+    g_primitive(s, "uint"); g_primitive(s, "uint8"); g_primitive(s, "uint16");
+    g_primitive(s, "uint32"); g_primitive(s, "uint64"); g_primitive(s, "float64");
+    g_primitive(s, "float32"); g_primitive(s, "bool"); g_primitive(s, "string");
+    g_primitive(s, "any"); g_primitive(s, "func");
+    g_primitive(s, "$slice"); g_primitive(s, "$map"); g_primitive(s, "$array");
+    g_primitive(s, "$struct"); g_primitive(s, "$pointer"); g_primitive(s, "$caster");
+    g_primitive(s, "$errorValue");
+    g_define(s, "byte", 1, 7); g_define(s, "rune", 1, 4);
+    g_define(s, "uintptr", 1, g_type_add(s.reader_state, 10, 0, 0, 0, "uintptr", nil));
+    g_define(s, "error", 1, g_type_add(s.reader_state, 15, 0, 0, 0, "error", nil));
+}
+func g_digit(c i64) i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return -1;
+}
+func g_strip_digits(text *u8) *u8 {
+    var b *StringBuilder = sb_new();
+    while *text != 0 {
+        if *text != '_' { sb_char(b, *text); }
+        text = text + 1;
+    }
+    return sb_finish(b);
+}
+func g_radix(text *u8) i64 {
+    if text[0] == '0' && text[1] != 0 {
+        if text[1] == 'x' || text[1] == 'X' { return 16; }
+        if text[1] == 'b' || text[1] == 'B' { return 2; }
+        return 8;
+    }
+    return 10;
+}
+func g_digits(text *u8) *u8 {
+    if text[0] == '0' && (text[1] == 'b' || text[1] == 'B' || text[1] == 'o' ||
+        text[1] == 'O' || text[1] == 'x' || text[1] == 'X') { return text + 2; }
+    return text;
+}
+func g_nat(s *GoScope, n *PNode) i64 {
+    var digits *u8 = g_strip_digits(n.text);
+    var radix i64 = g_radix(digits);
+    digits = g_digits(digits);
+    var value i64 = 0;
+    while *digits != 0 {
+        var d i64 = g_digit(*digits);
+        if d < 0 || d >= radix || value > 1000000 { g_fail(s, n, "unsupported array length"); }
+        value = value * radix + d;
+        digits = digits + 1;
+    }
+    return value;
+}
+func g_name_after(a *u8, b *u8) bool {
+    while *a != 0 && *a == *b { a = a + 1; b = b + 1; }
+    return *a > *b;
+}
+func g_type(s *GoScope, n *PNode) i64 {
+    if n == nil { return -1; }
+    var r *GoReader = s.reader_state;
+    if pnode_is(n, "named") {
+        var b *GoBinding = g_bind_find(s, n.text, false);
+        if b == nil || b.kind != 1 { g_fail(s, n, str_concat("unsupported or unknown type ", n.text)); }
+        return b.typ;
+    }
+    if pnode_is(n, "array") {
+        var elem i64 = g_type(s, g_get(n, "elem"));
+        var size *PNode = g_get(n, "size");
+        if size == nil { return g_type_add(r, 17, 0, elem, 0, "", nil); }
+        if pnode_is(size, "dots") { return g_type_add(r, 19, 0, elem, -1, "", nil); }
+        return g_type_add(r, 19, 0, elem, g_nat(s, size), "", nil);
+    }
+    if pnode_is(n, "map") {
+        var key i64 = g_type(s, g_get(n, "key"));
+        var key_kind i64 = g_spec(r, key).kind;
+        if key_kind < 1 || key_kind > 15 { g_fail(s, n, "unsupported map key type"); }
+        return g_type_add(r, 18, key, g_type(s, g_get(n, "elem")), 0, "", nil);
+    }
+    if pnode_is(n, "pointer") { return g_type_add(r, 21, 0, g_type(s, g_get(n, "elem")), 0, "", nil); }
+    if pnode_is(n, "func") {
+        return g_func_type(s, g_get(n, "sig"));
+    }
+    if pnode_is(n, "iface") {
+        var methods *u8 = g_join(g_all(n, "method"), g_all(n, "final_method"));
+        if vec_len(methods) == 0 { return 15; }
+        var sorted *u8 = vec_new(4);
+        var i i64 = 0;
+        while i < vec_len(methods) {
+            var method *PNode = vec_get(methods, i);
+            var signature *GoParam = calloc(1, 3 * 8);
+            signature.name = g_get(method, "name");
+            signature.typ = g_func_type(s, g_get(method, "sig"));
+            vec_push(sorted, signature);
+            var j i64 = i;
+            while j > 0 {
+                var previous *GoParam = vec_get(sorted, j - 1);
+                if !g_name_after(previous.name.text, signature.name.text) { break; }
+                vec_set(sorted, j, previous);
+                j = j - 1;
+            }
+            vec_set(sorted, j, signature);
+            i = i + 1;
+        }
+        return g_member_type(r, 15, "interface", sorted);
+    }
+    if pnode_is(n, "structure") {
+        var fields *u8 = vec_new(4);
+        var nodes *u8 = g_join(g_all(n, "field"), g_all(n, "final_field"));
+        var i i64 = 0;
+        while i < vec_len(nodes) {
+            var field *PNode = vec_get(nodes, i);
+            if pnode_is(field, "embedded") { g_fail(s, field, "unsupported embedded struct field"); }
+            var typ i64 = g_type(s, g_get(field, "typ"));
+            var names *u8 = g_items(g_get(field, "names"), "name");
+            var j i64 = 0;
+            while j < vec_len(names) {
+                var param *GoParam = calloc(1, 3 * 8);
+                param.name = vec_get(names, j); param.typ = typ;
+                vec_push(fields, param); j = j + 1;
+            }
+            i = i + 1;
+        }
+        return g_member_type(r, 20, "struct", fields);
+    }
+    g_fail(s, n, "unsupported type expression");
+    return -1;
+}
+func g_member_type(r *GoReader, kind i64, prefix *u8, members *u8) i64 {
+    var shape *StringBuilder = sb_new();
+    sb_str(shape, prefix);
+    var i i64 = 0;
+    while i < vec_len(members) {
+        var member *GoParam = vec_get(members, i);
+        sb_char(shape, ':'); sb_str(shape, member.name.text);
+        sb_char(shape, '='); sb_int(shape, member.typ);
+        i = i + 1;
+    }
+    var fields *u8 = nil;
+    if kind == 20 { fields = members; }
+    return g_intern_type(r, kind, sb_finish(shape), fields);
+}
+func g_define_types(s *GoScope, decl *PNode) void {
+    var specs *u8 = g_specs(decl);
+    var i i64 = 0;
+    while i < vec_len(specs) {
+        var spec *PNode = vec_get(specs, i);
+        var name *PNode = g_get(spec, "name");
+        // Reserve the defined identity before resolving pointer-to-self fields.
+        var id i64 = -1;
+        if g_get(spec, "alias") == nil {
+            id = g_type_add(s.reader_state, 0, 0, 0, 0, name.text, nil);
+            g_define(s, name.text, 1, id);
+        }
+        var base i64 = g_type(s, g_get(spec, "typ"));
+        if id == -1 { g_define(s, name.text, 1, base); }
+        else {
+            var dst *GoSpec = g_spec(s.reader_state, id);
+            var src *GoSpec = g_spec(s.reader_state, base);
+            dst.kind = src.kind; dst.key = src.key; dst.elem = src.elem; dst.count = src.count; dst.fields = src.fields;
+        }
+        i = i + 1;
+    }
+}
+func g_params(s *GoScope, nodes *u8) *u8 {
+    var params *u8 = vec_new(4);
+    var any_named bool = false;
+    var i i64 = 0;
+    while i < vec_len(nodes) {
+        var n *PNode = vec_get(nodes, i);
+        if pnode_is(n, "named") { any_named = true; }
+        vec_push(params, calloc(1, 3 * 8));
+        i = i + 1;
+    }
+    var last i64 = -1;
+    while i > 0 {
+        i = i - 1;
+        var node *PNode = vec_get(nodes, i);
+        var param *GoParam = vec_get(params, i);
+        var typ *PNode = g_get(node, "typ");
+        if pnode_is(node, "named") || !any_named {
+            last = g_type(s, typ);
+            param.name = g_get(node, "name");
+        } else {
+            if last < 0 || !pnode_is(typ, "named") { g_fail(s, node, "unsupported grouped parameters"); }
+            param.name = typ;
+        }
+        param.typ = last;
+        param.variadic = g_get(node, "variadic") != nil;
+        if param.variadic { param.typ = g_type_add(s.reader_state, 17, 0, last, 0, "", nil); }
+    }
+    return params;
+}
+func g_signature(s *GoScope, sig *PNode, recv *PNode) *u8 {
+    var nodes *u8 = vec_new(4);
+    if recv != nil { vec_push(nodes, recv); }
+    return g_join(g_params(s, nodes), g_params(s, g_items(g_get(sig, "params"), "item")));
+}
+func g_return_types(s *GoScope, sig *PNode) *u8 {
+    var n *PNode = g_get(sig, "returns");
+    if pnode_is(n, "tuple") { return g_params(s, g_items(g_get(n, "items"), "item")); }
+    var result *u8 = vec_new(4);
+    if n != nil {
+        var param *GoParam = calloc(1, 3 * 8);
+        param.typ = g_type(s, n);
+        vec_push(result, param);
+    }
+    return result;
+}
+func g_signature_key(shape *StringBuilder, params *u8) void {
+    sb_char(shape, '(');
+    var i i64 = 0;
+    while i < vec_len(params) {
+        var param *GoParam = vec_get(params, i);
+        if param.variadic { sb_char(shape, '*'); }
+        sb_int(shape, param.typ); sb_char(shape, ',');
+        i = i + 1;
+    }
+    sb_char(shape, ')');
+}
+func g_func_type(s *GoScope, sig *PNode) i64 {
+    // Parameter and result names have no effect on function type identity.
+    var shape *StringBuilder = sb_new();
+    sb_str(shape, "func");
+    g_signature_key(shape, g_signature(s, sig, nil));
+    g_signature_key(shape, g_return_types(s, sig));
+    return g_intern_type(s.reader_state, 16, sb_finish(shape), nil);
+}
+func g_native_binding(s *GoScope, name *u8, signature *u8) i64 {
+    var typ i64 = g_func_type(s, parse_go_sig(go_tokens(signature)));
+    g_define(s, name, 4, typ);
+    return typ;
+}
+func g_native_types(s *GoScope) i64 {
+    g_native_binding(s, "fmt.Print", "(...any) (int, error)");
+    g_native_binding(s, "fmt.Println", "(...any) (int, error)");
+    g_native_binding(s, "fmt.Printf", "(string, ...any) (int, error)");
+    g_native_binding(s, "fmt.Sprint", "(...any) string");
+    g_native_binding(s, "fmt.Sprintf", "(string, ...any) string");
+    g_native_binding(s, "errors.New", "(string) error");
+    g_native_binding(s, "os.Exit", "(int)");
+    g_native_binding(s, "os.Getenv", "(string) string");
+    g_native_binding(s, "utf8.DecodeRune", "([]byte) (rune, int)");
+    g_native_binding(s, "utf8.DecodeRuneInString", "(string) (rune, int)");
+    return g_native_binding(s, "error.Error", "() string");
+}
+
+func g_expr_value(value *u8, typ i64) *GoExpr {
+    var e *GoExpr = calloc(1, 8 * 8);
+    e.value = value; e.typ = typ; e.cast_type = -1;
+    return e;
+}
+func g_expr_constant(value *u8, typ i64) *GoExpr {
+    var e *GoExpr = g_expr_value(value, typ);
+    e.constant = true;
+    return e;
+}
+func g_numeric_expr(value *u8, typ i64, constant bool) *GoExpr {
+    if constant { return g_expr_constant(ast_call1("go_constant_number", value), typ); }
+    return g_expr_value(value, typ);
+}
+func g_expr_slot(slot *u8, typ i64) *GoExpr {
+    var e *GoExpr = g_expr_value(ast_call1("go_load", slot), typ);
+    e.slot = slot;
+    return e;
+}
+func g_caster(typ i64) *GoExpr {
+    var e *GoExpr = g_expr_value(ast_call1("go_caster", ast_int(typ)), -1);
+    e.cast_type = typ;
+    return e;
+}
+func g_zero(typ i64) *u8 {
+    if typ < 0 { typ = 0; }
+    return ast_call1("go_zero", ast_int(typ));
+}
+func g_int(n i64) *u8 { return ast_call2("go_int", ast_int(-2), ast_int(n)); }
+func g_read_name(s *GoScope, n *PNode) *GoExpr {
+    var name *u8 = n.text;
+    var b *GoBinding = g_bind_find(s, name, false);
+    if streq(name, "iota") && s.iota_value >= 0 && b == nil {
+        return g_expr_constant(g_int(s.iota_value), -2);
+    }
+    if b != nil {
+        if b.kind == 0 { return g_expr_slot(g_slot(s, b), b.typ); }
+        if b.kind == 1 {
+            if streq(name, "nil") { return g_expr_value(g_zero(0), 0); }
+            return g_caster(b.typ);
+        }
+        if b.kind == 2 { return g_expr_constant(b.constant, b.typ); }
+        if b.kind == 3 {
+            var e *GoExpr = g_expr_value(nil, -1);
+            e.pkg = name;
+            return e;
+        }
+    }
+    if streq(name, "true") { return g_expr_constant(ast_call1("go_bool", ast_bool(true)), 13); }
+    if streq(name, "false") { return g_expr_constant(ast_call1("go_bool", ast_bool(false)), 13); }
+    if streq(name, "len") || streq(name, "cap") || streq(name, "make") || streq(name, "new") ||
+       streq(name, "append") || streq(name, "delete") || streq(name, "panic") ||
+       streq(name, "print") || streq(name, "println") {
+        var e *GoExpr = g_expr_value(ast_call2("go_builtin", ast_string(name), ast_int(16)), 16);
+        e.builtin_len = streq(name, "len");
+        return e;
+    }
+    g_fail(s, n, str_concat("unsupported or unknown identifier ", name));
+    return nil;
+}
+func g_require_value(s *GoScope, n *PNode, e *GoExpr) *u8 {
+    if e == nil || e.value == nil { g_fail(s, n, "expected a Go value"); }
+    return e.value;
+}
+func g_require_slot(s *GoScope, n *PNode, e *GoExpr) *u8 {
+    if e == nil || e.slot == nil { g_fail(s, n, "expected an addressable assignment target"); }
+    return e.slot;
+}
+func g_assignment_target(s *GoScope, n *PNode) *u8 {
+    var e *GoExpr = g_expr(s, n, false, false);
+    if e.target != nil { return e.target; }
+    return ast_call1("go_cell_target", g_require_slot(s, n, e));
+}
+func g_byte(sb *StringBuilder, c i64) void {
+    var hex *u8 = "0123456789abcdef";
+    sb_char(sb, hex[c / 16]); sb_char(sb, hex[c % 16]);
+}
+func g_utf8_bytes(sb *StringBuilder, n i64) void {
+    if n < 128 { g_byte(sb, n); }
+    else if n < 2048 { g_byte(sb, 192 | (n >> 6)); g_byte(sb, 128 | (n & 63)); }
+    else if n < 65536 {
+        g_byte(sb, 224 | (n >> 12)); g_byte(sb, 128 | ((n >> 6) & 63)); g_byte(sb, 128 | (n & 63));
+    } else {
+        g_byte(sb, 240 | (n >> 18)); g_byte(sb, 128 | ((n >> 12) & 63));
+        g_byte(sb, 128 | ((n >> 6) & 63)); g_byte(sb, 128 | (n & 63));
+    }
+}
+func g_decode(s *GoScope, n *PNode) *u8 {
+    var text *u8 = n.text;
+    var b *StringBuilder = sb_new();
+    var i i64 = 1;
+    var end i64 = strlen(text) - 1;
+    while i < end {
+        var c i64 = text[i]; i = i + 1;
+        if text[0] == 96 {
+            if c != 13 { g_byte(b, c); }
+        } else if c != 92 {
+            if c == 10 || c == 13 { g_fail(s, n, "newline inside quoted literal"); }
+            g_byte(b, c);
+        } else {
+            if i >= end { g_fail(s, n, "incomplete escape"); }
+            c = text[i]; i = i + 1;
+            var width i64 = 0; var radix i64 = 16; var code i64 = 0;
+            if c == 'a' { c = 7; } else if c == 'b' { c = 8; }
+            else if c == 'f' { c = 12; } else if c == 'n' { c = 10; }
+            else if c == 'r' { c = 13; } else if c == 't' { c = 9; } else if c == 'v' { c = 11; }
+            else if c == 'x' { width = 2; }
+            else if c == 'u' { width = 4; }
+            else if c == 'U' { width = 8; }
+            else if c >= '0' && c <= '7' { width = 3; radix = 8; i = i - 1; }
+            else if c != 92 && c != text[0] { g_fail(s, n, "unsupported escape sequence"); }
+            if width == 0 { g_byte(b, c); }
+            else {
+                if i + width > end { g_fail(s, n, "incomplete numeric escape"); }
+                var j i64 = 0;
+                while j < width {
+                    var d i64 = g_digit(text[i]); i = i + 1;
+                    if d < 0 || d >= radix { g_fail(s, n, "invalid escape digit"); }
+                    code = code * radix + d; j = j + 1;
+                }
+                if width > 3 {
+                    if code > 1114111 || (code >= 55296 && code < 57344) { g_fail(s, n, "invalid Unicode escape"); }
+                    g_utf8_bytes(b, code);
+                } else {
+                    if code > 255 { g_fail(s, n, "byte escape exceeds 255"); }
+                    if text[0] == 39 { g_utf8_bytes(b, code); }
+                    else { g_byte(b, code); }
+                }
+            }
+        }
+    }
+    return sb_finish(b);
+}
+func g_literal(s *GoScope, n *PNode, typ i64) *GoExpr {
+    var t *GoSpec = g_spec(s.reader_state, typ);
+    var entries *u8 = g_items(n, "entry");
+    var count i64 = vec_len(entries);
+    var init *u8 = g_zero(typ);
+    if t.kind == 17 { init = ast_call3("go_make", ast_int(typ), ast_int(count), ast_int(count)); }
+    if t.kind == 18 { init = ast_call3("go_make", ast_int(typ), ast_int(0), ast_int(0)); }
+    if t.kind == 19 && t.count < 0 {
+        typ = g_type_add(s.reader_state, 19, 0, t.elem, count, "", nil);
+        init = g_zero(typ);
+    }
+    if t.kind < 17 || t.kind > 20 { g_fail(s, n, "unsupported composite literal type"); }
+    var i i64 = 0;
+    while i < count {
+        var entry *PNode = vec_get(entries, i);
+        var key *PNode = g_get(entry, "key");
+        var key_value *u8 = g_int(i);
+        if key != nil {
+            if t.kind == 20 {
+                var field *PNode = g_simple_name(key);
+                if field == nil { g_fail(s, key, "expected named struct field"); }
+                key_value = ast_call1("go_string", ast_string(field.text));
+            } else if t.kind == 18 { key_value = g_value(s, key, false); }
+            else { g_fail(s, key, "unsupported keyed array or slice literal"); }
+        }
+        var nested *PNode = g_get(entry, "literal_value");
+        var v *u8 = nil;
+        if nested != nil {
+            if t.kind == 20 { g_fail(s, nested, "unsupported implicit struct field literal"); }
+            var subtype i64 = t.elem;
+            var pointer bool = g_spec(s.reader_state, subtype).kind == 21;
+            if pointer { subtype = g_spec(s.reader_state, subtype).elem; }
+            v = g_literal(s, nested, subtype).value;
+            if pointer { v = ast_call1("go_address", ast_call2("go_cell", ast_int(subtype), v)); }
+        } else { v = g_value(s, g_get(entry, "value"), false); }
+        init = ast_call3("go_set_member", init, key_value, v);
+        i = i + 1;
+    }
+    return g_expr_value(init, typ);
+}
+func g_atom(s *GoScope, n *PNode, pair bool) *GoExpr {
+    if pnode_is(n, "name") { return g_read_name(s, n); }
+    if pnode_is(n, "integer") {
+        var digits *u8 = g_strip_digits(n.text);
+        var radix i64 = g_radix(digits);
+        digits = g_digits(digits);
+        if *digits == 0 { g_fail(s, n, "empty integer literal"); }
+        var p *u8 = digits;
+        var acc u64 = 0;
+        while *p != 0 {
+            var digit i64 = g_digit(*p);
+            if digit < 0 || digit >= radix { g_fail(s, n, "invalid integer literal"); }
+            if acc > __core_numeric("div", "u64", "u64", cast(u64, -1) - cast(u64, digit), radix) {
+                g_fail(s, n, "integer literal exceeds 64-bit range");
+            }
+            acc = acc * cast(u64, radix) + cast(u64, digit);
+            p = p + 1;
+        }
+        return g_expr_constant(ast_call3("go_integer", ast_string(digits), ast_int(radix), ast_int(-2)), -2);
+    }
+    if pnode_is(n, "float") {
+        return g_expr_constant(ast_call1("go_decimal", ast_string(g_strip_digits(n.text))), -3);
+    }
+    if pnode_is(n, "string") { return g_expr_constant(ast_call1("go_untyped_string", ast_call1("go_bytes", ast_string(g_decode(s, n)))), -6); }
+    if pnode_is(n, "rune") { return g_expr_constant(ast_call1("go_rune", ast_string(g_decode(s, n))), -4); }
+    if pnode_is(n, "paren") { return g_expr(s, g_get(n, "expr"), pair, false); }
+    if pnode_is(n, "composite") || pnode_is(n, "literal") {
+        return g_literal(s, g_get(n, "entries"), g_type(s, g_get(n, "typ")));
+    }
+    if pnode_is(n, "array") || pnode_is(n, "map") || pnode_is(n, "iface") || pnode_is(n, "structure") {
+        return g_caster(g_type(s, n));
+    }
+    if pnode_is(n, "closure") {
+        var name *u8 = g_name(s.reader_state, "go_lambda_");
+        var sig *PNode = g_get(n, "sig");
+        var typ i64 = g_func_type(s, sig);
+        g_function(s, name, sig, g_get(n, "body"), nil, n);
+        return g_expr_value(ast_call3("go_closure", ast_addr(ast_ident(name)), ast_ident(s.env), ast_int(typ)), typ);
+    }
+    g_fail(s, n, "unsupported primary expression");
+    return nil;
+}
+func g_package_member(s *GoScope, pkg *u8, n *PNode) *GoExpr {
+    var full *u8 = str_concat(str_concat(pkg, "."), n.text);
+    var binding *GoBinding = g_bind_find(s, full, false);
+    if binding != nil && binding.kind == 4 {
+        return g_expr_value(ast_call2("go_builtin", ast_string(full), ast_int(binding.typ)), binding.typ);
+    }
+    if streq(full, "utf8.RuneError") { return g_expr_constant(g_int(65533), -2); }
+    if streq(full, "utf8.MaxRune") { return g_expr_constant(g_int(1114111), -2); }
+    g_fail(s, n, str_concat("unsupported package member ", full));
+    return nil;
+}
+func g_selector(s *GoScope, e *GoExpr, n *PNode) *GoExpr {
+    var key *PNode = g_get(n, "name");
+    if e.pkg != nil { return g_package_member(s, e.pkg, key); }
+    if e.cast_type >= 0 { g_fail(s, n, "unsupported method expression"); }
+    var name *u8 = ast_string(key.text);
+    var target *GoExpr = g_expr_value(nil, -1);
+    var value *u8 = g_require_value(s, n, e);
+    target.slot = ast_call2("go_require_field", value, name);
+    if e.target != nil { target.value = ast_call2("go_select_target", e.target, name); }
+    else if e.slot != nil { target.value = ast_call2("go_select_slot", e.slot, name); }
+    else { target.value = ast_call3("go_select", value, name, ast_nil()); }
+    return target;
+}
+func g_postfix(s *GoScope, e *GoExpr, n *PNode, pair bool, deferred bool) *GoExpr {
+    if pnode_is(n, "field") { return g_selector(s, e, n); }
+    var value *u8 = g_require_value(s, n, e);
+    if pnode_is(n, "call") {
+        var items *u8 = g_items(n, "arg");
+        if (e.cast_type >= 0 || e.builtin_len) && vec_len(items) == 1 && !deferred && g_get(n, "spread") == nil {
+            var arg_node *PNode = vec_get(items, 0);
+            var arg *GoExpr = g_expr(s, arg_node, false, false);
+            var input *u8 = g_loc(arg_node, g_require_value(s, arg_node, arg));
+            var args *u8 = ast_call2("go_list_push", ast_call0("go_list"), input);
+            var call *u8 = ast_call2("go_invoke", value, args);
+            if e.builtin_len {
+                // A string is the only constant argument allowed by len.
+                if arg.constant { return g_expr_constant(call, 1); }
+                return g_expr_value(call, 1);
+            }
+            var kind i64 = g_spec(s.reader_state, e.cast_type).kind;
+            return g_numeric_expr(call, e.cast_type, arg.constant && kind >= 1 && kind <= 14);
+        }
+        var args *u8 = g_list(s, items, false);
+        if g_get(n, "spread") != nil { args = ast_call1("go_spread", args); }
+        if deferred { return g_expr_value(ast_call3("go_defer", ast_ident("go_defers"), value, args), -1); }
+        return g_expr_value(ast_call2("go_invoke", value, args), e.cast_type);
+    }
+    if pnode_is(n, "index") {
+        var index *u8 = g_value(s, g_get(n, "subscript"), false);
+        var indexed *GoExpr = g_expr_value(ast_call3("go_index", value, index, ast_bool(pair)), -1);
+        indexed.slot = ast_call2("go_index_slot", value, index);
+        indexed.target = ast_call2("go_index_target", value, index);
+        return indexed;
+    }
+    if pnode_is(n, "slice") {
+        return g_expr_value(ast_call4("go_slice", value, g_value(s, g_get(n, "low"), false),
+            g_value(s, g_get(n, "high"), false), g_value(s, g_get(n, "max"), false)), -1);
+    }
+    if pnode_is(n, "assertion") {
+        var typ i64 = g_type(s, g_get(n, "typ"));
+        if g_spec(s.reader_state, typ).kind == 15 { g_fail(s, n, "unsupported assertion to interface type"); }
+        return g_expr_value(ast_call3("go_assert", value, ast_int(typ), ast_bool(pair)), typ);
+    }
+    if pnode_is(n, "types") { g_fail(s, n, "type switch marker outside switch tag"); }
+    g_fail(s, n, "unsupported postfix expression");
+    return nil;
+}
+func g_prefix_expr(s *GoScope, n *PNode, e *GoExpr) *GoExpr {
+    var value *u8 = g_require_value(s, n, e);
+    if streq(n.text, "*") {
+        if e.cast_type >= 0 { return g_caster(g_type_add(s.reader_state, 21, 0, e.cast_type, 0, "", nil)); }
+        return g_expr_slot(ast_call1("go_deref", value), -1);
+    }
+    if streq(n.text, "&") {
+        if e.slot == nil {
+            if e.typ < 0 || g_spec(s.reader_state, e.typ).kind != 20 { g_fail(s, n, "unsupported address operand"); }
+            return g_expr_value(ast_call1("go_address", ast_call2("go_cell", ast_int(e.typ), value)), -1);
+        }
+        return g_expr_value(ast_call1("go_address", e.slot), -1);
+    }
+    return g_numeric_expr(ast_call2("go_unary", ast_string(n.text), value), e.typ, e.constant);
+}
+func g_term(s *GoScope, n *PNode, pair bool, deferred bool, type_tag bool) *GoExpr {
+    var posts *u8 = g_all(n, "post");
+    var pres *u8 = g_all(n, "pre");
+    var count i64 = vec_len(posts);
+    if type_tag { count = count - 1; }
+    var e *GoExpr = g_atom(s, g_get(n, "atom"), pair && count == 0 && vec_len(pres) == 0);
+    if deferred && (count == 0 || vec_len(pres) != 0 || !pnode_is(vec_get(posts, count - 1), "call")) {
+        g_fail(s, n, "defer requires a call");
+    }
+    var i i64 = 0;
+    while i < count {
+        e = g_postfix(s, e, vec_get(posts, i), pair && i + 1 == count, deferred && i + 1 == count);
+        i = i + 1;
+    }
+    i = vec_len(pres);
+    while i > 0 { i = i - 1; e = g_prefix_expr(s, vec_get(pres, i), e); }
+    return e;
+}
+func g_rank(op *u8) i64 {
+    if streq(op, "||") { return 1; }
+    if streq(op, "&&") { return 2; }
+    if streq(op, "==") || streq(op, "!=") || streq(op, "<") || streq(op, "<=") ||
+       streq(op, ">") || streq(op, ">=") { return 3; }
+    if streq(op, "+") || streq(op, "-") || streq(op, "|") || streq(op, "^") { return 4; }
+    return 5;
+}
+func g_binary(s *GoScope, n *PNode, a *GoExpr, b *GoExpr) *GoExpr {
+    var op *u8 = n.text;
+    var lhs *u8 = g_require_value(s, n, a);
+    var rhs *u8 = g_require_value(s, n, b);
+    if g_rank(op) <= 2 {
+        return g_expr_value(ast_call1("go_bool", ast_binop(op, ast_call1("go_truth", lhs), ast_call1("go_truth", rhs))), 13);
+    }
+    var typ i64 = a.typ;
+    if g_rank(op) == 3 { typ = 13; }
+    else if typ < 0 && b.typ >= 0 { typ = b.typ; }
+    return g_numeric_expr(ast_call3("go_binary", ast_string(op), lhs, rhs), typ, a.constant && b.constant);
+}
+func g_climb(s *GoScope, left *GoExpr, rest *u8, index *i64, minimum i64) *GoExpr {
+    while *index < vec_len(rest) {
+        var tail *PNode = vec_get(rest, *index);
+        var op *PNode = g_get(tail, "op");
+        var rank i64 = g_rank(op.text);
+        if rank < minimum { return left; }
+        *index = *index + 1;
+        var term *PNode = g_get(tail, "rhs");
+        var atom *PNode = g_get(term, "atom");
+        if s.iota_value >= 0 && (streq(op.text, "<<") || streq(op.text, ">>")) &&
+           pnode_is(atom, "integer") && g_nat(s, atom) > 64 {
+            g_fail(s, atom, "unsupported constant shift beyond 64 bits");
+        }
+        var right *GoExpr = g_term(s, term, false, false, false);
+        right = g_climb(s, right, rest, index, rank + 1);
+        left = g_binary(s, op, left, right);
+    }
+    return left;
+}
+func g_expr(s *GoScope, n *PNode, pair bool, deferred bool) *GoExpr {
+    if n == nil { return g_expr_value(g_zero(0), 0); }
+    var rest *u8 = g_all(n, "rest");
+    var term *PNode = g_get(n, "first");
+    if deferred && vec_len(rest) != 0 { g_fail(s, n, "defer requires a call"); }
+    var e *GoExpr = g_term(s, term, pair && vec_len(rest) == 0, deferred, false);
+    var i i64 = 0;
+    return g_climb(s, e, rest, &i, 1);
+}
+func g_value(s *GoScope, n *PNode, pair bool) *u8 {
+    return g_loc(n, g_require_value(s, n, g_expr(s, n, pair, false)));
+}
+func g_list(s *GoScope, items *u8, pair bool) *u8 {
+    var result *u8 = ast_call0("go_list");
+    var i i64 = 0;
+    while i < vec_len(items) {
+        result = ast_call2("go_list_push", result, g_value(s, vec_get(items, i), pair && vec_len(items) == 1));
+        i = i + 1;
+    }
+    return result;
+}
+func g_simple_name(n *PNode) *PNode {
+    if vec_len(g_all(n, "rest")) != 0 { return nil; }
+    var term *PNode = g_get(n, "first");
+    if vec_len(g_all(term, "pre")) != 0 || vec_len(g_all(term, "post")) != 0 { return nil; }
+    var atom *PNode = g_get(term, "atom");
+    if pnode_is(atom, "name") { return atom; }
+    return nil;
+}
+func g_rhs(s *GoScope, nodes *u8, count i64) *u8 {
+    return g_hold(s, g_ptr("GoValue"), ast_call1("go_flatten", g_list(s, nodes, count == 2)));
+}
+
+func g_assignment(s *GoScope, n *PNode) void {
+    var lhs *u8 = g_items(g_get(n, "lhs"), "item");
+    var rhs *u8 = g_items(g_get(n, "rhs"), "item");
+    var op *PNode = g_get(n, "op");
+    var short bool = streq(op.text, ":=");
+    var plain bool = streq(op.text, "=");
+    var targets *u8 = vec_new(4);
+    var count i64 = vec_len(lhs);
+    var i i64 = 0;
+    while i < count {
+        var node *PNode = vec_get(lhs, i);
+        var name *PNode = g_simple_name(node);
+        var target *u8 = nil;
+        if name != nil && streq(name.text, "_") { target = ast_call1("go_cell_target", ast_nil()); }
+        else if short {
+            if name == nil { g_fail(s, node, "short declaration requires identifiers"); }
+            var existing *GoBinding = g_bind_find(s, name.text, true);
+            if existing != nil {
+                if existing.kind != 0 { g_fail(s, node, "cannot redeclare this name"); }
+                target = ast_call1("go_cell_target", g_slot(s, existing));
+            }
+        } else { target = g_assignment_target(s, node); }
+        if target != nil { target = g_hold(s, g_ptr("GoTarget"), target); }
+        vec_push(targets, target);
+        i = i + 1;
+    }
+    if !plain && !short {
+        if count != 1 || vec_len(rhs) != 1 { g_fail(s, n, "compound assignment needs one operand"); }
+        var target *u8 = vec_get(targets, 0);
+        var bop *u8 = str_dup_n(op.text, strlen(op.text) - 1);
+        var value *u8 = g_hold(s, g_ptr("GoValue"), g_value(s, vec_get(rhs, 0), false));
+        var updated *u8 = ast_call3("go_binary", ast_string(bop), ast_call1("go_target_load", target), value);
+        g_effect(s, g_loc(n, ast_call2("go_target_put", target, updated)));
+        return;
+    }
+    var values *u8 = g_rhs(s, rhs, count);
+    i = 0;
+    while i < count {
+        var v *u8 = ast_call2("go_item", values, ast_int(i));
+        var target *u8 = vec_get(targets, i);
+        if target == nil {
+            var name *PNode = g_simple_name(vec_get(lhs, i));
+            g_bind_runtime(s, g_define(s, name.text, 0, -1), v);
+        } else { g_effect(s, g_loc(n, ast_call2("go_target_put", target, v))); }
+        i = i + 1;
+    }
+}
+func g_variables(s *GoScope, decl *PNode, global bool, declare bool) void {
+    var specs *u8 = g_specs(decl);
+    var i i64 = 0;
+    while i < vec_len(specs) {
+        var spec *PNode = vec_get(specs, i);
+        var names *u8 = g_items(g_get(spec, "names"), "name");
+        var typ i64 = g_type(s, g_get(spec, "typ"));
+        var init *u8 = nil;
+        if !declare && g_get(spec, "vals") != nil {
+            init = g_rhs(s, g_items(g_get(spec, "vals"), "item"), vec_len(names));
+        }
+        var j i64 = 0;
+        while j < vec_len(names) {
+            var name *PNode = vec_get(names, j);
+            if global && !declare {
+                if init != nil && !streq(name.text, "_") {
+                    var slot *u8 = g_slot(s, g_bind_find(s, name.text, true));
+                    g_effect(s, ast_call2("go_put", slot, ast_call2("go_item", init, ast_int(j))));
+                }
+            } else {
+                var b *GoBinding = g_define(s, name.text, 0, typ);
+                var value *u8 = g_zero(typ);
+                if init != nil { value = ast_call2("go_item", init, ast_int(j)); }
+                if global && typ < 0 { g_bind_runtime(s, b, ast_call0("go_uninitialized")); }
+                else { g_bind_runtime(s, b, value); }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+func g_constants(s *GoScope, decl *PNode) void {
+    var specs *u8 = g_specs(decl);
+    var vals *u8 = nil;
+    var type_node *PNode = nil;
+    var saved i64 = s.iota_value;
+    var i i64 = 0;
+    while i < vec_len(specs) {
+        var spec *PNode = vec_get(specs, i);
+        var explicit *PNode = g_get(spec, "vals");
+        if explicit != nil { vals = g_items(explicit, "item"); type_node = g_get(spec, "typ"); }
+        var items *u8 = g_items(g_get(spec, "names"), "name");
+        if vals == nil || vec_len(vals) != vec_len(items) { g_fail(s, spec, "unsupported constant declaration"); }
+        var typ i64 = g_type(s, type_node);
+        s.iota_value = i;
+        var values *u8 = vec_new(4);
+        var j i64 = 0;
+        while j < vec_len(items) {
+            var expr *u8 = g_value(s, vec_get(vals, j), false);
+            if typ >= 0 { expr = ast_call1("go_constant_number", ast_call2("go_convert", ast_int(typ), expr)); }
+            vec_push(values, expr);
+            j = j + 1;
+        }
+        j = 0;
+        while j < vec_len(items) {
+            var name *PNode = vec_get(items, j);
+            var b *GoBinding = g_define(s, name.text, 2, typ);
+            b.constant = vec_get(values, j);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    s.iota_value = saved;
+}
+
+func g_statements(s *GoScope, n *PNode) void {
+    var nodes *u8 = g_join(g_all(n, "stmt"), g_all(n, "final_stmt"));
+    var i i64 = 0;
+    while i < vec_len(nodes) { g_stmt(s, vec_get(nodes, i)); i = i + 1; }
+}
+func g_block(s *GoScope, n *PNode) *u8 {
+    var child *GoScope = g_child(s);
+    g_statements(child, n);
+    return g_loc(n, ast_block(child.out));
+}
+func g_if(s *GoScope, n *PNode) *u8 {
+    var scope *GoScope = g_child(s);
+    var init *PNode = g_get(n, "init");
+    if init != nil { g_stmt(scope, init); }
+    var cond *u8 = ast_call1("go_truth", g_value(scope, g_get(n, "cond"), false));
+    var body *u8 = g_block(scope, g_get(n, "body"));
+    var other *PNode = g_get(n, "other");
+    var alt *PNode = g_get(n, "alt");
+    var otherwise *u8 = nil;
+    if other != nil { otherwise = g_if(scope, other); }
+    if alt != nil { otherwise = g_block(scope, alt); }
+    g_emit(scope, ast_if(cond, body, otherwise));
+    return ast_block(scope.out);
+}
+func g_range(s *GoScope, n *PNode, expr *PNode) *u8 {
+    var scope *GoScope = g_child(s);
+    var v *GoExpr = g_expr(scope, expr, false, false);
+    var seq *u8 = g_hold(scope, g_ptr("GoValue"), ast_call1("go_copy", g_require_value(scope, expr, v)));
+    var index *u8 = g_hold(scope, ast_type_i64(), ast_int(0));
+    var size *u8 = g_hold(scope, ast_type_i64(), ast_call1("go_range_size", seq));
+    var body *GoScope = g_child(scope);
+    body.loop = g_name(s.reader_state, "go_range_");
+    body.stop = body.loop;
+    body.post = ast_assign(index, ast_call2("go_range_step", seq, index));
+    g_emit(body, ast_assign(index, ast_call3("go_range_seek", seq, index, size)));
+    g_emit(body, ast_if_then(ast_ge(index, size), ast_block1(ast_break(body.loop))));
+    var names *u8 = g_items(g_get(n, "lhs"), "item");
+    var assign *PNode = g_get(n, "assign");
+    var i i64 = 0;
+    while i < vec_len(names) {
+        var target *PNode = vec_get(names, i);
+        var name *PNode = g_simple_name(target);
+        if name == nil || i > 1 { g_fail(s, target, "unsupported range target"); }
+        if !streq(name.text, "_") {
+            var item *u8 = ast_call2("go_range_key", seq, index);
+            if i == 1 { item = ast_call2("go_range_value", seq, index); }
+            if streq(assign.text, ":=") { g_bind_runtime(body, g_define(body, name.text, 0, -1), item); }
+            else {
+                var place *u8 = g_require_slot(body, target, g_expr(body, target, false, false));
+                g_effect(body, ast_call2("go_put", place, item));
+            }
+        }
+        i = i + 1;
+    }
+    g_emit(body, g_block(body, g_get(n, "body")));
+    g_emit(body, body.post);
+    g_emit(scope, ast_while_labeled(ast_lt(index, size), ast_block(body.out), body.loop));
+    return ast_block(scope.out);
+}
+func g_loop(s *GoScope, n *PNode) *u8 {
+    var seq *PNode = g_get(n, "seq");
+    if seq != nil { return g_range(s, n, seq); }
+    var scope *GoScope = g_child(s);
+    var init *PNode = g_get(n, "init");
+    if init != nil { g_stmt(scope, init); }
+    var test *PNode = g_get(n, "cond");
+    if test == nil { test = g_get(n, "three_cond"); }
+    var cond *u8 = ast_bool(true);
+    if test != nil { cond = ast_call1("go_truth", g_value(scope, test, false)); }
+    var body *GoScope = g_child(scope);
+    body.loop = g_name(s.reader_state, "go_loop_"); body.stop = body.loop;
+    var post *PNode = g_get(n, "post");
+    // Go 1.22 iteration bindings get fresh cells before the post statement.
+    var after *GoScope = g_scope(scope, ast_vec(), scope.env);
+    var i i64 = 0;
+    while i < vec_len(scope.bindings) {
+        var b *GoBinding = vec_get(scope.bindings, i);
+        if b.kind == 0 { g_bind_runtime(after, b, ast_call1("go_load", g_slot(scope, b))); }
+        i = i + 1;
+    }
+    if post != nil { g_stmt(after, post); }
+    body.post = ast_block(after.out);
+    g_emit(body, g_block(body, g_get(n, "body")));
+    g_emit(body, body.post);
+    g_emit(scope, ast_while_labeled(cond, ast_block(body.out), body.loop));
+    return ast_block(scope.out);
+}
+func g_case_type(s *GoScope, n *PNode) i64 {
+    var tag i64 = -1;
+    if pnode_is(n, "expr") {
+        var e *GoExpr = g_expr(s, n, false, false);
+        var name *PNode = g_simple_name(n);
+        if name != nil && streq(name.text, "nil") { return 0; }
+        if e.cast_type < 0 { g_fail(s, n, "type switch case requires a type"); }
+        tag = e.cast_type;
+    } else { tag = g_type(s, n); }
+    if g_spec(s.reader_state, tag).kind == 15 {
+        g_fail(s, n, "unsupported interface type switch case");
+    }
+    return tag;
+}
+func g_switch(s *GoScope, n *PNode) *u8 {
+    var scope *GoScope = g_child(s);
+    var init *PNode = g_get(n, "init");
+    if init != nil { g_stmt(scope, init); }
+    var expr *PNode = g_get(n, "tag");
+    var term *PNode = g_get(expr, "first");
+    var posts *u8 = g_all(term, "post");
+    var typed bool = vec_len(posts) > 0 && pnode_is(vec_get(posts, vec_len(posts) - 1), "types");
+    var tag *u8 = ast_call1("go_bool", ast_bool(true));
+    if typed { tag = g_require_value(scope, expr, g_term(scope, term, false, false, true)); }
+    else if expr != nil { tag = g_value(scope, expr, false); }
+    tag = g_hold(scope, g_ptr("GoValue"), tag);
+    var name *PNode = g_get(n, "binding");
+    if name != nil && !typed { g_fail(s, name, "switch binding requires a type switch"); }
+    var chosen *u8 = g_hold(scope, ast_type_i64(), ast_int(-1));
+    var cases *u8 = g_all(n, "case");
+    var otherwise i64 = -1;
+    var stop *u8 = g_name(s.reader_state, "go_switch_");
+    var bodies *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(cases) {
+        var item *PNode = vec_get(cases, i);
+        var matches *u8 = ast_bool(false);
+        var labels *u8 = g_items(g_get(item, "labels"), "label");
+        var j i64 = 0;
+        var cast_type i64 = -1;
+        while j < vec_len(labels) {
+            var label *PNode = vec_get(labels, j);
+            var matches_case *u8 = nil;
+            if typed {
+                cast_type = g_case_type(scope, label);
+                matches_case = ast_call2("go_is_type", tag, ast_int(cast_type));
+            } else {
+                if !pnode_is(label, "expr") { g_fail(s, label, "expression switch requires values"); }
+                var right *u8 = g_value(scope, label, false);
+                matches_case = ast_eq(ast_call2("go_compare", tag, right), ast_int(0));
+            }
+            matches = ast_or(matches, matches_case);
+            j = j + 1;
+        }
+        if vec_len(labels) == 0 { otherwise = i; }
+        else {
+            g_emit(scope, ast_if_then(ast_and(ast_lt(chosen, ast_int(0)), matches),
+                   ast_block1(ast_assign(chosen, ast_int(i)))));
+        }
+        var body *GoScope = g_child(scope);
+        body.stop = stop;
+        body.fall = nil;
+        // A fallthrough changes the selected index after this case's body.
+        if !typed && i + 1 < vec_len(cases) { body.fall = ast_assign(chosen, ast_int(i + 1)); }
+        if name != nil {
+            if vec_len(labels) != 1 || cast_type == 0 { cast_type = 15; }
+            g_bind_runtime(body, g_define(body, name.text, 0, cast_type), tag);
+        }
+        g_statements(body, item);
+        ast_push(bodies, ast_if_then(ast_eq(chosen, ast_int(i)), ast_block(body.out)));
+        i = i + 1;
+    }
+    if otherwise >= 0 { g_emit(scope, ast_if_then(ast_lt(chosen, ast_int(0)), ast_block1(ast_assign(chosen, ast_int(otherwise))))); }
+    ast_push(bodies, ast_break(stop));
+    g_emit(scope, ast_while_labeled(ast_bool(true), ast_block(bodies), stop));
+    return ast_block(scope.out);
+}
+
+func g_return(s *GoScope, n *PNode) void {
+    var returns *u8 = s.returns;
+    var items *u8 = g_items(g_get(n, "vals"), "item");
+    var values *u8 = nil;
+    if vec_len(items) != 0 { values = g_rhs(s, items, vec_len(returns)); }
+    var list *u8 = ast_call0("go_list");
+    var i i64 = 0;
+    while i < vec_len(returns) {
+        var param *GoParam = vec_get(returns, i);
+        var binding *GoBinding = vec_get(s.result_ids, i);
+        var v *u8 = nil;
+        if values != nil { v = ast_call2("go_item", values, ast_int(i)); }
+        if binding != nil {
+            var slot *u8 = g_slot(s, binding);
+            if v != nil { g_effect(s, ast_call2("go_put", slot, v)); }
+            v = ast_call1("go_load", slot);
+        } else {
+            if v == nil { v = g_zero(param.typ); }
+            else { v = ast_call2("go_convert", ast_int(param.typ), v); }
+        }
+        list = ast_call2("go_list_push", list, v);
+        i = i + 1;
+    }
+    g_effect(s, ast_call1("go_drain", ast_ident("go_defers")));
+    g_emit(s, g_loc(n, ast_return(ast_call1("go_result", list))));
+}
+func g_stmt(s *GoScope, n *PNode) void {
+    if pnode_is(n, "var") { g_variables(s, n, false, false); }
+    else if pnode_is(n, "const") { g_constants(s, n); }
+    else if pnode_is(n, "type") { g_define_types(s, n); }
+    else if pnode_is(n, "assign") { g_assignment(s, n); }
+    else if pnode_is(n, "inc") {
+        var target *PNode = g_get(n, "target");
+        var place *u8 = g_hold(s, g_ptr("GoTarget"), g_assignment_target(s, target));
+        var op *u8 = "-";
+        if streq(g_get(n, "op").text, "++") { op = "+"; }
+        g_effect(s, g_loc(n, ast_call2("go_target_put", place, ast_call3("go_binary", ast_string(op),
+            ast_call1("go_target_load", place), g_int(1)))));
+    } else if pnode_is(n, "eval") { g_effect(s, g_value(s, n, false)); }
+    else if pnode_is(n, "block") { g_emit(s, g_block(s, n)); }
+    else if pnode_is(n, "if") { g_emit(s, g_loc(n, g_if(s, n))); }
+    else if pnode_is(n, "for") { g_emit(s, g_loc(n, g_loop(s, n))); }
+    else if pnode_is(n, "switch") { g_emit(s, g_loc(n, g_switch(s, n))); }
+    else if pnode_is(n, "return") { g_return(s, n); }
+    else if pnode_is(n, "defer") {
+        var call *PNode = g_get(n, "call");
+        var code *GoExpr = g_expr(s, call, false, true);
+        g_emit(s, g_loc(n, ast_assign(ast_ident("go_defers"), g_require_value(s, n, code))));
+    } else if pnode_is(n, "break") {
+        if s.stop == nil { g_fail(s, n, "break outside loop or switch"); }
+        g_emit(s, g_loc(n, ast_break(s.stop)));
+    } else if pnode_is(n, "continue") {
+        if s.loop == nil { g_fail(s, n, "continue outside loop"); }
+        g_emit(s, s.post); g_emit(s, g_loc(n, ast_continue(s.loop)));
+    } else if pnode_is(n, "fallthrough") {
+        if s.fall == nil { g_fail(s, n, "unsupported fallthrough here"); }
+        g_emit(s, s.fall);
+    } else { g_fail(s, n, "unsupported statement"); }
+}
+func g_function(s *GoScope, name *u8, sig *PNode, body *PNode, recv *PNode, origin *PNode) i64 {
+    var scope *GoScope = g_scope(s, ast_vec(), "go_env");
+    scope.locals = ast_vec();
+    scope.loop = nil; scope.stop = nil; scope.post = nil; scope.fall = nil;
+    scope.returns = g_return_types(s, sig);
+    scope.result_ids = vec_new(4);
+    var params *u8 = g_signature(s, sig, recv);
+    g_emit(scope, ast_if_then(ast_eq(ast_ident(scope.env), ast_nil()),
+            ast_block1(ast_assign(ast_ident(scope.env), ast_call0("go_root")))));
+    g_emit(scope, ast_var("go_defers", g_ptr("GoDefer"), ast_nil()));
+    var i i64 = 0;
+    while i < vec_len(params) {
+        var param *GoParam = vec_get(params, i);
+        if param.name != nil {
+            var value *u8 = ast_call2("go_item", ast_ident("go_args"), ast_int(i));
+            if param.variadic {
+                if i + 1 != vec_len(params) { g_fail(s, param.name, "variadic parameter must be last"); }
+                value = ast_call3("go_variadic", ast_int(param.typ), ast_ident("go_args"), ast_int(i));
+            }
+            g_bind_runtime(scope, g_define(scope, param.name.text, 0, param.typ), value);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(scope.returns) {
+        var param *GoParam = vec_get(scope.returns, i);
+        var b *GoBinding = nil;
+        if param.name != nil && !streq(param.name.text, "_") {
+            b = g_define(scope, param.name.text, 0, param.typ);
+            g_bind_runtime(scope, b, g_zero(param.typ));
+        }
+        vec_push(scope.result_ids, b);
+        i = i + 1;
+    }
+    g_statements(scope, body);
+    g_return(scope, nil);
+    var args *u8 = ast_vec();
+    ast_push(args, ast_param(scope.env, g_ptr("GoEnv")));
+    ast_push(args, ast_param("go_args", g_ptr("GoValue")));
+    ast_push(s.reader_state.decls, g_loc(origin, ast_func(name, args, g_ptr("GoValue"), ast_block(g_join(scope.locals, scope.out)))));
+    if recv != nil {
+        var receiver *GoParam = vec_get(params, 0);
+        return receiver.typ;
+    }
+    return -1;
+}
+func g_imports(s *GoScope, decl *PNode) void {
+    var paths *u8 = g_join(g_join(g_all(decl, "path"), g_all(decl, "path_list")), g_all(decl, "path_last"));
+    var i i64 = 0;
+    while i < vec_len(paths) {
+        var n *PNode = vec_get(paths, i);
+        var pkg *u8 = str_dup_n(n.text + 1, strlen(n.text) - 2);
+        if streq(pkg, "unicode/utf8") { pkg = "utf8"; }
+        if !streq(pkg, "fmt") && !streq(pkg, "errors") && !streq(pkg, "os") && !streq(pkg, "utf8") {
+            g_fail(s, n, str_concat("unsupported import ", pkg));
+        }
+        g_define(s, pkg, 3, -1);
+        i = i + 1;
+    }
+}
+func g_emit_types(s *GoScope, out *u8) void {
+    var r *GoReader = s.reader_state;
+    var i i64 = 0;
+    while i < vec_len(r.types) {
+        var t *GoSpec = g_spec(r, i);
+        var add *u8 = g_call("go_add_type", ast_int(t.kind), ast_int(t.key), ast_int(t.elem),
+                             ast_int(t.count), ast_string(t.name));
+        ast_push(out, ast_expr_stmt(add));
+        var j i64 = 0;
+        if t.fields != nil {
+            while j < vec_len(t.fields) {
+                var field *GoParam = vec_get(t.fields, j);
+                ast_push(out, ast_expr_stmt(ast_call3("go_add_field", ast_int(i),
+                         ast_string(field.name.text), ast_int(field.typ))));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+func g_syntax_construct(found *u8, expected *u8) *u8 {
+    if streq(expected, "string or '('") { return "unsupported import alias"; }
+    if streq(found, ".") { return "unsupported package-qualified type"; }
+    if streq(found, "[") && streq(expected, "'('") { return "unsupported type parameter list"; }
+    if streq(expected, "go_decimal or '...' or ']'") {
+        return "unsupported array length expression or type parameter list";
+    }
+    if streq(expected, "']'") { return "unsupported array length expression"; }
+    if streq(found, "*") && streq(expected, "go_name or '}'") {
+        return "unsupported embedded pointer field";
+    }
+    if streq(found, ":") { return "unsupported labeled statement"; }
+    if streq(found, "{") { return "unsupported type in composite literal"; }
+    return "unsupported Go syntax";
+}
+reader go(text *u8) *u8 {
+    var tokens *Tokenizer = go_tokens(text);
+    var tree *PNode = parse_go_file(tokens);
+    if tree == nil || !tok_expect_end(tokens) {
+        var found *u8 = tok_error_found(tokens);
+        if found == nil { found = "end of input"; }
+        var span i64 = tok_error_offset(tokens);
+        var expected *u8 = tok_error_expected(tokens);
+        if expected == nil { expected = ""; }
+        var why *u8 = str_concat(str_concat(g_syntax_construct(found, expected), " near "), found);
+        if *expected != 0 {
+            why = str_concat(why, str_concat("; expected ", expected));
+        }
+        reader_error("go-syntax", why, "go", text, span, tok_error_end_offset(tokens));
+        return nil;
+    }
+    var r *GoReader = calloc(1, 5 * 8);
+    r.source = text; r.types = vec_new(32); r.decls = ast_vec(); r.shapes = map_new();
+    var s *GoScope = g_scope(nil, ast_vec(), "go_env");
+    s.reader_state = r;
+    var pkg *PNode = g_get(tree, "name");
+    if !streq(pkg.text, "main") { g_fail(s, pkg, "unsupported package: expected main"); }
+    g_primitives(s);
+    var error_type *GoBinding = g_bind_find(s, "error", true);
+    var error_method i64 = g_native_types(s);
+    var decls *u8 = g_all(tree, "decl");
+    var i i64 = 0;
+    while i < vec_len(decls) {
+        var d *PNode = vec_get(decls, i);
+        if pnode_is(d, "import") { g_imports(s, d); }
+        if pnode_is(d, "type") { g_define_types(s, d); }
+        i = i + 1;
+    }
+    g_emit(s, ast_var(s.env, g_ptr("GoEnv"), ast_nil()));
+    g_effect(s, ast_call2("go_register_error", ast_int(error_type.typ), ast_int(error_method)));
+    i = 0;
+    while i < vec_len(decls) {
+        var d *PNode = vec_get(decls, i);
+        if pnode_is(d, "fn") && g_get(d, "recv") == nil {
+            var n *PNode = g_get(d, "name");
+            if streq(n.text, "init") { g_fail(s, n, "unsupported package init function"); }
+            var typ i64 = g_func_type(s, g_get(d, "sig"));
+            var b *GoBinding = g_define(s, n.text, 0, typ);
+            b.function_name = g_name(r, "go_function_");
+            g_bind_runtime(s, b, ast_call3("go_closure", ast_addr(ast_ident(b.function_name)), ast_nil(), ast_int(typ)));
+        } else if pnode_is(d, "var") { g_variables(s, d, true, true); }
+        else if pnode_is(d, "const") { g_constants(s, d); }
+        i = i + 1;
+    }
+    g_effect(s, ast_call1("go_set_root", ast_ident(s.env)));
+    i = 0;
+    while i < vec_len(decls) {
+        var d *PNode = vec_get(decls, i);
+        if pnode_is(d, "fn") {
+            var n *PNode = g_get(d, "name");
+            var recv *PNode = g_get(d, "recv");
+            var sig *PNode = g_get(d, "sig");
+            var emitted *u8 = nil;
+            if recv == nil { emitted = g_bind_find(s, n.text, true).function_name; }
+            else { emitted = g_name(r, "go_method_"); }
+            var owner i64 = g_function(s, emitted, sig, g_get(d, "body"), recv, d);
+            if recv != nil {
+                var typ i64 = g_func_type(s, sig);
+                g_effect(s, ast_call3("go_register", ast_int(owner), ast_string(n.text),
+                         ast_call3("go_closure", ast_addr(ast_ident(emitted)), ast_nil(), ast_int(typ))));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(decls) {
+        var d *PNode = vec_get(decls, i);
+        if pnode_is(d, "var") { g_variables(s, d, true, false); }
+        i = i + 1;
+    }
+    var entry *GoBinding = g_bind_find(s, "main", true);
+    if entry == nil || entry.function_name == nil { g_fail(s, pkg, "missing func main"); }
+    g_effect(s, ast_call2("go_invoke", ast_call1("go_load", g_slot(s, entry)), ast_call0("go_list")));
+    g_emit(s, ast_return(ast_int(0)));
+    var main *u8 = ast_vec();
+    g_emit_types(s, main);
+    g_join(main, s.locals);
+    g_join(main, s.out);
+    ast_push(r.decls, ast_func("main", ast_vec(), ast_type_i64(), ast_block(main)));
+    return ast_program(r.decls);
+}

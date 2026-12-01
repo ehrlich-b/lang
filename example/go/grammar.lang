@@ -1,0 +1,73 @@
+include "example/go/lex.lang"
+
+#parser{
+    go_file = 'package' name:<go_name> ';' (decl:go_decl ';')*
+    go_decl = import:go_import | var:go_vars | const:go_consts | type:go_types | fn:go_function
+    go_import = 'import' (path:string | '(' (path_list:string ';')* path_last:string? ')')
+    go_vars = 'var' (spec:go_var_spec | '(' (spec_list:go_var_spec ';')* spec_last:go_var_spec? ')')
+    go_var_spec = names:go_names (typ:go_type ('=' vals:go_values)? | '=' vals:go_values)
+    go_consts = 'const' (spec:go_const_spec | '(' (spec_list:go_const_spec ';')* spec_last:go_const_spec? ')')
+    go_const_spec = names:go_names (typ:go_type? '=' vals:go_values)?
+    go_types = 'type' (spec:go_type_spec | '(' (spec_list:go_type_spec ';')* spec_last:go_type_spec? ')')
+    go_type_spec = name:<go_name> alias:'='? typ:go_type
+    go_function = 'func' ('(' recv:go_param ')')? name:<go_name> sig:go_sig body:go_block
+    go_sig = '(' params:go_params? ')'  returns:go_results?
+    go_results = tuple:('(' items:go_params? ')') | go_type
+    go_params = first:go_param (',' item:go_param)* ','?
+    go_param = named:(name:<go_name> variadic:'...'? typ:go_type) | bare:(variadic:'...'? typ:go_type)
+    go_names = first:<go_name> (',' name:<go_name>)*
+    go_type = array:('[' size:go_size? ']' elem:go_type) | map:('map' '[' key:go_type ']' elem:go_type)
+            | pointer:('*' elem:go_type) | structure:go_struct_type
+            | iface:go_interface_type
+            | func:('func' sig:go_sig) | named:<go_name>
+    go_interface_type = 'interface' '{' (method:go_method_sig ';')* final_method:go_method_sig? '}'
+    go_struct_type = 'struct' '{' (field:go_field ';')* final_field:go_field? '}'
+    go_size = digits:<go_decimal> | dots:'...'
+    go_field = group:(names:go_names typ:go_type) | embedded:<go_name>
+    go_method_sig = name:<go_name> sig:go_sig
+    go_block = '{' (stmt:go_stmt ';' | ';')* final_stmt:go_stmt? '}'
+    go_stmt = var:go_vars | const:go_consts | type:go_types | if:go_if | for:go_for | switch:go_switch
+            | defer:('defer' call:go_expr) | return:('return' vals:go_values?)
+            | break:'break' | continue:'continue' | fallthrough:'fallthrough'
+            | block:go_block | go_simple
+    go_if = 'if' (init:go_control_simple ';')? cond:go_control body:go_block ('else' (other:go_if | alt:go_block))?
+    go_for = 'for' ((lhs:go_values assign:go_range_assign)? 'range' seq:go_control
+                 | init:go_simple? ';' three_cond:go_expr? ';' post:go_control_simple?
+                 | cond:go_control)? body:go_block
+    go_range_assign = ':=' | '='
+    go_switch = 'switch' (init:go_control_simple ';')? (binding:<go_name> ':=')? tag:go_control? '{' (case:go_case)* '}'
+    go_case = ('case' labels:go_case_values | def:'default') ':' (stmt:go_stmt ';' | ';')* final_stmt:go_stmt?
+    go_case_values = first:go_case_value (',' label:go_case_value)*
+    go_case_value = expr:go_expr | go_type
+    go_simple = assign:(lhs:go_values op:go_assign rhs:go_values) | inc:(target:go_expr op:go_inc) | eval:go_expr
+    go_control_simple = assign:(lhs:go_control_values op:go_assign rhs:go_control_values)
+                      | inc:(target:go_control op:go_inc) | eval:go_control
+    go_assign = ':=' | '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '&^=' | '<<=' | '>>='
+    go_inc = '++' | '--'
+    go_values = first:go_expr (',' item:go_expr)*
+    go_control_values = first:go_control (',' item:go_control)*
+    go_expr = first:go_term (rest:go_tail)*
+    go_control = first:go_control_term (rest:go_control_tail)*
+    go_tail = op:go_binary rhs:go_term
+    go_control_tail = op:go_binary rhs:go_control_term
+    go_binary = '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>=' | '+' | '-' | '|' | <go_xor> | '*' | '/' | '%' | '<<' | '>>' | '&' | '&^'
+    go_prefix = '+' | '-' | '!' | <go_xor> | '*' | '&'
+    go_term = (pre:go_prefix)* atom:go_atom (post:go_post)*
+    go_control_term = (pre:go_prefix)* atom:go_control_atom (post:go_post)*
+    go_atom = composite:go_literal | go_control_atom
+    go_control_atom = literal:go_unambiguous_literal | integer:<go_decimal> | float:<go_float> | rune:<go_rune> | string:string
+                   | paren:('(' expr:go_expr ')')
+                   | closure:('func' sig:go_sig body:go_block)
+                   | go_nonname_type | name:<go_name>
+    go_nonname_type = array:('[' size:go_size? ']' elem:go_type) | map:('map' '[' key:go_type ']' elem:go_type)
+                    | structure:go_struct_type | iface:go_interface_type
+    go_unambiguous_literal = typ:go_nonname_type entries:go_implicit_literal
+    go_literal = typ:go_literal_type entries:go_implicit_literal
+    go_literal_type = named:<go_name> | go_nonname_type
+    go_implicit_literal = '{' (first:go_entry (',' entry:go_entry)* ','?)? '}'
+    go_entry = (key:go_expr ':')? (value:go_expr | literal_value:go_implicit_literal)
+    go_post = call:('(' (first:go_expr (',' arg:go_expr)* spread:'...'? ','?)? ')')
+            | slice:('[' low:go_expr? ':' high:go_expr? (':' max:go_expr)? ']')
+            | index:('[' subscript:go_expr ']')
+            | types:('.' '(' 'type' ')') | assertion:('.' '(' typ:go_type ')') | field:('.' name:<go_name>)
+}

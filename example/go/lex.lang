@@ -1,0 +1,123 @@
+include "std/parser_reader.lang"
+include "std/reader_diagnostics.lang"
+
+var TOK_GO_NAME i64 = 101;
+var TOK_GO_DECIMAL i64 = 102;
+var TOK_GO_FLOAT i64 = 103;
+var TOK_GO_RUNE i64 = 104;
+var TOK_GO_XOR i64 = 105;
+
+func go_lex_error(text *u8, start i64, end i64, message *u8) void {
+    reader_error("go-lexical", message, "go", text, start, end);
+    exit(1);
+}
+
+func go_contains(text *u8, needle *u8) bool {
+    while *text != 0 {
+        if str_starts_with(text, needle) != 0 { return true; }
+        text = text + 1;
+    }
+    return false;
+}
+
+func go_keyword(word *u8) bool {
+    return go_contains("|break|default|func|interface|select|case|defer|go|map|struct|chan|else|goto|package|switch|const|fallthrough|if|range|type|continue|for|import|return|var|",
+                        str_concat(str_concat("|", word), "|"));
+}
+
+func go_scan_number(text *u8, start i64) i64 {
+    var i i64 = start;
+    var base i64 = 10;
+    if text[i] == '0' {
+        if text[i + 1] == 'x' || text[i + 1] == 'X' { base = 16; i = i + 2; }
+        else if text[i + 1] == 'o' || text[i + 1] == 'O' || text[i + 1] == 'b' || text[i + 1] == 'B' {
+            base = 8; i = i + 2;
+        }
+    }
+    while tok_is_digit(text[i]) || text[i] == '_' ||
+          (base == 16 && ((text[i] >= 'a' && text[i] <= 'f') || (text[i] >= 'A' && text[i] <= 'F'))) || text[i] == '.' {
+        i = i + 1;
+    }
+    if (base == 10 && (text[i] == 'e' || text[i] == 'E')) || (base == 16 && (text[i] == 'p' || text[i] == 'P')) {
+        i = i + 1;
+        if text[i] == '+' || text[i] == '-' { i = i + 1; }
+        while tok_is_digit(text[i]) || text[i] == '_' { i = i + 1; }
+    }
+    if text[i] == 'i' { go_lex_error(text, start, i + 1, "unsupported imaginary literal"); }
+    return i;
+}
+
+func go_punctuation(text *u8) i64 {
+    var three *u8 = str_dup_n(text, 3);
+    if go_contains("|...|<<=|>>=|&^=|", str_concat(str_concat("|", three), "|")) && strlen(three) == 3 { return 3; }
+    var two *u8 = str_dup_n(text, 2);
+    if strlen(two) == 2 && (streq(two, "||") ||
+        go_contains("|:=|++|--|==|!=|<=|>=|&&|<<|>>|&^|<-|+=|-=|*=|/=|%=|&=|^=|", str_concat(str_concat("|", two), "|")) ||
+        streq(two, "|=")) { return 2; }
+    return 1;
+}
+
+func go_tokens(text *u8) *Tokenizer {
+    var input *Tokenizer = tok_new_profile(text, tok_profile_new(TOK_NUM_DEFAULT, nil, "//", "/*", "*/"));
+    var stream *u8 = tok_stream_new();
+    var can_end bool = false;
+    var end i64 = 0;
+    var size i64 = strlen(text);
+    while true {
+        var start i64 = tok_start_offset(input);
+        if tok_eof(input) { start = size; }
+        var j i64 = end;
+        while j < start && text[j] != 10 { j = j + 1; }
+        if can_end && (j < start || tok_eof(input)) {
+            tok_stream_push(stream, TOK_SEMI, j, 0, ";");
+        }
+        if tok_eof(input) { break; }
+        var kind i64 = tok_kind(input);
+        end = tok_end_offset(input);
+        var c i64 = text[start];
+        if tok_is_digit(c) || (c == '.' && tok_is_digit(text[start + 1])) {
+            end = go_scan_number(text, start);
+            kind = TOK_GO_DECIMAL;
+            var n *u8 = str_dup_n(text + start, end - start);
+            if go_contains(n, ".") || go_contains(n, "p") || go_contains(n, "P") ||
+               (!(str_starts_with(n, "0x") || str_starts_with(n, "0X")) && (go_contains(n, "e") || go_contains(n, "E"))) {
+                kind = TOK_GO_FLOAT;
+            }
+        } else if c == 96 {
+            end = start + 1;
+            while end < size && text[end] != 96 { end = end + 1; }
+            if end == size { go_lex_error(text, start, end, "unclosed raw string literal"); }
+            end = end + 1;
+            kind = TOK_STRING;
+        } else if c == 34 || c == 39 {
+            if end - start < 2 || text[end - 1] != c {
+                go_lex_error(text, start, end, "unclosed quoted literal");
+            }
+            if c == 39 { kind = TOK_GO_RUNE; }
+        } else if kind == TOK_IDENT {
+            var word *u8 = str_dup_n(text + start, end - start);
+            if !go_keyword(word) { kind = TOK_GO_NAME; }
+        } else {
+            if kind == TOK_UNKNOWN || c == '#' || c == '?' || c == '~' {
+                go_lex_error(text, start, end, str_concat("unsupported token or unclosed comment: ", tok_text(input)));
+            }
+            if c == 45 { kind = TOK_MINUS; }
+            end = start + 1;
+            if size - start >= 3 { end = start + go_punctuation(text + start); }
+            else if size - start == 2 { end = start + go_punctuation(str_concat(text + start, " ")); }
+        }
+        var word *u8 = str_dup_n(text + start, end - start);
+        if streq(word, "^") { kind = TOK_GO_XOR; }
+        if kind == TOK_IDENT && (streq(word, "chan") || streq(word, "select") || streq(word, "go") || streq(word, "goto")) {
+            go_lex_error(text, start, end, str_concat("unsupported Go construct ", word));
+        }
+        if streq(word, "<-") { go_lex_error(text, start, end, "unsupported channel operator <-"); }
+        can_end = kind == TOK_GO_NAME || kind == TOK_GO_DECIMAL || kind == TOK_GO_FLOAT ||
+                  kind == TOK_STRING || kind == TOK_GO_RUNE || streq(word, ")") ||
+                  streq(word, "]") || streq(word, "}") || streq(word, "++") || streq(word, "--") ||
+                  streq(word, "return") || streq(word, "break") || streq(word, "continue") || streq(word, "fallthrough");
+        tok_stream_push(stream, kind, start, end - start, word);
+        tok_reset(input, end);
+    }
+    return tok_new_stream(text, stream);
+}

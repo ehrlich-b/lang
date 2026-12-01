@@ -9,11 +9,18 @@
       "detail": "0/33 llvm, 0/33 wasm; Lua 5.4.8 official files"
     },
     {
+      "name": "Go 1.27.4 upstream tests passing",
+      "value": 38,
+      "unit": "files",
+      "direction": "higher",
+      "detail": "Go reader on native LLVM: 38/145 Go test programs passed, 107 located refusals, 0 crashes; 112/112 differential corpus"
+    },
+    {
       "name": "Readers in lang",
-      "value": 7,
+      "value": 8,
       "unit": "readers",
       "direction": "higher",
-      "detail": "Six established examples (C, flow, forth, Kaleidoscope, minilisp, minipy) plus the experimental Lua subset"
+      "detail": "Six established examples (C, flow, forth, Kaleidoscope, minilisp, minipy) plus the Go and experimental Lua subsets"
     },
     {
       "name": "Kaleidoscope Chapter 7 native agreement",
