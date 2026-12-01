@@ -1,6 +1,9 @@
 // Extend the shared tokenizer's default profile with C preprocessing tokens.
 var TOK_C_CHAR i64 = 100;
 var TOK_C_TYPENAME i64 = 101;
+var TOK_C_KEYWORD i64 = 102;
+var TOK_C_WCHAR i64 = 103;
+var TOK_C_WSTRING i64 = 104;
 var TOK_C_XOR i64 = 25;
 var cx_source *u8 = nil;
 
@@ -26,6 +29,21 @@ func cx_match_at(s *u8, end i64, start i64, spelling *u8) bool {
     return start + len <= end && str_eq_n(s + start, len, spelling, len);
 }
 
+// Grammar keywords match by text, while identifier positions accept only names.
+func cx_keyword(text *u8, length i64) bool {
+    var words *u8 = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool _Generic ";
+    var start i64 = 0;
+    var end i64 = 0;
+    while *(words + end) != 0 {
+        if *(words + end) == 32 {
+            if str_eq_n(text, length, words + start, end - start) { return true; }
+            start = end + 1;
+        }
+        end = end + 1;
+    }
+    return false;
+}
+
 func cx_tokens(text *u8) *u8 {
     var result *u8 = tok_stream_new();
     var scan *Tokenizer = tok_new_profile(text, tok_profile_new(TOK_NUM_DEFAULT, nil, "//", "/*", "*/"));
@@ -43,7 +61,18 @@ func cx_tokens(text *u8) *u8 {
             start = start + 1;
             byte = *(text + start);
         }
-        if kind == TOK_NUMBER || (byte == 46 && *(text + start + 1) >= 48 && *(text + start + 1) <= 57) {
+        if kind == TOK_IDENT && byte == 76 && end == start + 1 &&
+           (*(text + end) == 39 || *(text + end) == 34) {
+            tok_next(scan);
+            var quote i64 = *(text + end);
+            var after i64 = tok_end_offset(scan);
+            if after <= end + 1 || *(text + after - 1) != quote {
+                cx_error_span(start, after, "unterminated wide literal");
+            }
+            end = after;
+            kind = TOK_C_WCHAR;
+            if quote == 34 { kind = TOK_C_WSTRING; }
+        } else if kind == TOK_NUMBER || (byte == 46 && *(text + start + 1) >= 48 && *(text + start + 1) <= 57) {
             kind = TOK_NUMBER;
             // A pp-number may include a suffix, a radix, or an exponent sign.
             end = start + 1;
@@ -65,6 +94,7 @@ func cx_tokens(text *u8) *u8 {
         } else if (byte == 38 || byte == 94 || byte == 124) && *(text + start + 1) == 61 {
             end = start + 2;
         }
+        if kind == TOK_IDENT && cx_keyword(text + start, end - start) { kind = TOK_C_KEYWORD; }
         tok_stream_push(result, kind, start, end - start, nil);
         tok_next(scan);
         while !tok_eof(scan) && tok_start_offset(scan) < end { tok_next(scan); }

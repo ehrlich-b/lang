@@ -1,10 +1,11 @@
 struct CxLoop {
-    parent *CxLoop; label *u8; switch_only i64;
+    parent *CxLoop; label *u8;
 }
 var cx_loop *CxLoop = nil;
 var cx_return_type *CxType = nil;
 var cx_initializers *u8 = nil;
 var cx_scope_start i64 = 0;
+var cx_function_storage *u8 = nil;
 
 func cx_carrier_type(t *CxType) *u8 {
     if t.kind == CX_INT || t.kind == CX_PTR { return ast_type_i64(); }
@@ -52,29 +53,15 @@ func cx_init_items(n *PNode) *u8 {
 }
 
 func cx_initializer_count(elem *CxType, n *PNode) i64 {
+    if elem.size == 0 { cx_error(n, "array initializer requires a complete element type"); }
     if pnode_is(n, "list") {
-        var items *u8 = cx_init_items(n);
-        var bound i64 = 0;
-        var next i64 = 0;
-        var i i64 = 0;
-        while i < vec_len(items) {
-            var item *PNode = vec_get(items, i);
-            var d *PNode = pnode_get(item, "designator");
-            if d != nil {
-                if !pnode_is(d, "index") { cx_error(d, "invalid array designator"); }
-                next = cx_const(pnode_require(d, "index"), "array designator must be constant");
-                if next < 0 { cx_error(d, "negative array designator"); }
-            }
-            next = next + 1;
-            if next > bound { bound = next; }
-            i = i + 1;
-        }
-        if bound * elem.size > 16777216 { cx_error(n, "initializer exceeds supported storage range"); }
-        return bound;
+        // Run the same cursor used for initialization so elided braces count
+        // complete subobjects rather than individual initializer entries.
+        return cx_init_walk(nil, cx_array(elem, 0), nil, cx_init_items(n), 0, true, true).count;
     }
     var str *CxExpr = cx_assignment(n);
-    if str.bytes == nil || elem.kind != CX_INT || elem.size != 1 {
-        cx_error(n, "array initializer requires braces or a character string");
+    if str.bytes == nil || !cx_string_element(elem, str) {
+        cx_error(n, "array initializer requires braces or a matching string literal");
     }
     return vec_len(str.bytes);
 }
@@ -95,28 +82,68 @@ func cx_zero(items *u8, addr *u8, size i64) void {
     ast_push(items, ast_while(ast_lt(i, ast_int(size)), ast_block(body)));
 }
 
-func cx_initialize(items *u8, t *CxType, addr *u8, n *PNode) void {
-    if !pnode_is(n, "list") {
-        var value *CxExpr = cx_assignment(n);
-        if t.kind == CX_ARRAY && t.elem.kind == CX_INT && t.elem.size == 1 && value.bytes != nil {
-            if vec_len(value.bytes) > t.count + 1 { cx_error(n, "character string does not fit array"); }
-            var i i64 = 0;
-            while i < vec_len(value.bytes) && i < t.count {
-                var target *u8 = cx_target(t.elem, cx_addr_plus(addr, i));
-                ast_push(items, ast_assign(target, ast_int(vec_get(value.bytes, i))));
-                i = i + 1;
-            }
-        } else if cx_scalar_type(t) {
-            ast_push(items, ast_assign(cx_target(t, addr), cx_as(t, value, n)));
-        } else { cx_error(n, "aggregate initializer requires braces"); }
-        return;
+func cx_string_element(t *CxType, value *CxExpr) bool {
+    return t.kind == CX_INT && t.size == value.typ.elem.size;
+}
+
+func cx_init_direct(t *CxType, value *CxExpr) bool {
+    if cx_scalar_type(t) { return true; }
+    if t.kind == CX_AGGREGATE { return cx_same_type(t, value.typ); }
+    return t.kind == CX_ARRAY && value.bytes != nil && cx_string_element(t.elem, value);
+}
+
+func cx_copy(dest *u8, src *u8, size i64) *u8 {
+    var name *u8 = "__c_copy";
+    if cx_find(cx_imports, name) == nil {
+        var ret *CxType = cx_type_new(CX_VOID, "void", 0, 1);
+        vec_push(cx_imports, cx_binding(name, name, ret, nil));
+        ast_push(cx_declarations, cx_extern(name, 3, ret));
     }
-    var entries *u8 = cx_init_items(n);
+    return ast_expr_stmt(ast_call3(name, cx_word(dest), cx_word(src), ast_int(size)));
+}
+
+func cx_init_value(items *u8, t *CxType, addr *u8, n *PNode, value *CxExpr) void {
+    if !cx_init_direct(t, value) { cx_error(n, "aggregate initializer requires braces or a compatible value"); }
+    if items == nil { return; }
+    if t.kind == CX_AGGREGATE {
+        ast_push(items, cx_copy(addr, value.address, t.size));
+    } else if t.kind == CX_ARRAY {
+        if vec_len(value.bytes) > t.count + 1 { cx_error(n, "string does not fit array"); }
+        var i i64 = 0;
+        while i < vec_len(value.bytes) && i < t.count {
+            var target *u8 = cx_target(t.elem, cx_addr_plus(addr, i * t.elem.size));
+            ast_push(items, ast_assign(target, ast_int(vec_get(value.bytes, i))));
+            i = i + 1;
+        }
+    } else { ast_push(items, ast_assign(cx_target(t, addr), cx_as(t, value, n))); }
+}
+
+struct CxInitCursor { next i64; count i64; }
+
+func cx_init_walk(items *u8, t *CxType, addr *u8, entries *u8, first i64, explicit bool, infer bool) *CxInitCursor {
+    var cursor *CxInitCursor = alloc(16);
+    cursor.next = first;
+    var limit i64 = 1;
+    if t.kind == CX_ARRAY { limit = t.count; }
+    if t.kind == CX_AGGREGATE && t.is_union == 0 { limit = vec_len(t.fields); }
+    if infer { limit = 16777216 / t.elem.size; }
     var index i64 = 0;
-    var i i64 = 0;
-    while i < vec_len(entries) {
-        var entry *PNode = vec_get(entries, i);
+    while cursor.next < vec_len(entries) {
+        var entry *PNode = vec_get(entries, cursor.next);
         var d *PNode = pnode_get(entry, "designator");
+        var n *PNode = pnode_require(entry, "value");
+        if d != nil && !explicit { break; }
+        var value *CxExpr = nil;
+        if !pnode_is(n, "list") { value = cx_assignment(n); }
+        if cursor.next == first && explicit && d == nil && t.kind == CX_ARRAY &&
+           value != nil && value.bytes != nil && cx_string_element(t.elem, value) {
+            cx_init_value(items, t, addr, n, value);
+            cursor.count = vec_len(value.bytes);
+            cursor.next = cursor.next + 1;
+            if cursor.next < vec_len(entries) { cx_error(n, "excess array initializer"); }
+            return cursor;
+        }
+        var field *CxBinding = nil;
         var subtype *CxType = t;
         var offset i64 = 0;
         if t.kind == CX_ARRAY {
@@ -124,25 +151,75 @@ func cx_initialize(items *u8, t *CxType, addr *u8, n *PNode) void {
                 if !pnode_is(d, "index") { cx_error(d, "invalid array designator"); }
                 index = cx_const(pnode_require(d, "index"), "array designator must be constant");
             }
-            if index < 0 || index >= t.count { cx_error(entry, "array initializer index out of bounds"); }
+            if index < 0 || index >= limit { cx_error(entry, "array initializer index out of bounds"); }
             subtype = t.elem; offset = index * subtype.size;
-        } else if t.kind == CX_STRUCT {
+        } else if t.kind == CX_AGGREGATE {
             if d != nil {
-                if !pnode_is(d, "field") { cx_error(d, "invalid struct designator"); }
+                if !pnode_is(d, "field") { cx_error(d, "invalid aggregate designator"); }
                 var name *PNode = pnode_require(d, "name");
-                var field *CxBinding = cx_find(t.fields, name.text);
-                if field == nil { cx_error(name, "unknown struct designator"); }
+                field = cx_find(t.fields, name.text);
+                if field == nil { cx_error(name, "unknown direct aggregate designator"); }
                 index = 0;
                 while vec_get(t.fields, index) != field { index = index + 1; }
+            } else {
+                if index >= limit { break; }
+                field = vec_get(t.fields, index);
             }
-            if index >= vec_len(t.fields) { cx_error(entry, "excess struct initializer"); }
-            var field *CxBinding = vec_get(t.fields, index);
             subtype = field.typ; offset = field.offset;
-        } else if index != 0 || d != nil { cx_error(entry, "excess scalar initializer"); }
-        cx_initialize(items, subtype, cx_addr_plus(addr, offset), pnode_require(entry, "value"));
+        } else if index != 0 || d != nil { break; }
+        var dest *u8 = nil;
+        if items != nil { dest = cx_addr_plus(addr, offset); }
+        if value == nil {
+            cx_initialize(items, subtype, dest, n);
+            cursor.next = cursor.next + 1;
+        } else if cx_init_direct(subtype, value) {
+            cx_init_value(items, subtype, dest, n, value);
+            cursor.next = cursor.next + 1;
+        } else if !cx_scalar_type(subtype) {
+            var inner *CxInitCursor = cx_init_walk(items, subtype, dest, entries, cursor.next, false, false);
+            if inner.next == cursor.next { cx_error(entry, "initializer requires a subobject value"); }
+            cursor.next = inner.next;
+        } else { cx_error(entry, "invalid initializer"); }
         index = index + 1;
-        i = i + 1;
+        if index > cursor.count { cursor.count = index; }
+        if t.is_union != 0 { index = limit; }
+        if index >= limit && !explicit { break; }
     }
+    if explicit && cursor.next < vec_len(entries) {
+        cx_error(vec_get(entries, cursor.next), "excess initializer");
+    }
+    return cursor;
+}
+
+func cx_initialize(items *u8, t *CxType, addr *u8, n *PNode) void {
+    if pnode_is(n, "list") {
+        cx_init_walk(items, t, addr, cx_init_items(n), 0, true, false);
+    } else {
+        cx_init_value(items, t, addr, n, cx_assignment(n));
+    }
+}
+
+func cx_compound_literal(n *PNode) *CxExpr {
+    var t *CxType = cx_type_name(pnode_require(n, "type"));
+    var init *PNode = pnode_require(n, "init");
+    if t.kind == CX_ARRAY && t.count == 0 {
+        if t.elem.size == 0 { cx_error(init, "array initializer requires a complete element type"); }
+        var count i64 = cx_init_walk(nil, cx_array(t.elem, 0), nil,
+                                     cx_init_items(init), 0, true, true).count;
+        t = cx_array(t.elem, count);
+    }
+    if t.size == 0 { cx_error(n, "compound literal requires a complete object type"); }
+    var name *u8 = cx_temp();
+    var addr *u8 = cx_object_address(t, name);
+    var decl *u8 = ast_var(name, cx_carrier_type(t), nil);
+    var initializers *u8 = ast_vec();
+    if cx_function_storage == nil { ast_push(cx_declarations, decl); }
+    else {
+        ast_push(cx_function_storage, decl);
+        if !cx_scalar_type(t) { cx_zero(initializers, addr, t.size); }
+    }
+    cx_init_walk(initializers, t, addr, cx_init_items(init), 0, true, false);
+    return cx_ref(t, ast_block_expr(initializers, addr));
 }
 
 func cx_object_decl(storage *u8, initializers *u8, b *CxBinding, static_storage bool) void {
@@ -182,8 +259,15 @@ func cx_locals_decl(out *u8, storage *u8, base *CxType, n *PNode, spec *PNode) v
             j = j + 1;
         }
         b.native = cx_temp();
-        if spec != nil && cx_has(spec, "extern") { cx_error(b.at, "block-scope extern is unsupported"); }
         if spec != nil && cx_has(spec, "typedef") { cx_error(b.at, "block-scope typedef is unsupported"); }
+        if b.typ.kind == CX_FUNC {
+            if b.init != nil { cx_error(b.at, "function cannot have an initializer"); }
+            b.native = b.name;
+            vec_push(cx_locals, cx_register_global(b));
+            i = i + 1;
+            continue;
+        }
+        if spec != nil && cx_has(spec, "extern") { cx_error(b.at, "block-scope extern is unsupported"); }
         vec_push(cx_locals, b);
         if spec != nil && cx_has(spec, "static") { cx_object_decl(cx_declarations, cx_initializers, b, true); }
         else { cx_object_decl(storage, out, b, false); }
@@ -214,9 +298,9 @@ func cx_body(n *PNode) *u8 {
     return ast_block(statements);
 }
 
-func cx_enter_loop(switch_only i64) *CxLoop {
-    var loop *CxLoop = alloc(24);
-    loop.parent = cx_loop; loop.label = cx_temp(); loop.switch_only = switch_only;
+func cx_enter_loop() *CxLoop {
+    var loop *CxLoop = alloc(16);
+    loop.parent = cx_loop; loop.label = cx_temp();
     cx_loop = loop;
     return loop;
 }
@@ -235,7 +319,7 @@ func cx_expression_statement(n *PNode, out *u8) void {
 func cx_loop_statement(n *PNode) *u8 {
     var old i64 = cx_enter_scope();
     var statements *u8 = ast_vec();
-    var loop *CxLoop = cx_enter_loop(0);
+    var loop *CxLoop = cx_enter_loop();
     var body *u8 = ast_vec();
     var cond *u8 = nil;
     var condition *PNode = pnode_get(n, "cond");
@@ -265,69 +349,6 @@ func cx_loop_statement(n *PNode) *u8 {
     return ast_block(statements);
 }
 
-func cx_switch_statement(n *PNode) *u8 {
-    var loop *CxLoop = cx_enter_loop(1);
-    var old i64 = cx_enter_scope();
-    var tags i64 = vec_len(cx_tags);
-    var prior i64 = cx_tag_scope;
-    cx_tag_scope = tags;
-    var out *u8 = ast_vec();
-    var body *u8 = ast_vec();
-    var source *PNode = pnode_require(n, "cond");
-    var selector *CxExpr = cx_comma(source);
-    if selector.typ.kind != CX_INT { cx_error(source, "switch requires an integer"); }
-    var promoted *CxType = cx_promotion(selector.typ);
-    var value_name *u8 = cx_temp();
-    var label_name *u8 = cx_temp();
-    var current *u8 = ast_ident(value_name);
-    var label *u8 = ast_ident(label_name);
-    ast_push(out, ast_var(value_name, ast_type_i64(), cx_as(promoted, selector, source)));
-    ast_push(out, ast_var(label_name, ast_type_i64(), ast_int(0)));
-    var fallback i64 = 0;
-    var labels *u8 = vec_new(8);
-    var items *PNode = pnode_require(n, "items");
-    var i i64 = 0;
-    var active i64 = 0;
-    while i < vec_len(items.children) {
-        var item *PNode = pnode_child(items, i);
-        if pnode_is(item, "case") || pnode_is(item, "default") {
-            active = i + 1;
-            if pnode_is(item, "case") {
-                var points *PNode = pnode_require(item, "value");
-                var number i64 = cx_integer_value(promoted, cx_const(points, "case value must be an integer constant"));
-                var j i64 = 0;
-                while j < vec_len(labels) {
-                    if vec_get(labels, j) == number { cx_error(item, "duplicate case label"); }
-                    j = j + 1;
-                }
-                vec_push(labels, number);
-                var test *u8 = ast_eq(current, ast_int(number));
-                ast_push(out, ast_if(test, ast_block1(ast_assign(label, ast_int(active))), nil));
-            } else {
-                if fallback != 0 { cx_error(item, "duplicate default label"); }
-                fallback = active;
-            }
-        } else {
-            if active == 0 { cx_error(item, "statements before the first switch label are unsupported"); }
-            var block *u8 = ast_vec();
-            // All labels share a lexical scope. Only the initializer follows dispatch.
-            cx_statement(item, block, out);
-            if ast_vec_len(block) > 0 {
-                ast_push(body, ast_if(ast_le(label, ast_int(active)), ast_block(block), nil));
-            }
-        }
-        i = i + 1;
-    }
-    if fallback != 0 { ast_push(out, ast_if(ast_eq(label, ast_int(0)), ast_block1(ast_assign(label, ast_int(fallback))), nil)); }
-    ast_push(body, ast_break(loop.label));
-    ast_push(out, ast_while_labeled(ast_ne(label, ast_int(0)), ast_block(body), loop.label));
-    while vec_len(cx_tags) > tags { vec_pop(cx_tags); }
-    cx_tag_scope = prior;
-    cx_leave_scope(old);
-    cx_loop = loop.parent;
-    return ast_block(out);
-}
-
 func cx_statement(n *PNode, out *u8, storage *u8) void {
     var code *u8 = nil;
     if pnode_is(n, "expr") { cx_expression_statement(pnode_get(n, "value"), out); return; }
@@ -352,15 +373,12 @@ func cx_statement(n *PNode, out *u8, storage *u8) void {
         code = ast_if(cx_condition(pnode_require(n, "cond")), cx_body(pnode_require(n, "body")), alternate);
     } else if pnode_is(n, "for") || pnode_is(n, "while") || pnode_is(n, "do") {
         code = cx_loop_statement(n);
-    } else if pnode_is(n, "switch") { code = cx_switch_statement(n); }
-    else if pnode_is(n, "break") {
+    } else if pnode_is(n, "break") {
         if cx_loop == nil { cx_error(n, "break outside a loop or switch"); }
         code = ast_break(cx_loop.label);
     } else if pnode_is(n, "continue") {
-        var loop *CxLoop = cx_loop;
-        while loop != nil && loop.switch_only != 0 { loop = loop.parent; }
-        if loop == nil { cx_error(n, "continue outside a loop"); }
-        code = ast_continue(loop.label);
+        if cx_loop == nil { cx_error(n, "continue outside a loop"); }
+        code = ast_continue(cx_loop.label);
     } else {
         var value *PNode = pnode_get(n, "value");
         if value == nil && cx_return_type.kind == CX_VOID { code = ast_return_void(); }
@@ -373,8 +391,7 @@ func cx_statement(n *PNode, out *u8, storage *u8) void {
 func cx_define(n *PNode) void {
     if !pnode_is(n, "function") { return; }
     var tail *PNode = pnode_require(n, "tail");
-    if !pnode_is(tail, "body") { return; }
-    var name *PNode = pnode_require(pnode_require(n, "head"), "name");
+    var name *PNode = cx_declarator_name(pnode_require(n, "head"));
     var b *CxBinding = cx_find(cx_globals, name.text);
     var params *u8 = ast_vec();
     var body *u8 = ast_vec();
@@ -395,8 +412,18 @@ func cx_define(n *PNode) void {
         if b.typ.elem.kind != CX_INT || vec_len(b.typ.params) > 2 { cx_error(name, "unsupported main signature"); }
         ast_push(body, ast_expr_stmt(ast_call0("__c_init_globals")));
     }
-    cx_block_items(tail, body);
-    if streq(b.name, "main") { ast_push(body, ast_return(ast_int(0))); }
+    cx_function_storage = body;
+    var statements *u8 = ast_vec();
+    var dispatch bool = cx_requires_dispatch(tail);
+    if dispatch { cx_dispatch(tail, statements, body); }
+    else { cx_block_items(tail, statements); }
+    ast_push(body, ast_block(statements));
+    cx_function_storage = nil;
+    // The core sees the dispatcher loop's exit as reachable. A C caller
+    // cannot use a value from a non-void function that fell off its end.
+    if streq(b.name, "main") || (dispatch && b.typ.elem.kind != CX_VOID) {
+        ast_push(body, ast_return(ast_int(0)));
+    }
     var function *u8 = ast_func(b.native, params, cx_carrier_type(b.typ.elem), ast_block(body));
     ast_push(cx_declarations, ast_span(function, n.start, n.end));
     while vec_len(cx_tags) > tags { vec_pop(cx_tags); }

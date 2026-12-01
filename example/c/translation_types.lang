@@ -2,13 +2,13 @@
 // The core receives scalar storage and aligned buffers with explicit offsets.
 struct CxType {
     kind i64; code *u8; size i64; align i64; unsigned i64;
-    elem *CxType; count i64; fields *u8; params *u8; variadic i64;
+    elem *CxType; count i64; fields *u8; params *u8; variadic i64; is_union i64; unprototyped i64;
 }
 var CX_VOID i64 = 0;
 var CX_INT i64 = 1;
 var CX_PTR i64 = 2;
 var CX_ARRAY i64 = 3;
-var CX_STRUCT i64 = 4;
+var CX_AGGREGATE i64 = 4;
 var CX_FUNC i64 = 5;
 
 struct CxBinding {
@@ -25,7 +25,7 @@ var cx_alias_count i64 = 0;
 var cx_tag_scope i64 = 0;
 
 func cx_type_new(kind i64, code *u8, size i64, align i64) *CxType {
-    var t *CxType = alloc(80);
+    var t *CxType = alloc(96);
     t.kind = kind; t.code = code; t.size = size; t.align = align;
     return t;
 }
@@ -61,7 +61,7 @@ func cx_decimal(value i64) *u8 {
 
 func cx_storage_type(t *CxType) *u8 {
     if t.kind == CX_PTR { return ast_type_i64(); }
-    if t.kind == CX_ARRAY || t.kind == CX_STRUCT {
+    if t.kind == CX_ARRAY || t.kind == CX_AGGREGATE {
         return ast_type_array(cx_decimal((t.size + 7) / 8), ast_type_i64());
     }
     return ast_type(t.code);
@@ -76,7 +76,9 @@ func cx_same_type(a *CxType, b *CxType) bool {
         return (a.count == b.count || a.count == 0 || b.count == 0) && cx_same_type(a.elem, b.elem);
     }
     if a.kind == CX_FUNC {
-        if !cx_same_type(a.elem, b.elem) || a.variadic != b.variadic || vec_len(a.params) != vec_len(b.params) { return false; }
+        if !cx_same_type(a.elem, b.elem) || a.variadic != b.variadic { return false; }
+        if a.unprototyped != 0 || b.unprototyped != 0 { return true; }
+        if vec_len(a.params) != vec_len(b.params) { return false; }
         var i i64 = 0;
         while i < vec_len(a.params) {
             var ap *CxBinding = vec_get(a.params, i);
@@ -129,18 +131,29 @@ func cx_has(spec *PNode, word *u8) bool {
     return false;
 }
 
-func cx_tag(tag *PNode) *CxType {
-    if tag == nil { return cx_type_new(CX_STRUCT, nil, 0, 1); }
+func cx_aggregate_type(at *PNode) *CxType {
+    var t *CxType = cx_type_new(CX_AGGREGATE, nil, 0, 1);
+    t.is_union = cx_text_is(pnode_require(at, "kind"), "union");
+    return t;
+}
+
+func cx_base_type_for_tag(at *PNode) *CxType {
+    var tag *PNode = pnode_require(at, "tag");
     var old *CxBinding = cx_find(cx_tags, tag.text);
-    if old != nil { return old.typ; }
-    var t *CxType = cx_type_new(CX_STRUCT, nil, 0, 1);
+    if old != nil {
+        if (old.typ.is_union != 0) != cx_text_is(pnode_require(at, "kind"), "union") {
+            cx_error(tag, "aggregate tag disagrees with its declaration");
+        }
+        return old.typ;
+    }
+    var t *CxType = cx_aggregate_type(at);
     vec_push(cx_tags, cx_binding(tag.text, nil, t, tag));
     return t;
 }
 
 func cx_base_type(spec *PNode) *CxType {
     var base *PNode = pnode_require(spec, "base");
-    if pnode_is(base, "aggregate") { return cx_tag(pnode_require(base, "tag")); }
+    if pnode_is(base, "aggregate") { return cx_base_type_for_tag(base); }
     if pnode_is(base, "enumeration") { return cx_int(); }
     if pnode_is(base, "alias") {
         var alias *CxBinding = cx_find(cx_aliases, base.text);
@@ -174,7 +187,7 @@ func cx_with_ptr(typ *CxType, node *PNode) *CxType {
 }
 
 func cx_type_name(n *PNode) *CxType {
-    return cx_with_ptr(cx_base_type(pnode_require(n, "spec")), n);
+    return cx_declarator_type(cx_base_type(pnode_require(n, "spec")), pnode_require(n, "head"), false, nil);
 }
 
 func cx_objects(n *PNode) *u8 {
@@ -189,23 +202,46 @@ func cx_objects(n *PNode) *u8 {
     return items;
 }
 
-func cx_dims(base *CxType, n *PNode) *CxType {
-    var dims *PNode = pnode_require(n, "dims");
-    var i i64 = vec_len(dims.children);
+// Apply declarator layers from the base type toward the identifier. A
+// parenthesized declarator changes which modifiers are closest to the name.
+func cx_declarator_type(base *CxType, n *PNode, param bool, direct *PNode) *CxType {
+    base = cx_with_ptr(base, n);
+    var suffix *PNode = pnode_require(n, "suffix");
+    var group *PNode = pnode_get(n, "group");
+    if direct != nil && pnode_is(direct, "grouped") { group = direct; }
+    var i i64 = vec_len(suffix.children);
     while i > 0 {
         i = i - 1;
-        var dim *PNode = pnode_child(dims, i);
-        var bound *PNode = pnode_get(dim, "size");
-        var count i64 = 0;
-        if bound != nil {
-            count = cx_const(bound, "array bound must be an integer constant");
-            if count <= 0 || count > 16777216 || base.size * count > 16777216 {
-                cx_error(bound, "array bound outside the supported storage range");
-            }
-        } else if i != 0 { cx_error(dim, "incomplete inner array bound"); }
-        base = cx_array(base, count);
+        var layer *PNode = pnode_child(suffix, i);
+        if pnode_is(layer, "function") {
+            base = cx_function_type(base, pnode_require(layer, "params"));
+        } else {
+            var ignore_bound bool = param && i == 0 && group == nil;
+            var bound *PNode = pnode_get(layer, "size");
+            var count i64 = 0;
+            if !ignore_bound && bound != nil {
+                if pnode_is(bound, "variable") { cx_error(bound, "variable-length array type is unsupported"); }
+                count = cx_const(bound, "array bound must be an integer constant");
+                if count <= 0 || count > 16777216 || base.size > 16777216 / count {
+                    cx_error(bound, "array bound outside the supported storage range");
+                }
+            } else if !ignore_bound && i != 0 { cx_error(layer, "incomplete inner array bound"); }
+            if base.kind == CX_FUNC || base.kind == CX_VOID { cx_error(layer, "invalid array element type"); }
+            base = cx_array(base, count);
+        }
+    }
+    if group != nil {
+        var inner *PNode = pnode_require(group, "inner");
+        return cx_declarator_type(base, inner, param, pnode_get(inner, "direct"));
     }
     return base;
+}
+
+func cx_declarator_name(n *PNode) *PNode {
+    var direct *PNode = pnode_get(n, "direct");
+    if direct == nil { return nil; }
+    if pnode_is(direct, "grouped") { return cx_declarator_name(pnode_require(direct, "inner")); }
+    return direct;
 }
 
 func cx_initializer(n *PNode) *PNode {
@@ -216,8 +252,8 @@ func cx_initializer(n *PNode) *PNode {
 
 func cx_object(base *CxType, n *PNode) *CxBinding {
     var head *PNode = pnode_require(n, "head");
-    var name *PNode = pnode_require(head, "name");
-    var typ *CxType = cx_dims(cx_with_ptr(base, head), n);
+    var name *PNode = cx_declarator_name(head);
+    var typ *CxType = cx_declarator_type(base, head, false, pnode_get(head, "direct"));
     var b *CxBinding = cx_binding(name.text, nil, typ, name);
     b.init = cx_initializer(n);
     if typ.kind == CX_ARRAY && typ.count == 0 && b.init != nil {
@@ -248,12 +284,17 @@ func cx_struct(n *PNode) *CxType {
         var i i64 = vec_len(cx_tags) - 1;
         while i >= cx_tag_scope {
             var local *CxBinding = vec_get(cx_tags, i);
-            if streq(local.name, tag.text) { typ = local.typ; break; }
+            if streq(local.name, tag.text) {
+                if (local.typ.is_union != 0) != cx_text_is(pnode_require(n, "kind"), "union") {
+                    cx_error(tag, "aggregate tag disagrees with its declaration");
+                }
+                typ = local.typ; break;
+            }
             i = i - 1;
         }
     }
     if typ == nil {
-        typ = cx_type_new(CX_STRUCT, nil, 0, 1);
+        typ = cx_aggregate_type(n);
         if tag != nil { vec_push(cx_tags, cx_binding(tag.text, nil, typ, tag)); }
     }
     if typ.fields != nil { cx_error(n, "duplicate struct definition"); }
@@ -267,25 +308,63 @@ func cx_struct(n *PNode) *CxType {
         if pnode_is(field, "nested") {
             base = cx_struct(field);
             declarators = pnode_get(field, "decls");
-            if declarators == nil { cx_error(field, "anonymous struct members are unsupported"); }
+        } else if pnode_is(field, "enumeration") {
+            var scope *u8 = cx_locals;
+            if cx_function_storage == nil { scope = cx_globals; }
+            cx_enum_members(field, scope);
+            base = cx_int();
+            declarators = pnode_get(field, "decls");
+            if declarators == nil { cx_error(field, "enum member requires a declarator"); }
         } else { base = cx_base_type(pnode_require(field, "spec")); }
-        var group *u8 = cx_objects(declarators);
-        var j i64 = 0;
-        while j < vec_len(group) {
-            var f *CxBinding = cx_object(base, vec_get(group, j));
-            if f.init != nil || f.typ.size == 0 { cx_error(f.at, "unsupported struct field type or initializer"); }
-            if cx_find(typ.fields, f.name) != nil { cx_error(f.at, "duplicate struct member"); }
-            f.offset = cx_align(typ.size, f.typ.align);
-            typ.size = f.offset + f.typ.size;
-            if f.typ.align > typ.align { typ.align = f.typ.align; }
-            vec_push(typ.fields, f);
-            j = j + 1;
+        if declarators == nil {
+            if pnode_get(field, "tag") != nil { cx_error(field, "anonymous aggregate member cannot have a tag"); }
+            cx_add_field(typ, cx_binding(nil, nil, base, field));
+        } else {
+            var group *u8 = cx_objects(declarators);
+            var j i64 = 0;
+            while j < vec_len(group) {
+                cx_add_field(typ, cx_object(base, vec_get(group, j)));
+                j = j + 1;
+            }
         }
         i = i + 1;
     }
     typ.size = cx_align(typ.size, typ.align);
     if typ.size == 0 { cx_error(n, "empty struct is unsupported"); }
     return typ;
+}
+
+func cx_add_field(typ *CxType, field *CxBinding) void {
+    if field.init != nil || field.typ.size == 0 { cx_error(field.at, "unsupported aggregate field type or initializer"); }
+    if field.name != nil && cx_find(typ.fields, field.name) != nil { cx_error(field.at, "duplicate aggregate member"); }
+    if typ.is_union == 0 {
+        field.offset = cx_align(typ.size, field.typ.align);
+        typ.size = field.offset + field.typ.size;
+    } else if field.typ.size > typ.size { typ.size = field.typ.size; }
+    if field.typ.align > typ.align { typ.align = field.typ.align; }
+    vec_push(typ.fields, field);
+}
+
+func cx_member(typ *CxType, name *PNode) *CxBinding {
+    var found *CxBinding = nil;
+    var i i64 = 0;
+    while i < vec_len(typ.fields) {
+        var field *CxBinding = vec_get(typ.fields, i);
+        var candidate *CxBinding = nil;
+        if field.name == nil {
+            var nested *CxBinding = cx_member(field.typ, name);
+            if nested != nil {
+                candidate = cx_binding(nested.name, nil, nested.typ, nested.at);
+                candidate.offset = field.offset + nested.offset;
+            }
+        } else if streq(field.name, name.text) { candidate = field; }
+        if candidate != nil {
+            if found != nil { cx_error(name, "ambiguous aggregate member"); }
+            found = candidate;
+        }
+        i = i + 1;
+    }
+    return found;
 }
 
 func cx_align(offset i64, alignment i64) i64 {
@@ -312,8 +391,9 @@ func cx_collect_objects(base *CxType, n *PNode, storage *PNode) void {
         } else {
             if str_starts_with(b.name, "__c_") { cx_error(b.at, "reserved reader identifier"); }
             b.native = b.name;
+            if b.typ.kind == CX_FUNC && b.init != nil { cx_error(b.at, "function cannot have an initializer"); }
             var binding *CxBinding = cx_register_global(b);
-            if storage == nil || !cx_has(storage, "extern") || b.init != nil { binding.defined = 1; }
+            if b.typ.kind != CX_FUNC && (storage == nil || !cx_has(storage, "extern") || b.init != nil) { binding.defined = 1; }
             if b.init != nil {
                 if binding != b && binding.init != nil { cx_error(b.at, "duplicate global initializer"); }
                 binding.typ = b.typ;
@@ -347,28 +427,26 @@ func cx_enum_members(n *PNode, scope *u8) void {
 }
 
 func cx_param(n *PNode) *CxBinding {
-    var typ *CxType = cx_type_name(n);
-    var dims *PNode = pnode_require(n, "dims");
-    if vec_len(dims.children) > 0 {
-        typ = cx_dims(typ, n);
-        typ = cx_ptr(typ.elem);
-    }
-    var name *PNode = pnode_get(n, "name");
+    var head *PNode = pnode_require(n, "head");
+    var typ *CxType = cx_declarator_type(cx_base_type(pnode_require(n, "spec")), head, true, pnode_get(head, "direct"));
+    if typ.kind == CX_ARRAY { typ = cx_ptr(typ.elem); }
+    if typ.kind == CX_FUNC { typ = cx_ptr(typ); }
+    var name *PNode = cx_declarator_name(head);
     var spelling *u8 = nil;
     if name != nil { spelling = name.text; }
     return cx_binding(spelling, cx_temp(), typ, n);
 }
 
-func cx_function_type(n *PNode) *CxType {
-    var head *PNode = pnode_require(n, "head");
-    var ret *CxType = cx_with_ptr(cx_base_type(pnode_require(n, "spec")), head);
-    if ret.kind == CX_STRUCT { cx_error(head, "struct value returns are unsupported"); }
+func cx_function_type(ret *CxType, params *PNode) *CxType {
+    if ret.kind == CX_AGGREGATE || ret.kind == CX_ARRAY || ret.kind == CX_FUNC {
+        cx_error(params, "unsupported function return type");
+    }
     var typ *CxType = cx_type_new(CX_FUNC, nil, 0, 1);
     typ.elem = ret; typ.params = vec_new(8);
-    var params *PNode = pnode_require(n, "params");
     var param *PNode = pnode_get(params, "first");
     var rest *PNode = pnode_require(params, "rest");
     if pnode_get(params, "variadic") != nil { typ.variadic = 1; }
+    if param == nil { typ.unprototyped = 1; }
     if param != nil {
         var b *CxBinding = cx_param(param);
         if b.typ.kind == CX_VOID && b.name == nil && vec_len(rest.children) == 0 && typ.variadic == 0 { return typ; }
@@ -382,7 +460,7 @@ func cx_function_type(n *PNode) *CxType {
     i = 0;
     while i < vec_len(typ.params) {
         var p *CxBinding = vec_get(typ.params, i);
-        if p.typ.kind == CX_VOID || p.typ.kind == CX_STRUCT { cx_error(p.at, "void and struct value parameters are unsupported"); }
+        if p.typ.kind == CX_VOID || p.typ.kind == CX_AGGREGATE { cx_error(p.at, "void and struct value parameters are unsupported"); }
         i = i + 1;
     }
     return typ;
@@ -390,16 +468,16 @@ func cx_function_type(n *PNode) *CxType {
 
 func cx_collect(n *PNode) void {
     if pnode_is(n, "function") {
-        var name *PNode = pnode_require(pnode_require(n, "head"), "name");
+        var head *PNode = pnode_require(n, "head");
+        var name *PNode = cx_declarator_name(head);
         if str_starts_with(name.text, "__c_") { cx_error(name, "reserved reader identifier"); }
-        var typ *CxType = cx_function_type(n);
+        var typ *CxType = cx_declarator_type(cx_base_type(pnode_require(n, "spec")), head, false, pnode_get(head, "direct"));
+        if typ.kind != CX_FUNC { cx_error(head, "function definition requires a function declarator"); }
+        if typ.variadic != 0 { cx_error(name, "variadic function definitions are unsupported"); }
         var b *CxBinding = cx_register_global(cx_binding(name.text, name.text, typ, name));
-        if pnode_is(pnode_require(n, "tail"), "body") {
-            if typ.variadic != 0 { cx_error(name, "variadic function definitions are unsupported"); }
-            if b.defined != 0 { cx_error(name, "duplicate function definition"); }
-            b.typ = typ;
-            b.defined = 1;
-        }
+        if b.defined != 0 { cx_error(name, "duplicate function definition"); }
+        b.typ = typ;
+        b.defined = 1;
     } else if pnode_is(n, "objects") {
         var spec *PNode = pnode_require(n, "spec");
         cx_collect_objects(cx_base_type(spec), n, spec);
@@ -408,7 +486,7 @@ func cx_collect(n *PNode) void {
         var decls *PNode = pnode_get(n, "decls");
         if decls != nil { cx_collect_objects(typ, decls, n); }
     } else if pnode_is(n, "forward") {
-        cx_tag(pnode_require(n, "tag"));
+        if pnode_is(n, "aggregate") { cx_base_type_for_tag(n); }
     } else {
         cx_enum_members(n, cx_globals);
         var decls *PNode = pnode_get(n, "decls");

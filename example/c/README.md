@@ -1,9 +1,8 @@
 # C reader
 
 The standalone reader builds and runs C translation units on Linux x86-64
-with the System V LP64 ABI. It scored **174/220** on the c-testsuite
-single-exec corpus, up from **54/220** at the starting revision. All 46
-rejections had source diagnostics, with zero crashes or LLVM verifier failures.
+with the System V LP64 ABI. It scored **201/220** on the c-testsuite
+single-exec corpus, up from **174/220** with all prior passes preserved.
 
 ## Build and run
 
@@ -41,20 +40,21 @@ limits. The default `make verify` runs the C fixtures on Linux x86-64.
 
 ## Language borders
 
-The standalone reader covers the LP64 integer types, integer promotions,
-narrowing, pointers, arrays, basic and nested structs, enumerators, file-scope
-typedefs, direct calls, scalar casts, `sizeof`, and scalar and braced aggregate
-initialization. Loops implement `break` and `continue`, and switch supports
-fallthrough between labels at the top level of a braced switch body.
+The standalone reader covers LP64 integer types and promotions, pointers,
+nested declarators, arrays, structs, unions, anonymous aggregate members,
+enumerators, and file-scope typedefs. It supports fixed-signature indirect
+calls, block-scope function prototypes, wide literals with UTF-8 source text,
+compound literals, aggregate copies, and brace elision. The reader lowers goto
+and switch labels to a local control-flow graph, then emits a dispatch loop
+with explicit edges. Declarations keep their C scopes during lowering, and
+initializers execute when control reaches their declaration.
 
-Current borders include unions, bitfields, floating point, wide literals,
-function pointers, variadic definitions, general native variadic calls,
-aggregate copies and value calls, compound literals, brace elision,
-block-scope typedefs and prototypes, variable-length arrays, qualified array
-parameters, nested case labels, goto, GNU statement expressions, and C11
-generic selection. Qualifiers are parsed with limited semantic enforcement.
-The libc headers are the declarations under [include](include), and
-`printf` and `sprintf` support integer and pointer arguments through arity 12.
+Current borders include bitfields, floating point, variadic definitions,
+indirect variadic calls, aggregate arguments and returns, chained designators,
+block-scope typedefs, variable-length objects, GNU statement expressions, and
+C11 generic selection. Qualifiers are parsed with limited semantic enforcement.
+The libc declarations are under [include](include). The native adapter supports
+integer and pointer arguments to `printf` and `sprintf` through arity 12.
 One macro-heavy corpus input exceeds the toolkit's recognition budget.
 
 [FRICTION.md](FRICTION.md) records the accommodations for the toolkit and core.

@@ -37,7 +37,7 @@ func cx_convert(typ *CxType, value *u8) *u8 {
 
 func cx_object_address(typ *CxType, name *u8) *u8 {
     var object *u8 = ast_ident(name);
-    if typ.kind == CX_ARRAY || typ.kind == CX_STRUCT {
+    if typ.kind == CX_ARRAY || typ.kind == CX_AGGREGATE {
         // The indexed address path distinguishes global array storage.
         object = ast_index(object, ast_int(0));
     }
@@ -50,14 +50,24 @@ func cx_target(typ *CxType, address *u8) *u8 {
 
 func cx_decay(e *CxExpr) *CxExpr {
     if e.typ.kind == CX_ARRAY { return cx_expr(cx_ptr(e.typ.elem), e.address); }
+    if e.typ.kind == CX_FUNC {
+        var address *u8 = e.address;
+        if e.binding != nil {
+            var name *u8 = e.binding.native;
+            if e.binding.defined == 0 {
+                if e.typ.variadic != 0 { cx_error(e.binding.at, "address of variadic native function is unsupported"); }
+                name = cx_import(e.binding, vec_len(e.typ.params), e.binding.at);
+            }
+            address = ast_addr(ast_ident(name));
+        }
+        return cx_expr(cx_ptr(e.typ), address);
+    }
     return e;
 }
 
 func cx_value(e *CxExpr, at *PNode) *u8 {
     e = cx_decay(e);
-    if e.typ.kind == CX_STRUCT || e.typ.kind == CX_FUNC {
-        cx_error(at, "aggregate and function values are unsupported here");
-    }
+    if e.typ.kind == CX_AGGREGATE { return e.address; }
     if e.code != nil { return cx_convert(e.typ, e.code); }
     return cx_convert(e.typ, cx_target(e.typ, e.address));
 }
@@ -128,7 +138,7 @@ func cx_literal(at *PNode) *CxExpr {
     return cx_number(cx_integer(8, uns), value);
 }
 
-func cx_escape(text *u8, offset *i64, end i64, at *PNode) i64 {
+func cx_escape(text *u8, offset *i64, end i64, at *PNode, wide bool) i64 {
     var byte i64 = *(text + *offset);
     *offset = *offset + 1;
     if byte == 97 { return 7; }
@@ -147,12 +157,15 @@ func cx_escape(text *u8, offset *i64, end i64, at *PNode) i64 {
             *offset = *offset + 1;
             digits = digits + 1;
         }
+        if wide { return value; }
         return value % 256;
     }
     if byte == 120 && *offset < end && cx_digit(*(text + *offset)) < 16 {
         var value i64 = 0;
         while *offset < end && cx_digit(*(text + *offset)) < 16 {
-            value = (value * 16 + cx_digit(*(text + *offset))) % 256;
+            value = value * 16 + cx_digit(*(text + *offset));
+            if !wide { value = value % 256; }
+            else if value > 4294967295 { cx_error(at, "wide escape outside 32-bit range"); }
             *offset = *offset + 1;
         }
         return value;
@@ -161,13 +174,24 @@ func cx_escape(text *u8, offset *i64, end i64, at *PNode) i64 {
     return 0;
 }
 
-func cx_decode(at *PNode, bytes *u8) void {
+func cx_decode(at *PNode, bytes *u8, wide bool) void {
     var end i64 = strlen(at.text) - 1;
     var i i64 = 1;
+    if *at.text == 76 { i = 2; }
     while i < end {
         var byte i64 = *(at.text + i);
         i = i + 1;
-        if byte == 92 { byte = cx_escape(at.text, &i, end, at); }
+        if byte == 92 { byte = cx_escape(at.text, &i, end, at, wide); }
+        else if wide && byte >= 128 {
+            var width i64 = ___compiler_diagnostic_utf8_width(at.text + i - 1, end - i + 1);
+            if width == 0 { cx_error(at, "invalid UTF-8 in wide literal"); }
+            byte = byte & (127 >> width);
+            var j i64 = 1;
+            while j < width {
+                byte = byte * 64 + *(at.text + i) - 128;
+                i = i + 1; j = j + 1;
+            }
+        }
         vec_push(bytes, byte);
     }
 }
@@ -175,11 +199,32 @@ func cx_decode(at *PNode, bytes *u8) void {
 func cx_strings(n *PNode) *CxExpr {
     var bytes *u8 = vec_new(16);
     var i i64 = 0;
+    var wide bool = false;
     while i < vec_len(n.children) {
-        cx_decode(pnode_child(n, i), bytes);
+        if pnode_is(pnode_child(n, i), "wide") { wide = true; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(n.children) {
+        cx_decode(pnode_child(n, i), bytes, wide);
         i = i + 1;
     }
     vec_push(bytes, 0);
+    if wide {
+        var typ *CxType = cx_array(cx_int(), vec_len(bytes));
+        var name *u8 = cx_temp();
+        var addr *u8 = cx_object_address(typ, name);
+        ast_push(cx_declarations, ast_var(name, cx_storage_type(typ), nil));
+        i = 0;
+        while i < vec_len(bytes) - 1 {
+            var cell *u8 = cx_target(typ.elem, cx_addr_plus(addr, i * typ.elem.size));
+            ast_push(cx_initializers, ast_assign(cell, ast_int(vec_get(bytes, i))));
+            i = i + 1;
+        }
+        var wide_value *CxExpr = cx_ref(typ, addr);
+        wide_value.bytes = bytes;
+        return wide_value;
+    }
     var chars *u8 = alloc(vec_len(bytes));
     i = 0;
     var embedded_nul i64 = 0;
@@ -209,13 +254,15 @@ func cx_strings(n *PNode) *CxExpr {
 }
 
 func cx_primary(n *PNode) *CxExpr {
+    if pnode_is(n, "compound") { return cx_compound_literal(n); }
     if pnode_is(n, "number") { return cx_literal(n); }
-    if pnode_is(n, "char") {
+    if pnode_is(n, "char") || pnode_is(n, "wide_char") {
         var bytes *u8 = vec_new(4);
-        cx_decode(n, bytes);
+        var wide bool = pnode_is(n, "wide_char");
+        cx_decode(n, bytes, wide);
         if vec_len(bytes) != 1 { cx_error(n, "multibyte character constant is unsupported"); }
         var value i64 = vec_get(bytes, 0);
-        if value > 127 { value = value - 256; }
+        if !wide && value > 127 { value = value - 256; }
         return cx_number(cx_int(), value);
     }
     if pnode_is(n, "strings") { return cx_strings(n); }
@@ -435,20 +482,37 @@ func cx_conditional(n *PNode) *CxExpr {
     return result;
 }
 
+// Place expression temporaries at function entry so repeated CFG edges do
+// not grow the native stack. File-scope initializers run once before main.
+func cx_save_word(statements *u8, value *u8) *u8 {
+    var name *u8 = cx_temp();
+    var saved *u8 = ast_ident(name);
+    if cx_function_storage == nil {
+        ast_push(statements, ast_var(name, ast_type_i64(), value));
+    } else {
+        ast_push(cx_function_storage, ast_var(name, ast_type_i64(), nil));
+        ast_push(statements, ast_assign(saved, value));
+    }
+    return saved;
+}
+
 func cx_store(l *CxExpr, r *CxExpr, op *u8, post bool, at *PNode) *CxExpr {
+    if l.typ.kind == CX_AGGREGATE && streq(op, "=") && l.address != nil &&
+       r.address != nil && cx_same_type(l.typ, r.typ) {
+        var statements *u8 = ast_vec();
+        var target *u8 = cx_save_word(statements, l.address);
+        ast_push(statements, cx_copy(target, r.address, l.typ.size));
+        return cx_ref(l.typ, ast_block_expr(statements, target));
+    }
     if l.address == nil || !cx_scalar_type(l.typ) { cx_error(at, "assignment requires a scalar lvalue"); }
     var statements *u8 = ast_vec();
     var target *u8 = l.code;
     if target == nil {
-        var addr *u8 = cx_temp();
-        ast_push(statements, ast_var(addr, ast_type_i64(), l.address));
-        target = cx_target(l.typ, ast_ident(addr));
+        target = cx_target(l.typ, cx_save_word(statements, l.address));
     }
     var old *u8 = target;
     if post {
-        var name *u8 = cx_temp();
-        ast_push(statements, ast_var(name, cx_storage_type(l.typ), target));
-        old = ast_ident(name);
+        old = cx_save_word(statements, cx_convert(l.typ, target));
     }
     if !streq(op, "=") {
         var base *u8 = str_dup_n(op, strlen(op) - 1);
@@ -508,13 +572,14 @@ func cx_unary(n *PNode) *CxExpr {
         return cx_store(operand, cx_number(cx_int(), 1), assign, false, n);
     }
     if streq(op, "&") {
+        if operand.typ.kind == CX_FUNC { return cx_decay(operand); }
         if operand.address == nil { cx_error(n, "address-of requires an object lvalue"); }
         return cx_expr(cx_ptr(operand.typ), operand.address);
     }
     operand = cx_decay(operand);
     var code *u8 = cx_scalar(operand, n);
     if streq(op, "*") {
-        if operand.typ.kind != CX_PTR || operand.typ.elem.size == 0 { cx_error(n, "dereference requires a pointer to a complete object"); }
+        if operand.typ.kind != CX_PTR || (operand.typ.elem.size == 0 && operand.typ.elem.kind != CX_FUNC) { cx_error(n, "dereference requires a pointer to a complete object"); }
         return cx_ref(operand.typ.elem, code);
     }
     if streq(op, "!") {
@@ -531,8 +596,12 @@ func cx_unary(n *PNode) *CxExpr {
 }
 
 func cx_call(n *PNode, target *CxExpr) *CxExpr {
-    if target.typ.kind != CX_FUNC || target.binding == nil { cx_error(n, "indirect calls are unsupported"); }
     var t *CxType = target.typ;
+    var indirect *u8 = nil;
+    if t.kind == CX_PTR && t.elem.kind == CX_FUNC { t = t.elem; indirect = cx_scalar(target, n); }
+    else if t.kind == CX_FUNC && target.binding == nil { indirect = target.address; }
+    else if t.kind != CX_FUNC { cx_error(n, "call requires a function or function pointer"); }
+    if indirect != nil && t.variadic != 0 { cx_error(n, "indirect variadic calls are unsupported"); }
     var args *u8 = ast_vec();
     var item *PNode = pnode_get(n, "first");
     var rest *PNode = pnode_require(n, "rest");
@@ -542,13 +611,16 @@ func cx_call(n *PNode, target *CxExpr) *CxExpr {
         if count < vec_len(t.params) {
             var b *CxBinding = vec_get(t.params, count);
             ast_push(args, cx_as(b.typ, value, item));
-        } else if t.variadic != 0 { ast_push(args, cx_scalar(value, item)); }
+        } else if t.variadic != 0 || t.unprototyped != 0 { ast_push(args, cx_scalar(value, item)); }
         else { cx_error(item, "too many call arguments"); }
         item = nil;
         if count < vec_len(rest.children) { item = pnode_require(pnode_child(rest, count), "item"); }
         count = count + 1;
     }
     if count < vec_len(t.params) { cx_error(n, "too few call arguments"); }
+    if indirect != nil {
+        return cx_expr(t.elem, ast_span(ast_call(cx_word(indirect), args), n.start, n.end));
+    }
     var name *u8 = target.binding.native;
     if target.binding.defined == 0 { name = cx_import(target.binding, count, n); }
     return cx_expr(t.elem, ast_span(ast_call_named(name, args), n.start, n.end));
@@ -582,10 +654,10 @@ func cx_postfix(n *PNode) *CxExpr {
                 if e.typ.kind != CX_PTR { cx_error(op, "arrow requires a struct pointer"); }
                 typ = e.typ.elem; addr = cx_scalar(e, op);
             }
-            if typ.kind != CX_STRUCT || typ.fields == nil || addr == nil { cx_error(op, "member access requires a complete struct"); }
+            if typ.kind != CX_AGGREGATE || typ.fields == nil || addr == nil { cx_error(op, "member access requires a complete aggregate"); }
             var name *PNode = pnode_require(op, "name");
-            var member *CxBinding = cx_find(typ.fields, name.text);
-            if member == nil { cx_error(name, "unknown struct member"); }
+            var member *CxBinding = cx_member(typ, name);
+            if member == nil { cx_error(name, "unknown aggregate member"); }
             e = cx_ref(member.typ, ast_add(cx_word(addr), ast_int(member.offset)));
         }
         i = i + 1;

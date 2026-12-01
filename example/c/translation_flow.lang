@@ -1,0 +1,254 @@
+// Functions with labels use a reader-owned CFG. Local storage lives outside
+// its dispatch loop, while initializer code stays on the declaration's edge.
+struct CxFlowBlock { id i64; body *u8; }
+struct CxFlowLabel { name *u8; at *PNode; target *CxFlowBlock; defined i64; }
+struct CxFlowCase { value i64; target *CxFlowBlock; }
+struct CxFlowSwitch { cases *u8; fallback *CxFlowBlock; typ *CxType; }
+struct CxFlowTargets { leave *CxFlowBlock; step *CxFlowBlock; selection *CxFlowSwitch; }
+struct CxFlow {
+    blocks *u8; labels *u8; pc *u8; storage *u8; current *CxFlowBlock;
+}
+
+func cx_requires_dispatch(n *PNode) bool {
+    if n == nil || n.children == nil { return false; }
+    if pnode_is(n, "statement_expr") { return false; }
+    if pnode_is(n, "switch") || pnode_is(n, "jump") || pnode_is(n, "label") ||
+       pnode_is(n, "case") || pnode_is(n, "default") { return true; }
+    var i i64 = 0;
+    while i < vec_len(n.children) {
+        if cx_requires_dispatch(pnode_child(n, i)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func cx_flow_block(flow *CxFlow) *CxFlowBlock {
+    var block *CxFlowBlock = alloc(16);
+    block.id = vec_len(flow.blocks) + 1;
+    block.body = ast_vec();
+    vec_push(flow.blocks, block);
+    return block;
+}
+
+func cx_flow_edge(flow *CxFlow, target *CxFlowBlock) *u8 {
+    var next i64 = 0;
+    if target != nil { next = target.id; }
+    return ast_assign(flow.pc, ast_int(next));
+}
+
+func cx_flow_jump(flow *CxFlow, target *CxFlowBlock) void {
+    if flow.current != nil {
+        ast_push(flow.current.body, cx_flow_edge(flow, target));
+        flow.current = nil;
+    }
+}
+
+func cx_flow_start(flow *CxFlow, target *CxFlowBlock) void {
+    cx_flow_jump(flow, target);
+    flow.current = target;
+}
+
+func cx_flow_label(flow *CxFlow, at *PNode) *CxFlowLabel {
+    var i i64 = 0;
+    while i < vec_len(flow.labels) {
+        var label *CxFlowLabel = vec_get(flow.labels, i);
+        if streq(label.name, at.text) { return label; }
+        i = i + 1;
+    }
+    var label *CxFlowLabel = alloc(32);
+    label.name = at.text;
+    label.at = at;
+    label.target = cx_flow_block(flow);
+    vec_push(flow.labels, label);
+    return label;
+}
+
+func cx_flow_branch(flow *CxFlow, condition *u8, yes *CxFlowBlock, no *CxFlowBlock) void {
+    ast_push(flow.current.body, ast_if(condition, ast_block1(cx_flow_edge(flow, yes)),
+                                       ast_block1(cx_flow_edge(flow, no))));
+    flow.current = nil;
+}
+
+func cx_flow_loop(flow *CxFlow, n *PNode, outer *CxFlowTargets) void {
+    var old i64 = cx_enter_scope();
+    var body *CxFlowBlock = cx_flow_block(flow);
+    var test *CxFlowBlock = cx_flow_block(flow);
+    var step *CxFlowBlock = test;
+    var done *CxFlowBlock = cx_flow_block(flow);
+    if pnode_is(n, "for") {
+        cx_statement(pnode_require(n, "init"), flow.current.body, flow.storage);
+        if pnode_get(n, "step") != nil {
+            step = cx_flow_block(flow);
+            cx_expression_statement(pnode_get(n, "step"), step.body);
+            ast_push(step.body, cx_flow_edge(flow, test));
+        }
+    }
+    var condition *u8 = cx_condition(pnode_get(n, "cond"));
+    if pnode_is(n, "do") { cx_flow_start(flow, body); }
+    else { cx_flow_jump(flow, test); flow.current = body; }
+    var targets *CxFlowTargets = alloc(24);
+    targets.leave = done; targets.step = step; targets.selection = outer.selection;
+    cx_flow_stmt(flow, pnode_require(n, "body"), targets);
+    cx_flow_jump(flow, step);
+    flow.current = test;
+    cx_flow_branch(flow, condition, body, done);
+    flow.current = done;
+    cx_leave_scope(old);
+}
+
+func cx_flow_switch(flow *CxFlow, n *PNode, outer *CxFlowTargets) void {
+    var dispatch *CxFlowBlock = flow.current;
+    var done *CxFlowBlock = cx_flow_block(flow);
+    var condition *PNode = pnode_require(n, "cond");
+    var value *CxExpr = cx_comma(condition);
+    if value.typ.kind != CX_INT { cx_error(condition, "switch requires an integer"); }
+    var selection *CxFlowSwitch = alloc(24);
+    selection.cases = vec_new(8);
+    selection.typ = cx_promotion(value.typ);
+    var name *u8 = cx_temp();
+    ast_push(flow.storage, ast_var(name, ast_type_i64(), nil));
+    ast_push(dispatch.body, ast_assign(ast_ident(name), cx_as(selection.typ, value, condition)));
+    var targets *CxFlowTargets = alloc(24);
+    targets.leave = done; targets.step = outer.step; targets.selection = selection;
+    flow.current = nil;
+    cx_flow_stmt(flow, pnode_require(n, "body"), targets);
+    cx_flow_start(flow, done);
+    var fallback *CxFlowBlock = selection.fallback;
+    if fallback == nil { fallback = done; }
+    ast_push(dispatch.body, cx_flow_edge(flow, fallback));
+    var i i64 = 0;
+    while i < vec_len(selection.cases) {
+        var item *CxFlowCase = vec_get(selection.cases, i);
+        var matches *u8 = ast_eq(ast_ident(name), ast_int(item.value));
+        ast_push(dispatch.body, ast_if(matches, ast_block1(cx_flow_edge(flow, item.target)), nil));
+        i = i + 1;
+    }
+}
+
+func cx_flow_case(flow *CxFlow, n *PNode, selection *CxFlowSwitch) void {
+    if selection == nil { cx_error(n, "case or default outside a switch"); }
+    var block *CxFlowBlock = cx_flow_block(flow);
+    if pnode_is(n, "case") {
+        var value i64 = cx_const(pnode_require(n, "value"), "case value must be an integer constant");
+        value = cx_integer_value(selection.typ, value);
+        var i i64 = 0;
+        while i < vec_len(selection.cases) {
+            var previous *CxFlowCase = vec_get(selection.cases, i);
+            if previous.value == value { cx_error(n, "duplicate case label"); }
+            i = i + 1;
+        }
+        var item *CxFlowCase = alloc(16);
+        item.value = value; item.target = block;
+        vec_push(selection.cases, item);
+    } else {
+        if selection.fallback != nil { cx_error(n, "duplicate default label"); }
+        selection.fallback = block;
+    }
+    cx_flow_start(flow, block);
+}
+
+func cx_flow_items(flow *CxFlow, block *PNode, targets *CxFlowTargets) void {
+    var items *PNode = pnode_require(block, "items");
+    var i i64 = 0;
+    while i < vec_len(items.children) {
+        cx_flow_stmt(flow, pnode_child(items, i), targets);
+        i = i + 1;
+    }
+}
+
+func cx_flow_stmt(flow *CxFlow, n *PNode, targets *CxFlowTargets) void {
+    if pnode_is(n, "block") {
+        var old i64 = cx_enter_scope();
+        var tags i64 = vec_len(cx_tags);
+        var prior i64 = cx_tag_scope;
+        cx_tag_scope = tags;
+        cx_flow_items(flow, n, targets);
+        while vec_len(cx_tags) > tags { vec_pop(cx_tags); }
+        cx_tag_scope = prior;
+        cx_leave_scope(old);
+        return;
+    }
+    if pnode_is(n, "label") {
+        var name *PNode = pnode_require(n, "name");
+        var label *CxFlowLabel = cx_flow_label(flow, name);
+        if label.defined != 0 { cx_error(name, "duplicate statement label"); }
+        label.defined = 1;
+        cx_flow_start(flow, label.target);
+        cx_flow_stmt(flow, pnode_require(n, "body"), targets);
+        return;
+    }
+    if pnode_is(n, "case") || pnode_is(n, "default") {
+        cx_flow_case(flow, n, targets.selection);
+        cx_flow_stmt(flow, pnode_require(n, "body"), targets);
+        return;
+    }
+    if flow.current == nil { flow.current = cx_flow_block(flow); }
+    if pnode_is(n, "if") {
+        var yes *CxFlowBlock = cx_flow_block(flow);
+        var done *CxFlowBlock = cx_flow_block(flow);
+        var no *CxFlowBlock = done;
+        var alt *PNode = pnode_get(n, "alt");
+        if alt != nil { no = cx_flow_block(flow); }
+        cx_flow_branch(flow, cx_condition(pnode_require(n, "cond")), yes, no);
+        flow.current = yes;
+        cx_flow_stmt(flow, pnode_require(n, "body"), targets);
+        cx_flow_jump(flow, done);
+        if alt != nil {
+            flow.current = no;
+            cx_flow_stmt(flow, pnode_require(alt, "body"), targets);
+            cx_flow_jump(flow, done);
+        }
+        flow.current = done;
+    } else if pnode_is(n, "for") || pnode_is(n, "while") || pnode_is(n, "do") {
+        cx_flow_loop(flow, n, targets);
+    } else if pnode_is(n, "switch") { cx_flow_switch(flow, n, targets); }
+    else if pnode_is(n, "jump") {
+        cx_flow_jump(flow, cx_flow_label(flow, pnode_require(n, "name")).target);
+    } else if pnode_is(n, "break") {
+        if targets.leave == nil { cx_error(n, "break outside a loop or switch"); }
+        cx_flow_jump(flow, targets.leave);
+    } else if pnode_is(n, "continue") {
+        if targets.step == nil { cx_error(n, "continue outside a loop"); }
+        cx_flow_jump(flow, targets.step);
+    } else {
+        cx_statement(n, flow.current.body, flow.storage);
+        if pnode_is(n, "ret") { flow.current = nil; }
+    }
+}
+
+func cx_flow_new(storage *u8, name *u8) *CxFlow {
+    var flow *CxFlow = alloc(40);
+    flow.blocks = vec_new(16); flow.labels = vec_new(4);
+    flow.pc = ast_ident(name); flow.storage = storage;
+    flow.current = cx_flow_block(flow);
+    return flow;
+}
+
+func cx_flow_emit(flow *CxFlow, out *u8, name *u8) void {
+    cx_flow_jump(flow, nil);
+    var i i64 = 0;
+    while i < vec_len(flow.labels) {
+        var label *CxFlowLabel = vec_get(flow.labels, i);
+        if label.defined == 0 { cx_error(label.at, "undefined statement label"); }
+        i = i + 1;
+    }
+    var dispatch *u8 = ast_vec();
+    i = 0;
+    while i < vec_len(flow.blocks) {
+        var block *CxFlowBlock = vec_get(flow.blocks, i);
+        ast_push(block.body, ast_continue(nil));
+        var matches *u8 = ast_eq(flow.pc, ast_int(block.id));
+        ast_push(dispatch, ast_if(matches, ast_block(block.body), nil));
+        i = i + 1;
+    }
+    ast_push(out, ast_var(name, ast_type_i64(), ast_int(1)));
+    ast_push(out, ast_while(ast_ne(flow.pc, ast_int(0)), ast_block(dispatch)));
+}
+
+func cx_dispatch(n *PNode, out *u8, storage *u8) void {
+    var name *u8 = cx_temp();
+    var flow *CxFlow = cx_flow_new(storage, name);
+    var targets *CxFlowTargets = alloc(24);
+    cx_flow_items(flow, n, targets);
+    cx_flow_emit(flow, out, name);
+}

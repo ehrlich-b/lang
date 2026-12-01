@@ -16,4 +16,10 @@ __c_\name\()\arity:
     variadic sprintf, \arity
 .endr
 
+.globl __c_copy
+.type __c_copy, @function
+__c_copy:
+    jmp memmove@PLT
+.size __c_copy, .-__c_copy
+
 .section .note.GNU-stack,"",@progbits
