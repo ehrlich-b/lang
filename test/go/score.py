@@ -15,6 +15,7 @@ TOP = HERE.parent.parent
 RUN_DIRECTIVE = re.compile(rb"^// run[ \t\r]*$", re.MULTILINE)
 EXPECTED = re.compile(r"^// Output: (.+)$", re.MULTILINE)
 CORPUS_TOTAL = 112
+REJECTION_TOTAL = 9
 UPSTREAM_TOTAL = 145
 UPSTREAM_MINIMUM = 38
 
@@ -47,7 +48,7 @@ def diagnostic(stderr, source):
     return None
 
 
-def compile_and_run(compiler, source, work, env, oracle, suite):
+def compile_and_run(compiler, source, work, env, oracle):
     with tempfile.TemporaryDirectory(prefix="program-", dir=work) as temp:
         native = Path(temp) / "native"
         try:
@@ -66,17 +67,17 @@ def compile_and_run(compiler, source, work, env, oracle, suite):
                 expected = EXPECTED.search(source.read_text(encoding="utf-8"))
                 if expected is None:
                     return "failure", "fixture lacks a golden output"
-                ref_exit, ref_out = 0, json.loads(expected[1]).encode()
+                ref_out = json.loads(expected[1]).encode()
             else:
                 ref = command([oracle, "run", "-p", "2", source], env, seconds=120)
                 if ref.returncode < 0:
                     return "crash", f"Go oracle signal {-ref.returncode}"
-                if suite and ref.returncode:
+                if ref.returncode:
                     return "failure", f"Go oracle exited {ref.returncode}: {ref.stderr!r}"
-                ref_exit, ref_out = ref.returncode, ref.stdout
-            if (ran.returncode, ran.stdout) != (ref_exit, ref_out):
+                ref_out = ref.stdout
+            if ran.returncode != 0 or ran.stdout != ref_out:
                 return "mismatch", (f"native {ran.returncode}, {ran.stdout!r}; "
-                                    f"expected {ref_exit}, {ref_out!r}; stderr {ran.stderr!r}")
+                                    f"expected 0, {ref_out!r}; stderr {ran.stderr!r}")
             return "pass", ""
         except subprocess.TimeoutExpired as exc:
             return "timeout", str(exc)
@@ -86,7 +87,7 @@ def check_group(title, sources, compiler, work, env, oracle, minimum, total, all
     counts = {}
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        args = ((compiler, source, work, env, oracle, allow_refusal) for source in sources)
+        args = ((compiler, source, work, env, oracle) for source in sources)
         for source, (verdict, message) in zip(
                 sources, pool.map(lambda row: compile_and_run(*row), args), strict=True):
             counts[verdict] = counts.get(verdict, 0) + 1
@@ -105,9 +106,12 @@ def check_group(title, sources, compiler, work, env, oracle, minimum, total, all
 
 
 def check_refusals(compiler, work, env):
-    for source in sorted((HERE / "reject").glob("*.go")):
+    sources = sorted((HERE / "reject").glob("*.go"))
+    if len(sources) != REJECTION_TOTAL:
+        raise SystemExit(f"expected {REJECTION_TOTAL} rejection fixtures, found {len(sources)}")
+    for source in sources:
         expected = re.search(r"^// Refuse: (.+)$", source.read_text(), re.MULTILINE)
-        verdict, message = compile_and_run(compiler, source, work, env, None, False)
+        verdict, message = compile_and_run(compiler, source, work, env, None)
         if verdict != "refused" or not expected or expected[1] not in message:
             raise SystemExit(f"{source.name}: expected located refusal, got {verdict}: {message}")
         print(f"reject {source.name} {verdict} {message}", flush=True)
