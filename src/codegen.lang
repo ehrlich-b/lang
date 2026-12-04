@@ -1375,33 +1375,15 @@ func get_cache_base() *u8 {
 
 // Build reader cache path: $LANG_CACHE/readers/<name>
 func build_reader_cache_path(name *u8, name_len i64) *u8 {
-    var path *u8 = alloc(512);
-    var i i64 = 0;
-
-    // Copy cache base
     var base *u8 = get_cache_base();
-    while *base != 0 {
-        *(path + i) = *base;
-        i = i + 1;
-        base = base + 1;
-    }
-
-    // Add /readers/
-    var suffix *u8 = "/readers/";
-    while *suffix != 0 {
-        *(path + i) = *suffix;
-        i = i + 1;
-        suffix = suffix + 1;
-    }
-
-    var j i64 = 0;
-    while j < name_len {
-        *(path + i) = *(name + j);
-        i = i + 1;
-        j = j + 1;
-    }
-
-    *(path + i) = 0;
+    var prefix *u8 = "/readers/";
+    var base_len i64 = strlen(base);
+    var prefix_len i64 = strlen(prefix);
+    var path *u8 = alloc(base_len + prefix_len + name_len + 1);
+    memcpy(path, base, base_len);
+    memcpy(path + base_len, prefix, prefix_len);
+    memcpy(path + base_len + prefix_len, name, name_len);
+    *(path + base_len + prefix_len + name_len) = 0;
     return path;
 }
 

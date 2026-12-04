@@ -1,0 +1,17 @@
+include "std/parser_reader.lang"
+include "std/ast.lang"
+
+#parser{
+    !first;
+    !editor editor_program;
+    editor_program = '(' editor_program ')' '!' | '(' 'let' definition:symbol '=' symbol ';' ')' | editor_declaration
+    editor_declaration = 'let' definition:symbol '=' symbol '!' | 'let' symbol '=' definition:symbol ';'
+}
+
+reader reader_name_long_enough_to_cross_the_scaffolder_limit_by_one_byte(text *u8) *u8 {
+    var tokens *Tokenizer = tok_new(text);
+    var tree *PNode = parse_editor_program(tokens);
+    if tree == nil || !tok_expect_end(tokens) { return nil; }
+    var body *u8 = ast_block1(ast_return(ast_int(0)));
+    return reader_editor_result(ast_program1(ast_func("main", ast_vec(), ast_type_i64(), body)));
+}

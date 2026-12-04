@@ -9,6 +9,7 @@ include "src/runtime_reachability.lang"
 
 include "src/package.lang"
 include "src/inspect.lang"
+include "src/lsp.lang"
 
 // =====================================================// CLI helpers
 // =====================================================
@@ -1268,6 +1269,7 @@ func cmd_help(argc i64, argv **u8, arg_offset i64) i64 {
         if streq(subcmd, "run") { return cmd_help_run(); }
         if streq(subcmd, "read") { return cmd_help_read(); }
         if streq(subcmd, "inspect") { return cmd_help_inspect(); }
+        if streq(subcmd, "lsp") { return cmd_help_lsp(); }
         if streq(subcmd, "compiler") { return cmd_help_compiler(); }
         if streq(subcmd, "new") { return cmd_help_new(); }
         if streq(subcmd, "reader") || streq(subcmd, "readers") { return cmd_help_reader(); }
@@ -1293,6 +1295,7 @@ func cmd_help(argc i64, argv **u8, arg_offset i64) i64 {
     println("  run        Compile, link, and run a program");
     println("  inspect    Show project tokens, tree, core or LLVM");
     println("  read       Run a reader and inspect its AST");
+    println("  lsp        Serve reader diagnostics and editor features over stdio");
     println("  compiler   Build a native compiler from a reader");
     println("  new reader Scaffold a reader and sample source");
     println("  new language Scaffold a complete editable language project");
@@ -1678,6 +1681,8 @@ func main_dispatch(argc i64, argv **u8) i64 {
         if streq(first, "build") { return cmd_native_build(argc, argv); }
         if streq(first, "test") { return cmd_project_tests(argc, argv); }
         if streq(first, "inspect") { return cmd_inspect(argc, argv); }
+        if streq(first, "lsp") { return cmd_lsp(argc, argv); }
+        if streq(first, "lsp-worker") { return cmd_lsp_worker(argc, argv); }
 
         if streq(first, "watch") { return cmd_project_watch(argc, argv); }
         if streq(first, "project") { return cmd_project(argc, argv); }

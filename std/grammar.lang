@@ -87,11 +87,13 @@ struct Grammar {
     contracts i64;  // opt-in checked capture generation
     inspect *u8;    // explicit complete-input rule, or nil
     first i64;      // opt-in FIRST-set dispatch
+    editor *u8;     // root whose tokenizer provides editor tokens
 }
 
 func grammar_new() *Grammar {
-    var g *Grammar = alloc(40);
+    var g *Grammar = alloc(48);
     g.inspect = nil;
+    g.editor = nil;
     g.contracts = 0;
     g.first = 0;
     g.rules = vec_new(8);
@@ -899,7 +901,12 @@ func grammar_parse(text *u8) *Grammar {
         } else if gp_is_keyword(gp, "first") {
             if g.first != 0 { gp_fail(gp, "unique directive"); return nil; }
             tok_next(gp.t); g.first = 1;
-        } else { gp_fail(gp, "captures, inspect or first"); return nil; }
+        } else if gp_is_keyword(gp, "editor") {
+            if g.editor != nil { gp_fail(gp, "unique directive"); return nil; }
+            tok_next(gp.t);
+            if tok_kind(gp.t) != TOK_IDENT { gp_fail(gp, "editor rule"); return nil; }
+            g.editor = tok_text(gp.t); tok_next(gp.t);
+        } else { gp_fail(gp, "captures, inspect, first or editor"); return nil; }
         if tok_kind(gp.t) != TOK_SEMI { gp_fail(gp, "';'"); return nil; }
         tok_next(gp.t);
     }
@@ -929,6 +936,9 @@ func grammar_parse(text *u8) *Grammar {
 
     if g.inspect != nil && grammar_get_rule(g, g.inspect, strlen(g.inspect)) == nil {
         gp_fail(gp, "declared inspection rule"); return nil;
+    }
+    if g.editor != nil && grammar_get_rule(g, g.editor, strlen(g.editor)) == nil {
+        gp_fail(gp, "declared editor rule"); return nil;
     }
     var count i64 = vec_len(g.rules);
     var i i64 = 0;

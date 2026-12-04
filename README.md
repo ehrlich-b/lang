@@ -93,6 +93,11 @@ text in, shared AST out—and lang turns it into a native compiler:
 `read` formats the shared AST for review and snapshots. Add `--compact` when a
 host needs the reader's byte-for-byte protocol output.
 
+`lang lsp --reader path/to/reader.lang` serves diagnostics, an outline,
+highlighting and go-to-definition from the reader.
+See the [language server guide](docs/LSP.md) and
+[VS Code example](example/vscode-lsp/README.md).
+
 Now `tinyc` is a native compiler for `.tiny` files:
 
 ```bash

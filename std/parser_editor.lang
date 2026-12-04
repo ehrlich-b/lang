@@ -1,0 +1,61 @@
+// Walk the reader's actual token stream before parsing. The generated grammar
+// supplies its word literals. A private cursor keeps recognition unchanged.
+include "std/reader_editor.lang"
+
+var parser_editor_depth i64 = 0;
+
+func parser_editor_token(kind i64, keyword bool, start i64, end i64) void {
+    if keyword { reader_editor_token("keyword", start, end); }
+    else if kind == TOK_IDENT { reader_editor_token("variable", start, end); }
+    else if kind == TOK_NUMBER { reader_editor_token("number", start, end); }
+    else if kind == TOK_STRING { reader_editor_token("string", start, end); }
+    else if kind >= TOK_PLUS && kind <= TOK_TILDE &&
+            kind != TOK_COMMA && kind != TOK_SEMI && kind != TOK_DOT {
+        reader_editor_token("operator", start, end);
+    }
+}
+
+func parser_editor_lex(tokens *Tokenizer, keywords *u8) void {
+    if !reader_editor_active() { return; }
+    var t *Tokenizer = alloc(TOK_STATE_SIZE);
+    memcpy(t, tokens, TOK_STATE_SIZE);
+    t.error_expected = alloc(512);
+    memcpy(t.error_expected, tokens.error_expected, tokens.error_expected_len + 1);
+    while !tok_eof(t) && t.comment_error < 0 {
+        var kind i64 = tok_kind(t);
+        var keyword bool = kind == TOK_IDENT && map_get_n(keywords, tok_text_ptr(t), tok_text_len(t)) != nil;
+        parser_editor_token(kind, keyword, tok_start_offset(t), tok_end_offset(t));
+        tok_next(t);
+    }
+    free(t.error_expected);
+    free(t);
+}
+
+// Walk the accepted tree so backtracked alternatives never publish symbols.
+func parser_editor_symbols(tree *PNode, declaration *PNode) void {
+    if tree == nil { return; }
+    var name *PNode = nil;
+    if tree.kind == PNODE_CAPTURE && streq(tree.text, "definition") {
+        name = pnode_unwrap(tree);
+    } else if tree.kind == PNODE_SYMBOL && tree.branch != nil && streq(tree.branch, "definition") {
+        name = tree;
+    }
+    if name != nil && name.kind == PNODE_SYMBOL && name.start >= 0 && name.start < name.end {
+        reader_editor_symbol("variable", declaration.start, declaration.end, name.start, name.end);
+    }
+    if tree.children == nil { return; }
+    var count i64 = vec_len(tree.children);
+    if tree.kind == PNODE_CAPTURE { count = 1; } // Ignore capture metadata.
+    else if tree.start >= 0 { declaration = tree; }
+    var i i64 = 0;
+    while i < count {
+        parser_editor_symbols(vec_get(tree.children, i), declaration);
+        i = i + 1;
+    }
+}
+
+func parser_editor_finish(tree *PNode) void {
+    if !reader_editor_active() { return; }
+    parser_editor_depth = parser_editor_depth - 1;
+    if parser_editor_depth == 0 { parser_editor_symbols(tree, tree); }
+}

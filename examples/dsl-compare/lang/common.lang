@@ -3,6 +3,28 @@ include "std/parser_reader.lang"
 include "std/buffer.lang"
 
 var tariff_source *u8 = nil;
+var tariff_editor_functions *u8 = nil;
+var tariff_editor_scopes *u8 = nil;
+
+func tariff_editor_local(name *PNode) void {
+    if tariff_editor_scopes == nil { return; }
+    map_set(vec_get(tariff_editor_scopes, vec_len(tariff_editor_scopes) - 1), name.text, name);
+}
+
+func tariff_editor_use(name *PNode, function bool) void {
+    if tariff_editor_scopes == nil { return; }
+    var target *PNode = nil;
+    if function { target = map_get(tariff_editor_functions, name.text); }
+    else {
+        var i i64 = vec_len(tariff_editor_scopes) - 1;
+        while i >= 0 && target == nil {
+            target = map_get(vec_get(tariff_editor_scopes, i), name.text);
+            i = i - 1;
+        }
+    }
+    if target != nil { reader_editor_reference(name.start, name.end, target.start, target.end); }
+}
+
 func tariff_name(n *PNode) *u8 {
     var name *u8 = n.text;
     if streq(name, "fn") || streq(name, "let") || streq(name, "if") || streq(name, "else") || streq(name, "while") || streq(name, "return") {
@@ -15,7 +37,10 @@ func tariff_name(n *PNode) *u8 {
 func tariff_expr(n *PNode) *u8 {
     var result *u8 = nil;
     if pnode_is(n, "num") { result = ast_number(n.text); }
-    else if pnode_is(n, "ident") { result = ast_ident(tariff_name(n)); }
+    else if pnode_is(n, "ident") {
+        tariff_editor_use(n, false);
+        result = ast_ident(tariff_name(n));
+    }
     else if pnode_is(n, "neg") { result = ast_neg(tariff_expr(pnode_require(n, "value"))); }
     else if pnode_is(n, "paren") { result = tariff_expr(pnode_require(n, "value")); }
     else if pnode_is(n, "call") {
@@ -31,7 +56,9 @@ func tariff_expr(n *PNode) *u8 {
                 i = i + 1;
             }
         }
-        result = ast_call_named(tariff_name(pnode_require(n, "name")), args);
+        var name *PNode = pnode_require(n, "name");
+        tariff_editor_use(name, true);
+        result = ast_call_named(tariff_name(name), args);
         vec_free(args);
     } else {
         result = tariff_binary(n);
@@ -41,10 +68,17 @@ func tariff_expr(n *PNode) *u8 {
 
 func tariff_stmt(n *PNode) *u8 {
     if pnode_is(n, "bind") {
-        return ast_var(tariff_name(pnode_require(n, "name")), ast_type_i64(), tariff_expr(pnode_require(n, "value")));
+        var name *PNode = pnode_require(n, "name");
+        var identifier *u8 = tariff_name(name);
+        var value *u8 = tariff_expr(pnode_require(n, "value"));
+        tariff_editor_local(name);
+        reader_editor_symbol("variable", n.start, n.end, name.start, name.end);
+        return ast_var(identifier, ast_type_i64(), value);
     }
     if pnode_is(n, "assign") {
-        return ast_assign(ast_ident(tariff_name(pnode_require(n, "name"))), tariff_expr(pnode_require(n, "value")));
+        var name *PNode = pnode_require(n, "name");
+        tariff_editor_use(name, false);
+        return ast_assign(ast_ident(tariff_name(name)), tariff_expr(pnode_require(n, "value")));
     }
     if pnode_is(n, "ret") { return ast_return(tariff_expr(pnode_require(n, "value"))); }
     if pnode_is(n, "loop") {
@@ -57,6 +91,7 @@ func tariff_stmt(n *PNode) *u8 {
 }
 
 func tariff_block(n *PNode) *u8 {
+    if tariff_editor_scopes != nil { vec_push(tariff_editor_scopes, map_new()); }
     var items *PNode = pnode_require(n, "items");
     var stmts *u8 = ast_vec();
     var i i64 = 0;
@@ -66,6 +101,7 @@ func tariff_block(n *PNode) *u8 {
         i = i + 1;
     }
     var block *u8 = ast_block(stmts);
+    if tariff_editor_scopes != nil { map_free(vec_pop(tariff_editor_scopes)); }
     vec_free(stmts);
     return block;
 }
@@ -74,12 +110,16 @@ func tariff_params(signature *PNode) *u8 {
     var params *u8 = ast_vec();
     var names *PNode = pnode_get(signature, "params");
     if names != nil {
-        ast_push(params, ast_param(tariff_name(pnode_require(names, "first")), ast_type_i64()));
+        var first *PNode = pnode_require(names, "first");
+        tariff_editor_local(first);
+        ast_push(params, ast_param(tariff_name(first), ast_type_i64()));
         var rest *PNode = pnode_require(names, "rest");
         var j i64 = 0;
         while j < vec_len(rest.children) {
             var tail *PNode = vec_get(rest.children, j);
-            ast_push(params, ast_param(tariff_name(pnode_require(tail, "name")), ast_type_i64()));
+            var name *PNode = pnode_require(tail, "name");
+            tariff_editor_local(name);
+            ast_push(params, ast_param(tariff_name(name), ast_type_i64()));
             j = j + 1;
         }
     }
@@ -175,14 +215,33 @@ pub func tariff_read(text *u8) *u8 {
     if !complete { tok_print_error(t, "tariff"); return nil; }
     var decls *u8 = ast_vec();
     var functions *PNode = pnode_require(tree, "functions");
+    if reader_editor_active() {
+        tariff_editor_functions = map_new();
+        tariff_editor_scopes = vec_new(8);
+        var index i64 = 0;
+        while index < vec_len(functions.children) {
+            var f *PNode = vec_get(functions.children, index);
+            var signature *PNode = pnode_require(f, "signature");
+            var name *PNode = pnode_require(signature, "name");
+            map_set(tariff_editor_functions, name.text, name);
+            reader_editor_symbol("function", f.start, f.end, name.start, name.end);
+            index = index + 1;
+        }
+    }
     var i i64 = 0;
     while i < vec_len(functions.children) {
         var f *PNode = vec_get(functions.children, i);
         var signature *PNode = pnode_require(f, "signature");
+        if tariff_editor_scopes != nil { vec_push(tariff_editor_scopes, map_new()); }
         var params *u8 = tariff_params(signature);
         ast_push(decls, ast_span(ast_func(tariff_name(pnode_require(signature, "name")), params, ast_type_i64(), tariff_block(pnode_require(f, "body"))), f.start, f.end));
+        if tariff_editor_scopes != nil { map_free(vec_pop(tariff_editor_scopes)); }
         vec_free(params);
         i = i + 1;
+    }
+    if tariff_editor_scopes != nil {
+        vec_free(tariff_editor_scopes); tariff_editor_scopes = nil;
+        map_free(tariff_editor_functions); tariff_editor_functions = nil;
     }
     return ast_program(decls);
 }

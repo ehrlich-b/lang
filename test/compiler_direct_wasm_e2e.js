@@ -358,6 +358,7 @@ func main() i64 {
       !stagedLisp.readerRun.stderr.includes('stage-error: native-stage-evaluation-unavailable')) {
     throw new Error(`native stage evaluation did not fail explicitly: ${stagedLisp.readerRun.stderr}`);
   }
+  console.log('PASS staged MiniLisp reports native-stage-evaluation-unavailable');
   const cRead = await compileReaderPipeline(
     'example/c/c.lang', 'c', 'int main() { return 42; }',
   );

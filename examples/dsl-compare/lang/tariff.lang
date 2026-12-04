@@ -1,5 +1,7 @@
 include "examples/dsl-compare/lang/tariff_parser.lang"
 
+reader tariff(text *u8) *u8 { return reader_editor_result(tariff_read(text)); }
+
 func main(argc i64, argv **u8) i64 {
     if argc != 2 { return 2; }
     var text *u8 = phase_read_file(*(argv + 1));

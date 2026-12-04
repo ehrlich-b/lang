@@ -1,0 +1,52 @@
+// Editor facts refer to half-open byte spans in this invocation's input.
+// The host derives display names from those bytes and validates the spans.
+include "std/reader_request.lang"
+
+var reader_editor_output *PhaseBuffer = nil;
+
+func reader_editor_active() bool {
+    return reader_request_inspect_stage != nil && streq(reader_request_inspect_stage, "editor");
+}
+
+func reader_editor_row(kind *u8, start i64, end i64) void {
+    if reader_editor_output == nil {
+        reader_editor_output = phase_buffer_new(phase_limit(), "<editor-facts>");
+        phase_buffer_text(reader_editor_output, "LANG-EDITOR/1\n");
+    }
+    phase_buffer_text(reader_editor_output, kind);
+    phase_buffer_text(reader_editor_output, " ");
+    phase_buffer_int(reader_editor_output, start);
+    phase_buffer_text(reader_editor_output, " ");
+    phase_buffer_int(reader_editor_output, end);
+}
+
+func reader_editor_token(kind *u8, start i64, end i64) void {
+    if !reader_editor_active() || start >= end { return; }
+    reader_editor_row(str_concat("token ", kind), start, end);
+    phase_buffer_text(reader_editor_output, "\n");
+}
+
+func reader_editor_tail(start i64, end i64) void {
+    phase_buffer_text(reader_editor_output, " ");
+    phase_buffer_int(reader_editor_output, start);
+    phase_buffer_text(reader_editor_output, " ");
+    phase_buffer_int(reader_editor_output, end);
+    phase_buffer_text(reader_editor_output, "\n");
+}
+
+func reader_editor_symbol(kind *u8, start i64, end i64, name_start i64, name_end i64) void {
+    if !reader_editor_active() { return; }
+    reader_editor_row(str_concat("symbol ", kind), start, end);
+    reader_editor_tail(name_start, name_end);
+}
+
+func reader_editor_reference(start i64, end i64, decl_start i64, decl_end i64) void {
+    if !reader_editor_active() { return; }
+    reader_editor_row("reference", start, end);
+    reader_editor_tail(decl_start, decl_end);
+}
+
+func reader_editor_result(ast *u8) *u8 {
+    if ast != nil && reader_editor_active() && reader_editor_output != nil { return reader_editor_output.data; }
+    return ast;
+}

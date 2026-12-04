@@ -12,9 +12,24 @@ func lx_keyword(word *u8) bool {
         streq(word, "this") || streq(word, "true") || streq(word, "var") ||
         streq(word, "while");
 }
+
+// The Lox scanner only skips whitespace and line comments between tokens.
+func lx_editor_comments(text *u8, start i64, end i64) void {
+    while start < end {
+        if text[start] == '/' && text[start + 1] == '/' {
+            var stop i64 = start + 2;
+            while stop < end && text[stop] != '\n' { stop = stop + 1; }
+            reader_editor_token("comment", start, stop);
+            start = stop;
+        } else { start = start + 1; }
+    }
+}
+
 func lx_lex(text *u8) *Tokenizer {
     var scan *Tokenizer = tok_new_profile(text, tok_profile_new(TOK_NUM_DEFAULT, nil, "//", nil, nil));
     var stream *u8 = tok_stream_new();
+    var editor bool = reader_editor_active();
+    var previous i64 = 0;
     while !tok_eof(scan) {
         var start i64 = tok_start_offset(scan);
         var end i64 = tok_end_offset(scan);
@@ -47,9 +62,15 @@ func lx_lex(text *u8) *Tokenizer {
             reader_error("reader-syntax-snippet", "Error: Unexpected character.", "lox", text, start, end);
             return nil;
         }
+        if editor {
+            lx_editor_comments(text, previous, start);
+            parser_editor_token(kind, kind == TOK_USER, start, end);
+            previous = end;
+        }
         tok_stream_push(stream, kind, start, end - start, nil);
         tok_reset(scan, end);
     }
+    if editor { lx_editor_comments(text, previous, tok_start_offset(scan)); }
     return tok_new_stream(text, stream);
 }
 
@@ -124,5 +145,5 @@ reader lox(text *u8) *u8 {
         lx_recover_input(tokens);
         return nil;
     }
-    return lx_program(tree, tokens);
+    return reader_editor_result(lx_program(tree, tokens));
 }

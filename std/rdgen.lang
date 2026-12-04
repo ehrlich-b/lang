@@ -984,6 +984,46 @@ func rdgen_left_rule(rd *RDGen, rule *GNode) void {
     rdgen_line(rd, "}");
 }
 
+// Grammar literals that can be identifier tokens are the keyword set.
+func rdgen_editor_words(rd *RDGen, node *GNode, seen *u8) void {
+    if node == nil { return; }
+    if node.kind == GNODE_LITERAL && node.name_len > 0 && tok_is_alpha(*node.name) {
+        var i i64 = 1;
+        while i < node.name_len && tok_is_alnum(*(node.name + i)) { i = i + 1; }
+        if i == node.name_len && map_get_n(seen, node.name, node.name_len) == nil {
+            map_set_n(seen, node.name, node.name_len, 1);
+            rdgen_indent(rd); sb_str(rd.sb, "map_set(words, \"");
+            rdgen_strn(rd, node.name, node.name_len);
+            sb_str(rd.sb, "\", 1);"); rdgen_newline(rd);
+        }
+    }
+    rdgen_editor_words(rd, node.child, seen);
+    if node.children != nil {
+        var child i64 = 0;
+        while child < vec_len(node.children) {
+            rdgen_editor_words(rd, vec_get(node.children, child), seen);
+            child = child + 1;
+        }
+    }
+}
+
+func rdgen_editor_lexer(rd *RDGen, rules *u8) void {
+    rdgen_line(rd, "if reader_editor_active() && parser_editor_depth == 0 {");
+    rd.indent = rd.indent + 1;
+    rdgen_line(rd, "var words *u8 = map_new();");
+    var seen *u8 = map_new();
+    var i i64 = 0;
+    while i < vec_len(rules) {
+        var rule *GNode = vec_get(rules, i);
+        rdgen_editor_words(rd, rule.child, seen);
+        i = i + 1;
+    }
+    rdgen_line(rd, "parser_editor_lex(t, words);");
+    rd.indent = rd.indent - 1;
+    rdgen_line(rd, "}");
+    rdgen_line(rd, "if reader_editor_active() { parser_editor_depth = parser_editor_depth + 1; }");
+}
+
 // Generate a single parser function
 func rdgen_gen_rule(rd *RDGen, rule *GNode) void {
     rdgen_indent(rd);
@@ -998,6 +1038,8 @@ func rdgen_gen_rule(rd *RDGen, rule *GNode) void {
         if streq(rd.grammar.inspect, str_dup_n(rule.name, rule.name_len)) { inspecting = 1; }
     }
     if inspecting != 0 { rdgen_line(rd, "parser_inspect_begin(t);"); }
+    var editor bool = rd.grammar.editor != nil && streq(rd.grammar.editor, str_dup_n(rule.name, rule.name_len));
+    if editor { rdgen_editor_lexer(rd, rd.grammar.rules); }
     rdgen_line(rd, "var result *PNode = nil;");
     if rd.grammar.contracts != 0 {
         var body *GNode = rule.child;
@@ -1023,6 +1065,7 @@ func rdgen_gen_rule(rd *RDGen, rule *GNode) void {
     rdgen_line(rd, "tok_parser_leave(t);");
 
     if !left { rdgen_capture_tree(rd, rule, "result"); }
+    if editor { rdgen_line(rd, "parser_editor_finish(result);"); }
     if inspecting != 0 {
         rdgen_indent(rd); sb_str(rd.sb, "parser_inspect_end(t, result, \"");
         rdgen_strn(rd, rule.name, rule.name_len); sb_str(rd.sb, "\");"); rdgen_newline(rd);

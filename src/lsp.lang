@@ -1,0 +1,67 @@
+// The native driver owns reader preparation and validates the reader's
+// diagnostics. The stdio adapter owns document revisions and editor positions.
+func cmd_help_lsp() i64 {
+    println("Usage: lang lsp --reader reader.lang [--name reader_name]");
+    println("Serve the selected reader over Language Server Protocol on stdin/stdout.");
+    return 0;
+}
+
+func cmd_lsp(argc i64, argv **u8) i64 {
+    if argc == 3 && (streq(get_arg(argv, 2), "--help") || streq(get_arg(argv, 2), "-h")) { return cmd_help_lsp(); }
+    var python *u8 = find_in_path("python3");
+    var script *u8 = resource_path("std/lsp.py");
+    if script == nil && scaffold_exists("std/lsp.py") { script = "std/lsp.py"; }
+    if python == nil || script == nil || !scaffold_exists(script) {
+        eprintln("Error: lsp requires Python 3 and a Lang source installation"); return 1;
+    }
+    var args *u8 = vec_new(argc + 4);
+    vec_push(args, python); vec_push(args, script);
+    vec_push(args, "--compiler"); vec_push(args, phase_compiler_path);
+    var i i64 = 2;
+    while i < argc { vec_push(args, get_arg(argv, i)); i = i + 1; }
+    os_execve(python, project_argv(args), ___envp);
+    eprintln("Error: cannot execute language server"); return 127;
+}
+
+func cmd_lsp_worker(argc i64, argv **u8) i64 {
+    if argc == 4 && streq(get_arg(argv, 2), "prepare") {
+        var reader_path *u8 = get_arg(argv, 3);
+        var readers *u8 = vec_new(1); vec_push(readers, reader_path);
+        if read_prepare_readers(readers) == 0 { return 1; }
+        var i i64 = 0;
+        while i < cg_reader_count {
+            var entry *u8 = cg_readers + i * 24;
+            var name **u8 = entry;
+            var len *i64 = entry + 8;
+            var decl **u8 = entry + 16;
+            var depth i64 = 0;
+            var origin *PhaseOrigin = phase_origin_get(node_origin_id(*decl));
+            while origin != nil && origin.include_parent != 0 {
+                depth = depth + 1;
+                origin = phase_origin_get(origin.include_parent);
+            }
+            print_int(depth); print(" "); println(str_dup_n(*name, *len));
+            i = i + 1;
+        }
+        return 0;
+    }
+    if argc != 6 || !streq(get_arg(argv, 2), "analyze") ||
+       !streq(get_arg(argv, 5), "--diagnostics=json") { return 2; }
+    var name *u8 = get_arg(argv, 3);
+    var name_len i64 = strlen(name);
+    lexer_init(name);
+    var token *u8 = scan_token();
+    if tok_type(token) != TOKEN_IDENT || tok_lexeme_len(token) != name_len { return 2; }
+    var path *u8 = get_arg(argv, 4);
+    phase_recognition_source = path;
+    var input *PhaseBuffer = phase_read_fd(0, phase_limit(), path);
+    var result *u8 = reader_host_worker_mode(build_reader_cache_path(name, name_len),
+        input.data, input.len, name, path, nil, "editor");
+    if result == nil || *result == 0 { return 1; }
+    if !str_starts_with(result, "LANG-EDITOR/1\n") {
+        // Legacy readers still get the same AST validation as lang read.
+        if parse_ast_from_reader_string(result, path, input.data) == nil { return 1; }
+        return 0;
+    }
+    return 1 - read_write_ast(1, result, 0);
+}

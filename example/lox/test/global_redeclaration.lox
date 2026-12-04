@@ -1,0 +1,3 @@
+var a = "previous";
+var a = a;
+print a;

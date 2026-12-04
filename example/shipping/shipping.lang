@@ -7,6 +7,7 @@ include "std/layout_recipe.lang"
 #parser{
     !captures;
     !inspect shipping_policy;
+    !editor shipping_policy;
     shipping_policy = 'shipping' '{' settings:@recover(shipping_setting, ';', "}")* '}'
     shipping_setting = name:symbol value:shipping_value ';'
     shipping_editor_policy = 'shipping' '{' settings:shipping_editor_setting* '}'
@@ -21,28 +22,28 @@ func shipping_profile() *TokProfile {
 }
 
 // Domain bounds remain lowering's responsibility after lexical validation.
-func shipping_number(node *PNode, text *u8) i64 {
+func shipping_number(node *PNode, text *u8, source *u8) i64 {
     var value i64 = 0;
     var i i64 = node.start;
     while i < node.end {
         var ch i64 = *(text + i);
         if ch < 48 || ch > 57 || value > 100000 {
-            reader_error("shipping-range", "expected decimal integer in 0..1000000", "shipping", text, node.start, node.end);
+            reader_error("shipping-range", "expected decimal integer in 0..1000000", source, text, node.start, node.end);
             return -1;
         }
         value = value * 10 + ch - 48;
         i = i + 1;
     }
     if value > 1000000 {
-        reader_error("shipping-range", "expected decimal integer in 0..1000000", "shipping", text, node.start, node.end);
+        reader_error("shipping-range", "expected decimal integer in 0..1000000", source, text, node.start, node.end);
         return -1;
     }
     return value;
 }
 
 // Explicit guest syntax recipe, independent of the lowering below.
-func shipping_layout(tree *PNode, text *u8, tokens *Tokenizer) void {
-    layout_whitespace_only(tokens, "shipping");
+func shipping_layout(tree *PNode, text *u8, tokens *Tokenizer, source *u8) void {
+    layout_whitespace_only(tokens, source);
     var doc *StringBuilder = layout_new();
     layout_text(doc, "shipping {");
     var settings *u8 = capture_shipping_policy_repeated(tree, "settings");
@@ -60,13 +61,13 @@ func shipping_layout(tree *PNode, text *u8, tokens *Tokenizer) void {
     layout_publish(doc);
 }
 
-func shipping_read(text *u8, with_main bool) *u8 {
+func shipping_read(text *u8, source *u8, with_main bool) *u8 {
     var tokens *Tokenizer = tok_new_profile(text, shipping_profile());
     var tree *PNode = parse_shipping_policy(tokens);
     var complete bool = false;
     if tree != nil { complete = tok_expect_end(tokens); }
     if pnode_has_error(tree) { return nil; }
-    if !complete { tok_print_error(tokens, "shipping"); return nil; }
+    if !complete { tok_print_error(tokens, source); return nil; }
     var settings *u8 = capture_shipping_policy_repeated(tree, "settings");
     var base i64 = -1;
     var free_over i64 = -1;
@@ -75,21 +76,22 @@ func shipping_read(text *u8, with_main bool) *u8 {
         var setting *PNode = vec_get(settings, i);
         var name *PNode = capture_shipping_setting_required(setting, "name");
         if !streq(name.text, "base") && !streq(name.text, "free_over") {
-            reader_error("shipping-setting", "unknown setting; expected base or free_over", "shipping", text, name.start, name.end);
+            reader_error("shipping-setting", "unknown setting; expected base or free_over", source, text, name.start, name.end);
             return nil;
         }
+        reader_editor_symbol("property", setting.start, setting.end, name.start, name.end);
         if (streq(name.text, "base") && base >= 0) || (streq(name.text, "free_over") && free_over >= 0) {
-            reader_error("shipping-duplicate", "duplicate setting", "shipping", text, name.start, name.end); return nil;
+            reader_error("shipping-duplicate", "duplicate setting", source, text, name.start, name.end); return nil;
         }
-        var value i64 = shipping_number(capture_shipping_setting_required(setting, "value"), text);
+        var value i64 = shipping_number(capture_shipping_setting_required(setting, "value"), text, source);
         if value < 0 { return nil; }
         if streq(name.text, "base") { base = value; } else { free_over = value; }
         i = i + 1;
     }
     if base < 0 || free_over < 0 {
-        reader_error("shipping-missing", "missing setting; require base and free_over", "shipping", text, tree.start, tree.end); return nil;
+        reader_error("shipping-missing", "missing setting; require base and free_over", source, text, tree.start, tree.end); return nil;
     }
-    if layout_requested() { shipping_layout(tree, text, tokens); }
+    if layout_requested() { shipping_layout(tree, text, tokens, source); }
     // Shared AST boundary: policy constants become data; total stays a variable.
     var names *u8 = vec_new(1);
     vec_push(names, "total");
@@ -110,10 +112,10 @@ func shipping_read(text *u8, with_main bool) *u8 {
     return ast_program(decls);
 }
 
-reader shipping(text *u8) *u8 { return shipping_read(text, true); }
+reader shipping(text *u8) *u8 { return reader_editor_result(shipping_read(text, "shipping", true)); }
 
 // Library mode emits the exported function without a competing entry point.
-reader shippinglib(text *u8) *u8 { return shipping_read(text, false); }
+reader shippinglib(text *u8) *u8 { return reader_editor_result(shipping_read(text, "shippinglib", false)); }
 
 // Editor consumers receive syntax only. This entry point never emits core AST.
 pub func shipping_partial(text *u8) *PNode {

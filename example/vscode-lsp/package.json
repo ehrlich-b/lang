@@ -1,0 +1,26 @@
+{
+  "name": "lang-reader-lsp",
+  "displayName": "Lang Reader",
+  "version": "0.0.1",
+  "engines": {"vscode": "^1.85.0"},
+  "main": "./extension.js",
+  "dependencies": {"vscode-languageclient": "9.0.1"},
+  "capabilities": {"untrustedWorkspaces": {"supported": false}},
+  "contributes": {
+    "languages": [
+      {"id": "shipping", "extensions": [".shipping"]},
+      {"id": "tariff", "extensions": [".tariff"]},
+      {"id": "lox", "extensions": [".lox"]}
+    ],
+    "configuration": {
+      "title": "Lang Reader",
+      "properties": {
+        "langReader.compiler": {
+          "type": "string",
+          "default": "out/lang_next",
+          "description": "Path to the Lang compiler, relative to the workspace or absolute."
+        }
+      }
+    }
+  }
+}

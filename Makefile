@@ -1,4 +1,4 @@
-.PHONY: all init bootstrap bootstrap-local bootstrap-verify verify build release test test-lsp test-suite test-all test-worker-confinement test-compiler-wasm test-direct-wasm test-run clean distclean \
+.PHONY: all init bootstrap bootstrap-local bootstrap-verify verify build release test test-lsp test-lsp-stdio test-lsp-examples test-suite test-all test-worker-confinement test-compiler-wasm test-direct-wasm test-run clean distclean \
 		build-kernel build-lang-reader emit-kernel-ast emit-lang-reader-ast emit-compiler-ast \
 		seed-bootstrap test-composition test-bootstrap generate-os-layer generate-version-info llvm-verify \
 		compile run stdlib-run dev-run dev-stdlib-run status
@@ -670,6 +670,16 @@ release:
 # Run the test suite
 test-lsp:
 	@./test/run_lsp.sh Q0
+
+LSP_CASE ?= all
+test-lsp-stdio: build
+	python3 -B test/lsp/stdio_client.py --case $(LSP_CASE)
+
+test-lsp-examples: build
+	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/lang-shipping.XXXXXX") && \
+		./out/lang_next test --project example/shipping/project.lang-project --evidence "$$work/tests"
+	COMPILER=./out/lang_next bash example/lox/test/run.sh
+	python3 -B test/lsp/tariff_example.py
 
 test-suite: test-lsp
 	@if [ ! -x $(LANG) ]; then $(MAKE) init; fi

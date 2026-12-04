@@ -4,10 +4,11 @@
 var LOX_BYTE_SLOTS i64 = 256;
 var LOX_MAX_JUMP i64 = 65535;
 struct LoxChunk { outer *LoxChunk; captures *u8; locals i64; constants i64; bytes i64; }
-struct LoxLocal { name *u8; depth i64; initializing bool; next *LoxLocal; owner *LoxChunk; }
+struct LoxLocal { name *PNode; depth i64; initializing bool; next *LoxLocal; owner *LoxChunk; }
 struct LoxLower {
     text *u8; locals *LoxLocal; depth i64; function_kind i64; class_kind i64;
     functions *u8; unique i64; failed bool; errors i64; tokens *Tokenizer; chunk *LoxChunk;
+    editor_globals *u8; editor_pending *u8;
 }
 // Assignable expressions retain their binding or receiver until '=' is known.
 struct LoxExpr { code *u8; name *PNode; distance i64; object *u8; }
@@ -64,11 +65,42 @@ func lx_capture(p *LoxLower, chunk *LoxChunk, local *LoxLocal, site *PNode) void
     if i == LOX_BYTE_SLOTS { lx_fail(p, site, "Too many closure variables in function."); }
     else { vec_push(captures, local); }
 }
+func lx_editor_reference(use *PNode, target *PNode) void {
+    if use == target { return; }
+    reader_editor_reference(use.start, use.end, target.start, target.end);
+}
+
+func lx_editor_global(p *LoxLower, name *PNode) void {
+    if p.editor_globals == nil { return; }
+    map_set(p.editor_globals, name.text, name);
+    var uses *u8 = map_get(p.editor_pending, name.text);
+    if uses == nil { return; }
+    var i i64 = 0;
+    while i < vec_len(uses) {
+        lx_editor_reference(vec_get(uses, i), name);
+        i = i + 1;
+    }
+    map_set(p.editor_pending, name.text, nil);
+    vec_free(uses);
+}
+
+func lx_editor_global_use(p *LoxLower, name *PNode) void {
+    if p.editor_globals == nil { return; }
+    var target *PNode = map_get(p.editor_globals, name.text);
+    if target != nil { lx_editor_reference(name, target); }
+    else if p.function_kind != 0 {
+        // A closure may run after a later global declaration has executed.
+        var uses *u8 = map_get(p.editor_pending, name.text);
+        if uses == nil { uses = vec_new(4); map_set(p.editor_pending, name.text, uses); }
+        vec_push(uses, name);
+    }
+}
+
 func lx_declare(p *LoxLower, name *PNode) *LoxLocal {
     if p.depth == 0 { return nil; }
     var prior *LoxLocal = p.locals;
     while prior != nil && prior.depth == p.depth {
-        if streq(prior.name, name.text) {
+        if streq(prior.name.text, name.text) {
             lx_fail(p, name, "Already a variable with this name in this scope.");
             return nil;
         }
@@ -81,21 +113,23 @@ func lx_declare(p *LoxLower, name *PNode) *LoxLocal {
     p.chunk.locals = p.chunk.locals + 1;
     var local *LoxLocal = alloc(40);
     local.owner = p.chunk;
-    local.name = name.text; local.depth = p.depth;
+    local.name = name; local.depth = p.depth;
     local.initializing = false; local.next = p.locals; p.locals = local;
     return local;
 }
 func lx_distance(p *LoxLower, name *PNode) i64 {
     var local *LoxLocal = p.locals;
     while local != nil {
-        if streq(local.name, name.text) {
+        if streq(local.name.text, name.text) {
             if local.initializing { lx_fail(p, name, "Can't read local variable in its own initializer."); }
             lx_capture(p, p.chunk, local, name);
+            if p.editor_globals != nil && !lx_keyword(name.text) { lx_editor_reference(name, local.name); }
             return p.depth - local.depth;
         }
         local = local.next;
     }
     lx_constant(p, name);
+    lx_editor_global_use(p, name);
     return -1;
 }
 func lx_load(p *LoxLower, name *PNode) *u8 {
@@ -155,6 +189,7 @@ func lx_primary_code(p *LoxLower, node *PNode) *LoxExpr {
         var receiver *PNode = pnode_atom_span(PNODE_SYMBOL, "this", keyword.start, keyword.end);
         var name *PNode = pnode_require(node, "name");
         lx_constant(p, name); lx_bytes(p, 2);
+        reader_editor_token("property", name.start, name.end);
         return lx_value(ast_call4("lox_super", lx_load(p, keyword), lx_load(p, receiver),
                                  ast_string(name.text), lx_site(name)));
     }
@@ -176,6 +211,8 @@ func lx_postfix_code(p *LoxLower, node *PNode) *LoxExpr {
         if pnode_is(suffix, "get") {
             value = lx_value(nil);
             value.name = pnode_require(suffix, "name");
+            var name *PNode = value.name;
+            reader_editor_token("property", name.start, name.end);
             value.object = receiver;
             lx_constant(p, value.name); lx_bytes(p, 2);
             method = true;
@@ -280,6 +317,7 @@ func lx_expr(p *LoxLower, node *PNode) *u8 {
 func lx_parameter(p *LoxLower, body *u8, name *PNode, index i64) void {
     if index == 255 { lx_fail(p, name, "Can't have more than 255 parameters."); return; }
     lx_declare(p, name);
+    reader_editor_token("parameter", name.start, name.end);
     ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text),
                                           ast_call1("lox_argument", ast_int(index)))));
 }
@@ -320,9 +358,11 @@ func lx_function(p *LoxLower, node *PNode, kind i64) *u8 {
 }
 func lx_class_code(p *LoxLower, node *PNode, body *u8) void {
     var name *PNode = pnode_require(node, "name");
+    reader_editor_symbol("class", node.start, node.end, name.start, name.end);
+    reader_editor_token("type", name.start, name.end);
     lx_constant(p, name); lx_bytes(p, 2);
     lx_declare(p, name);
-    if p.depth == 0 { lx_bytes(p, 2); }
+    if p.depth == 0 { lx_bytes(p, 2); lx_editor_global(p, name); }
     var previous i64 = p.class_kind;
     var base *PNode = pnode_get(node, "base");
     var superclass *u8 = ast_int(0);
@@ -352,6 +392,8 @@ func lx_class_code(p *LoxLower, node *PNode, body *u8) void {
         var method *PNode = vec_get(methods, i);
         var method_name *PNode = pnode_require(method, "name");
         lx_constant(p, method_name);
+        reader_editor_symbol("method", method.start, method.end, method_name.start, method_name.end);
+        reader_editor_token("function", method_name.start, method_name.end);
         var kind i64 = 2;
         if streq(method_name.text, "init") { kind = 3; }
         ast_push(body, ast_expr_stmt(ast_call2("lox_method", ast_ident(class_id), lx_function(p, method, kind))));
@@ -444,14 +486,17 @@ func lx_stmt(p *LoxLower, node *PNode, body *u8) void {
         var init *PNode = pnode_get(node, "init");
         if init != nil { value = lx_expr(p, pnode_require(init, "value")); }
         else { lx_bytes(p, 1); }
-        if p.depth == 0 { lx_bytes(p, 2); }
+        // A global initializer can still read a previous binding of this name.
+        if p.depth == 0 { lx_bytes(p, 2); lx_editor_global(p, name); }
         if local != nil { local.initializing = false; }
+        reader_editor_symbol("variable", node.start, node.end, name.start, name.end);
         ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text), value)));
     } else if pnode_is(node, "function_decl") {
         var signature *PNode = pnode_require(node, "signature");
         var name *PNode = pnode_require(signature, "name");
-        if p.depth == 0 { lx_constant(p, name); lx_bytes(p, 2); }
+        if p.depth == 0 { lx_constant(p, name); lx_bytes(p, 2); lx_editor_global(p, name); }
         lx_declare(p, name);
+        reader_editor_symbol("function", node.start, node.end, name.start, name.end);
         ast_push(body, ast_expr_stmt(ast_call2("lox_define", ast_string(name.text), lx_function(p, signature, 1))));
     } else if pnode_is(node, "class_decl") {
         lx_class_code(p, node, body);
@@ -503,10 +548,13 @@ func lx_stmt(p *LoxLower, node *PNode, body *u8) void {
     }
 }
 func lx_program(tree *PNode, tokens *Tokenizer) *u8 {
-    var p *LoxLower = alloc(80);
+    var state LoxLower;
+    var p *LoxLower = &state;
     p.tokens = tokens; p.chunk = lx_chunk(nil, 1);
     p.text = tokens.input; p.locals = nil; p.depth = 0; p.function_kind = 0;
     p.class_kind = 0; p.functions = ast_vec(); p.unique = 0; p.failed = false; p.errors = 0;
+    p.editor_globals = nil; p.editor_pending = nil;
+    if reader_editor_active() { p.editor_globals = map_new(); p.editor_pending = map_new(); }
     var body *u8 = ast_vec();
     var params *u8 = ast_vec();
     ast_push(params, ast_param("argc", ast_type_i64()));
