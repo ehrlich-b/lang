@@ -67,8 +67,9 @@ def main():
         for path in sorted((source / folder).rglob('*.lang')):
             files[str(path.relative_to(source))] = (path.read_bytes(), 0o644)
     files['std/lsp.py'] = ((source / 'std/lsp.py').read_bytes(), 0o644)
-    # The compiler's scaffolding is embedded in libexec/lang. Ship the Tariff
-    # example too so the entire first journey needs no source checkout.
+    for path in sorted((source / 'std/project').glob('*.in')):
+        files[str(path.relative_to(source))] = (path.read_bytes(), 0o644)
+    # Ship the Tariff example so the entire first journey needs no checkout.
     for path in sorted((source / 'examples/dsl-compare').rglob('*')):
         if path.is_file() and '__pycache__' not in path.parts:
             files[str(path.relative_to(source))] = (path.read_bytes(), 0o644)

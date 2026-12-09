@@ -100,11 +100,12 @@ class Check:
         self.write('sdk-package.json', archive=str(saved), sha256=sha(saved),
                    byte_identical=True, receipt_directory=str(target))
 
-    def extract(self):
-        package = json.loads((self.evidence / 'sdk-package.json').read_text())
-        assert package['head'] == self.head
-        archive = Path(package['archive'])
-        assert sha(archive) == package['sha256']
+    def extract(self, archive=None):
+        if archive is None:
+            package = json.loads((self.evidence / 'sdk-package.json').read_text())
+            assert package['head'] == self.head
+            archive = Path(package['archive'])
+            assert sha(archive) == package['sha256']
         self.call(['/usr/bin/tar', '-xJf', archive, '-C', self.work])
         sdk, = self.work.glob('lang-*-x86_64-linux')
         with tarfile.open(archive) as tar:
@@ -116,6 +117,34 @@ class Check:
             assert (sdk / p).stat().st_size == meta['bytes']
         self.env['PATH'] = str(sdk / 'bin') + ':' + self.env['PATH']
         return sdk
+
+    def scaffold(self, archive):
+        sdk = self.extract(archive)
+        consumer = self.work / 'consumer'
+        consumer.mkdir()
+        probe = self.call([sys.executable, '-c', 'import sys; open(sys.argv[1]).close()',
+                           ROOT / 'src/project_scaffold.lang'],
+                          cwd=consumer, expected=1, isolated=True)
+        assert b'PermissionError' in probe.stderr
+        assert 'LANG_ROOT' not in self.env
+        launcher = sdk / 'bin/lang'
+        create = [launcher, 'new', 'language', 'parcel']
+        self.call(create, cwd=consumer, isolated=True)
+        project = consumer / 'parcel'
+        expected = {'reader.lang', 'runtime.lang', 'project.lang-project', 'policy.parcel',
+                    'syntax.parcel', 'semantic.parcel', 'tests.json', 'cases.json', 'check.py', 'README.md'}
+        assert {path.name for path in project.iterdir()} == expected
+        original = {name: sha(project / name) for name in sorted(expected)}
+        self.call([launcher, 'project', 'check', 'parcel/project.lang-project'],
+                  cwd=consumer, isolated=True)
+        before_retry = {name: sha(project / name) for name in original}
+        assert before_retry == original, 'project check modified the scaffold'
+        refusal = self.call(create, cwd=consumer, expected=1, isolated=True)
+        assert b'destination may exist' in refusal.stderr
+        after_retry = {name: sha(project / name) for name in original}
+        assert after_retry == before_retry, 'repeat creation modified the scaffold'
+        self.write('scaffold.txt', status='PASS', archive_sha256=sha(archive), lang_root_unset=True,
+                   generated_sha256=original, after_retry_sha256=after_retry)
 
     def missing(self):
         sdk = self.extract()
@@ -189,11 +218,19 @@ class Check:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=('package', 'missing', 'compare', 'policy', 'docs'))
+    parser.add_argument('case', choices=('package', 'missing', 'scaffold', 'compare', 'policy', 'docs'))
+    parser.add_argument('--archive', type=Path, help='SDK archive for the scaffold case')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--tools', type=Path, required=True)
     args = parser.parse_args()
+    if args.case == 'scaffold':
+        if args.archive is None:
+            parser.error('scaffold requires --archive')
+        Check(args).scaffold(args.archive.resolve())
+        return
+    if args.archive is not None:
+        parser.error('--archive is only used by scaffold')
     check = Check(args)
     getattr(check, args.case)()
 
