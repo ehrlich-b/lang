@@ -176,6 +176,89 @@ class Check:
         assert not (consumer / 'tinyc').exists()
         self.write('sdk-missing-tools.json', status='PASS')
 
+    def project(self, baseline):
+        # Keep build snapshots outside the directory allowed to consumer commands.
+        builds = Path(tempfile.mkdtemp(prefix='sdk-project-builds-', dir=self.scratch))
+        revisions = []
+        if baseline:
+            source = builds / 'baseline'
+            self.call(['git', 'clone', '--quiet', ROOT, source])
+            self.call(['git', 'checkout', '--quiet', '--detach', baseline], cwd=source)
+            revisions.append(('base', source, git('rev-parse', baseline), False))
+        revisions.append(('candidate', ROOT, self.head, True))
+
+        def author_project(label):
+            directory = self.work / label
+            shutil.copytree(ROOT / 'example/shipping', directory / 'example/shipping')
+            for name in ('home', 'tmp'):
+                (directory / name).mkdir()
+            env = dict(PATH=self.env['PATH'], HOME=str(directory / 'home'),
+                       TMPDIR=str(directory / 'tmp'), LC_ALL='C')
+            return directory, env
+
+        archives = []
+        for label, source, commit, has_runner in revisions:
+            out = builds / label / 'package'
+            self.call([sys.executable, source / 'scripts/package_sdk.py', '--output', out], cwd=source)
+            archive, = out.glob('*.tar.xz')
+            receipt, = out.glob('*.receipt.json')
+            metadata = json.loads(receipt.read_text())
+            assert metadata['commit'] == commit
+            checksum = sha(archive)
+            assert metadata['archive']['sha256'] == checksum
+            with tarfile.open(archive) as tar:
+                members = [name for name in tar.getnames() if name.endswith('/std/project_tests.py')]
+            saved = self.evidence / 'sdk-project-artifacts' / label
+            saved.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive, saved / archive.name)
+            shutil.copyfile(receipt, saved / receipt.name)
+            record = dict(label=label, commit=commit, archive=str(saved / archive.name),
+                          sha256=checksum, helper_members=members)
+            archives.append(record)
+            print(json.dumps(record), flush=True)
+            directory, env = author_project(label)
+            self.call(['tar', '-xJf', archive, '-C', directory])
+            sdk = directory / archive.name.removesuffix('.tar.xz')
+            helper = sdk / 'std/project_tests.py'
+            assert bool(members) == helper.is_file() == has_runner, record
+            if has_runner:
+                assert sha(helper) == metadata['files']['std/project_tests.py']['sha256']
+            for checkout in {ROOT, source}:
+                denied = self.call(['python3', '-c', 'import sys; open(sys.argv[1]).read()',
+                                    checkout / 'README.md'], cwd=directory, env=env,
+                                   isolated=True, expected=1)
+                assert b'PermissionError' in denied.stderr
+            command = [sdk / 'bin/lang', 'test', '--project', 'example/shipping/project.lang-project']
+            result = self.call(command, cwd=directory, env=env, isolated=True,
+                               expected=0 if has_runner else 2)
+            if has_runner:
+                assert {line for line in result.stdout.splitlines() if line.startswith(b'PASS ')} == {
+                    b'PASS policy', b'PASS reordered', b'PASS syntax', b'PASS semantic'}
+            else:
+                assert b"can't open file" in result.stderr and b'/std/project_tests.py' in result.stderr
+
+        (self.evidence / 'installed-tests.txt').write_text(
+            json.dumps(dict(archives=archives, commands=self.rows), indent=2) + '\n')
+
+        start = len(self.rows)
+        directory, env = author_project('changed-expectation')
+        fixtures = directory / 'example/shipping/tests.json'
+        original = fixtures.read_bytes()
+        suite = json.loads(original)
+        policy = next(fixture for fixture in suite['fixtures'] if fixture['name'] == 'policy')
+        policy['runs'][0]['stdout'] += 'unexpected\n'
+        command += ['--fixture', 'policy']
+        try:
+            fixtures.write_text(json.dumps(suite))
+            failed = self.call(command, cwd=directory, env=env, isolated=True, expected=1)
+            assert b'FAIL policy:' in failed.stderr and b'unexpected' in failed.stderr
+        finally:
+            fixtures.write_bytes(original)
+        passed = self.call(command, cwd=directory, env=env, isolated=True)
+        assert b'PASS policy' in passed.stdout.splitlines()
+        (self.evidence / 'changed-expectation.txt').write_text(
+            json.dumps(self.rows[start:], indent=2) + '\n')
+
 
     def compare(self):
         sdk = self.extract()
@@ -218,12 +301,15 @@ class Check:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=('package', 'missing', 'scaffold', 'compare', 'policy', 'docs'))
+    parser.add_argument('case', choices=('package', 'missing', 'scaffold', 'project', 'compare', 'policy', 'docs'))
     parser.add_argument('--archive', type=Path, help='SDK archive for the scaffold case')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--tools', type=Path, required=True)
+    parser.add_argument('--baseline', help='compare the project check with a commit missing the fixture runner')
     args = parser.parse_args()
+    if args.baseline and args.case != 'project':
+        parser.error('--baseline is only supported by the project check')
     if args.case == 'scaffold':
         if args.archive is None:
             parser.error('scaffold requires --archive')
@@ -232,7 +318,10 @@ def main():
     if args.archive is not None:
         parser.error('--archive is only used by scaffold')
     check = Check(args)
-    getattr(check, args.case)()
+    if args.case == 'project':
+        check.project(args.baseline)
+    else:
+        getattr(check, args.case)()
 
 
 if __name__ == '__main__':

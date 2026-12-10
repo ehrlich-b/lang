@@ -16,6 +16,9 @@ def isolate(writable, readonly):
     if abi < 1:
         raise OSError('SDK isolation requires Linux Landlock ABI 1 or newer')
     rights = (1 << 13) - 1  # ABI 1 filesystem rights, through MAKE_SYM
+    if abi >= 2:
+        # Native builds publish by renaming an artifact out of a staging directory.
+        rights |= 1 << 13  # REFER, granted only within writable trees
     handled = ctypes.c_uint64(rights)
     ruleset = libc.syscall(444, ctypes.byref(handled), 8, 0)
     if ruleset < 0:

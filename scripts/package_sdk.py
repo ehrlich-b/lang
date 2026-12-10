@@ -66,7 +66,8 @@ def main():
     for folder in ('std', 'src'):
         for path in sorted((source / folder).rglob('*.lang')):
             files[str(path.relative_to(source))] = (path.read_bytes(), 0o644)
-    files['std/lsp.py'] = ((source / 'std/lsp.py').read_bytes(), 0o644)
+    for helper in ('std/lsp.py', 'std/project_tests.py'):
+        files[helper] = ((source / helper).read_bytes(), 0o644)
     for path in sorted((source / 'std/project').glob('*.in')):
         files[str(path.relative_to(source))] = (path.read_bytes(), 0o644)
     # Ship the Tariff example so the entire first journey needs no checkout.

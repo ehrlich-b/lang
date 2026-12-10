@@ -26,7 +26,7 @@ func cmd_project_tests(argc i64, argv **u8) i64 {
     var python *u8 = find_in_path("python3");
     var script *u8 = resource_path("std/project_tests.py");
     if python == nil || script == nil {
-        eprintln("Error: project tests require Python 3 and a Lang source installation"); return 1;
+        eprintln("Error: project tests require Python 3 on PATH and the Lang fixture runner"); return 1;
     }
     var arguments *u8 = vec_new(32);
     vec_push(arguments, python); vec_push(arguments, script);

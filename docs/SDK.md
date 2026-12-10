@@ -27,9 +27,9 @@ upload, tag or publish anything.
 ## First language from the archive
 
 Users need Linux x86-64 with glibc, `/bin/sh`, Clang, and the system C development
-toolchain. Unpacking needs an XZ-capable tar. No Python, make, Git, bootstrap seed
-or Lang checkout is needed to use the SDK. This is a native build for the producer's
-glibc/toolchain baseline, not a portable static binary: inspect `ldd libexec/lang`
+toolchain. Unpacking needs an XZ-capable tar. Building and running programs with
+the SDK requires no Python, make, Git, bootstrap seed or Lang checkout. This is a
+native build for the producer's glibc/toolchain baseline. Inspect `ldd libexec/lang`
 on the extracted SDK and use an equal or newer glibc (the recorded build uses
 Debian glibc 2.41). On Debian/Ubuntu, provision `clang build-essential xz-utils`
 with your administrator before starting. Clang 19.1.7 and 23.1.5 are exercised;
@@ -71,6 +71,19 @@ archive building and extraction as tool provisioning, just like parser installs.
 The [comparison](compare-yacc-antlr.md) retains the source-build arm alongside it.
 
 ## Archive-only verification
+
+`lang test --project project.lang-project` needs `python3` on PATH, in addition
+to Clang and the system C toolchain. The SDK includes the fixture runner. Run the
+command from your project directory to check the fixtures in `tests.json`. Use
+`--fixture NAME` to run a single named fixture.
+
+`scripts/check_sdk.py project --tools /usr --scratch ../sdk-work --evidence ../sdk-evidence`
+packages the committed SDK and runs the shipping project's fixtures from a fresh
+directory with the source checkout inaccessible. The check uses Landlock ABI 2
+or newer so native builds can publish executables within that directory. It also
+checks that a changed stdout expectation fails by name and passes after
+restoration. Use `--baseline COMMIT` to compare against a revision that lacks the
+fixture runner.
 
 `scripts/check_sdk.py package` checks two independent builds for identical bytes
 and records both receipts. For the archive journey, copy only the SDK archive
