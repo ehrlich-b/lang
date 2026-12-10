@@ -300,6 +300,10 @@ class Check:
 
 
 def main():
+    # The verification assertions must remain active in every case.
+    if sys.flags.optimize:
+        sys.exit('check_sdk.py requires Python without optimization; unset PYTHONOPTIMIZE and omit -O.')
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case', choices=('package', 'missing', 'scaffold', 'project', 'compare', 'policy', 'docs'))
     parser.add_argument('--archive', type=Path, help='SDK archive for the scaffold case')
