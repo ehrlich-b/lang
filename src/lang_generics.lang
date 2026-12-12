@@ -50,8 +50,9 @@ func parse_generic_begin(inherited *u8, load_include fn(*u8) *u8) *LangGenerics 
     var source *LangGenericSource = parse_generic_index(load_include != nil);
     if source.templates == nil && source.includes == nil { return nil; }
 
-    phase_charge(72);
-    var state *LangGenerics = alloc(72);
+    var bytes i64 = 80;
+    phase_charge(bytes);
+    var state *LangGenerics = alloc(bytes);
     state.source = source;
     state.sources = nil;
     state.load_include = load_include;
