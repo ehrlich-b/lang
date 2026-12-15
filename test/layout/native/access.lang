@@ -1,0 +1,24 @@
+struct Bytes { a u8; b u8; }
+struct Pair { a i64; b i64; }
+
+extern func layout_run() i64;
+extern func layout_addresses(first i64, b i64, second i64, a i64, step i64) void;
+extern func layout_snapshot(b i64, a i64) void;
+
+func probe_bytes(p *Bytes) void {
+    layout_addresses(&p[0], &p[0].b, &p[1], &p[1].a, p + 1);
+    p[1].a = 17;
+    layout_snapshot(p[0].b, p[1].a);
+    p[0].b = 42;
+    layout_snapshot(p[0].b, p[1].a);
+}
+
+func probe_pair(p *Pair) void {
+    layout_addresses(&p[0], &p[0].b, &p[1], &p[1].a, p + 1);
+    p[1].a = 17;
+    layout_snapshot(p[0].b, p[1].a);
+    p[0].b = 42;
+    layout_snapshot(p[0].b, p[1].a);
+}
+
+func main() i64 { return layout_run(); }

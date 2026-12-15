@@ -1,0 +1,47 @@
+{
+  "legacy": {
+    "overlap_exit": 1,
+    "Bytes": {
+      "offsets": [0, 8, 8, 8, 8],
+      "alias": 1,
+      "00": [
+        ["17,17", "0000000000000000110000000000000000000000000000000000000000000000"],
+        ["42,42", "00000000000000002a0000000000000000000000000000000000000000000000"]
+      ],
+      "cc": [
+        ["17,17", "cccccccccccccccc1100000000000000cccccccccccccccccccccccccccccccc"],
+        ["42,42", "cccccccccccccccc2a00000000000000cccccccccccccccccccccccccccccccc"]
+      ]
+    }
+  },
+  "word-slot": {
+    "overlap_exit": 42,
+    "Bytes": {
+      "offsets": [0, 8, 16, 16, 16],
+      "alias": 0,
+      "00": [
+        ["0,17", "0000000000000000000000000000000011000000000000000000000000000000"],
+        ["42,17", "00000000000000002a0000000000000011000000000000000000000000000000"]
+      ],
+      "cc": [
+        ["204,17", "cccccccccccccccccccccccccccccccc11cccccccccccccccccccccccccccccc"],
+        ["42,17", "cccccccccccccccc2acccccccccccccc11cccccccccccccccccccccccccccccc"]
+      ]
+    }
+  },
+  "Pair": {
+    "offsets": [0, 8, 16, 16, 16],
+    "alias": 0,
+    "00": [
+      ["0,17", "0000000000000000000000000000000011000000000000000000000000000000"],
+      ["42,17", "00000000000000002a0000000000000011000000000000000000000000000000"]
+    ],
+    "cc": [
+      ["14757395258967641292,17", "cccccccccccccccccccccccccccccccc1100000000000000cccccccccccccccc"],
+      ["42,17", "cccccccccccccccc2a000000000000001100000000000000cccccccccccccccc"]
+    ]
+  },
+  "guard": "a5a5a5a5a5a5a5a5,5a5a5a5a5a5a5a5a",
+  "copy": "0102030405060708090a0b0c0d0e0f10",
+  "natural": ["Bytes 2/1/0,1", "Pair 16/8/0,8"]
+}

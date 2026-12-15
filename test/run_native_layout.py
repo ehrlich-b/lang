@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Compare native LLVM stores with literal legacy and word-slot traces."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = Path("test/layout/native")
+MODELS = ("legacy", "word-slot")
+
+
+class Result(NamedTuple):
+    termination: str
+    stdout: bytes
+    stderr: bytes
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def run_case(out, name, command, env, *, build=False):
+    args = list(map(str, command))
+    timeout = 120 if build else 10
+    try:
+        p = subprocess.run(args, env=env, capture_output=True, timeout=timeout)
+        code = p.returncode
+        status = f"exit {code}" if code >= 0 else f"signal {-code}"
+        result = Result(status, p.stdout, p.stderr)
+    except subprocess.TimeoutExpired as error:
+        result = Result("timeout", error.stdout or b"", error.stderr or b"")
+    except OSError as error:
+        result = Result("launch error", b"", str(error).encode())
+    (out / f"{name}.stdout").write_bytes(result.stdout)
+    (out / f"{name}.stderr").write_bytes(result.stderr)
+    save(out / f"{name}.json", dict(command=args, cwd=str(ROOT), timeout=timeout,
+                                    termination=result.termination,
+                                    environment={k: env[k] for k in (
+                                        "LANGOS", "LANGBE", "LANG_LAYOUT_PROFILE",
+                                        "LANG_CACHE", "NATIVE_LAYOUT_CONTROL") if k in env}))
+    if build and result.termination != "exit 0":
+        raise RuntimeError(f"{name}: {result.termination}, see {out}/{name}.stderr")
+    return result
+
+
+def emit(out, compiler, name, env):
+    ir = out / f"{name}.ll"
+    source = FIXTURES / f"{name}.lang"
+    run_case(out, f"emit-{name}", [compiler, source, "-o", ir],
+             dict(env, LANG_CACHE=str(out / f"cache-{name}")), build=True)
+    # Keep the full IR and an index of the address and memory instructions.
+    lines = []
+    probe = False
+    for line in ir.read_text().splitlines():
+        if line.startswith("define "):
+            probe = "@probe_" in line or "@main(" in line
+        if probe and any(op in line for op in ("define ", "getelementptr ", "add i",
+                                               "load i", "store i")):
+            lines.append(line)
+        if line == "}":
+            probe = False
+    (out / f"{name}-operations.txt").write_text("\n".join(lines) + "\n")
+    return ir
+
+
+def access_row(name, fill, case, guard):
+    offsets = ",".join(map(str, case["offsets"]))
+    row = f"{name} {fill} offsets={offsets} alias={case['alias']}"
+    for reads, image in case[fill]:
+        row += f" reads={reads} guard={guard} bytes={image}"
+    return row
+
+
+def expected_rows(spec):
+    expected = {"overlap": {}, "access": {}, "natural": {"C11": (0, spec["natural"])}}
+    for model in MODELS:
+        expected["overlap"][model] = (spec[model]["overlap_exit"], [])
+        rows = [access_row(name, fill, case, spec["guard"])
+                for name, case in (("Bytes", spec[model]["Bytes"]), ("Pair", spec["Pair"]))
+                for fill in ("00", "cc")]
+        expected["access"][model] = (0, rows)
+    return expected
+
+
+def compare(result, code, rows):
+    """Only exact stream equality passes. Tokenize mismatches for diagnostics."""
+    if result.termination != f"exit {code}":
+        return ["termination"]
+    if result.stderr:
+        return ["stderr"]
+    wanted = b"".join(row.encode() + b"\n" for row in rows)
+    if result.stdout == wanted:
+        return []
+    actual = result.stdout.split(b"\n")
+    if len(actual) != len(rows) + 1 or actual[-1]:
+        return ["rows"]
+    differences = []
+    for row, line in zip(rows, actual):
+        fields = row.encode().split(b" ")
+        values = line.split(b" ")
+        if len(fields) != len(values):
+            return ["fields"]
+        for field, value in zip(fields, values):
+            if field != value:
+                key = field.partition(b"=")[0].decode()
+                if key == "offsets":
+                    key = "stride"
+                if key not in differences:
+                    differences.append(key)
+    return differences or ["stdout"]
+
+
+def self_test(out, binary, env, spec):
+    rows = [access_row("Pair", "00", spec["Pair"], spec["guard"]), "copy=" + spec["copy"]]
+    clean = run_case(out, "control-clean", [binary], dict(env, NATIVE_LAYOUT_CONTROL="clean"))
+    results = {"clean": compare(clean, 0, rows)}
+    for fault in ("stride", "copy", "guard"):
+        actual = run_case(out, f"control-{fault}", [binary], dict(env, NATIVE_LAYOUT_CONTROL=fault))
+        results[fault] = compare(actual, 0, rows)
+    signaled = clean._replace(termination=f"signal {signal.SIGTERM.value}")
+    results["termination"] = compare(signaled, 0, rows)
+    save(out / "control-signal.json", dict(source="control-clean", termination=signaled.termination))
+    save(out / "controls.json", results)
+    # A short step also aliases the fields and changes both reads and snapshots.
+    wanted = {"clean": [], "stride": ["stride", "alias", "reads", "bytes"],
+              "copy": ["copy"], "guard": ["guard"], "termination": ["termination"]}
+    for name, issues in results.items():
+        ok = issues == wanted[name]
+        verdict = ("PASS" if name == "clean" else "detected") if ok else "FAIL"
+        print(out.name, "self-test", name, verdict)
+        if not ok:
+            raise RuntimeError(f"unexpected control result for {name}: {issues}")
+
+
+def check_modes(out, compiler, env, spec, expect, controls):
+    inputs = {"overlap": [emit(out, compiler, "overlap", env)],
+              "access": [emit(out, compiler, "access", env), FIXTURES / "observe.c"],
+              "natural": [FIXTURES / "natural.c"]}
+    expected = expected_rows(spec)
+    print("offsets: p[0], p[0].b, p[1], p[1].a, p+1   reads: b,next-a after each store")
+    passed = True
+    for mode in ("O0", "O2"):
+        directory = out / mode
+        directory.mkdir()
+        comparisons = {}
+        for name, sources in inputs.items():
+            binary = directory / name
+            flags = [] if name == "overlap" else ["-std=c11"]
+            run_case(directory, f"link-{name}", ["clang", "-" + mode, *flags, *sources, "-o", binary],
+                     env, build=True)
+            result = run_case(directory, name, [binary], env)
+            print(mode, name, result.termination)
+            for line in result.stdout.decode(errors="backslashreplace").splitlines():
+                print(mode, line)
+            comparisons[name] = {}
+            for model, (code, rows) in expected[name].items():
+                issues = compare(result, code, rows)
+                comparisons[name][model] = dict(exit=code, rows=rows, differences=issues)
+                if issues:
+                    print(mode, name, model, "VIOLATION", ",".join(issues), f"(expected exit {code})")
+                else:
+                    print(mode, name, model, "MATCH")
+                if model in (expect, "C11") and issues:
+                    passed = False
+            if name == "access" and not comparisons[name]["legacy"]["differences"]:
+                print(mode, "Bytes violates word-slot layout: stride 8 vs 16,"
+                      " both stores write [8,16) including seven high bytes")
+        save(directory / "comparisons.json", comparisons)
+        if controls:
+            self_test(directory, directory / "access", env, spec)
+    return passed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "out/bootstrap_verify/kernel2")
+    parser.add_argument("--expect", choices=MODELS, required=True)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--output", type=Path, help="new evidence directory")
+    args = parser.parse_args()
+    compiler = args.compiler.resolve()
+    if args.output:
+        out = args.output.resolve()
+        out.mkdir(parents=True)
+    else:
+        out = Path(tempfile.mkdtemp(prefix="native-layout-"))
+        print(f"Evidence: {out}", file=sys.stderr)
+    os.chdir(ROOT)
+    env = dict(os.environ, LANGBE="llvm", LANGOS="macos" if sys.platform == "darwin" else "linux",
+               LANG_LAYOUT_PROFILE="bootstrap-internal-v1")
+    env.pop("NATIVE_LAYOUT_CONTROL", None)
+    version = run_case(out, "clang", ["clang", "--version"], env, build=True)
+    sources = out / "sources"
+    sources.mkdir()
+    files = [Path("test/run_native_layout.py"), *sorted(FIXTURES.glob("*.*"))]
+    for path in files:
+        shutil.copyfile(path, sources / path.name)
+    save(out / "host.json", dict(host=platform.platform(), python=sys.version,
+                                 clang=version.stdout.decode(), compiler=str(compiler),
+                                 sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                                         for p in [compiler, *files]}))
+    spec = json.loads((sources / "expected.json").read_text())
+    ok = check_modes(out, compiler, env, spec, args.expect, args.self_test)
+    print(f"{args.expect} trace: {'MATCH' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"native layout: {error}")
