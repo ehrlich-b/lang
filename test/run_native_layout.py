@@ -19,6 +19,17 @@ FIXTURES = Path("test/layout/native")
 MODELS = ("legacy", "word-slot")
 
 
+READERS = {
+    "LoxRecovery": "lox/syntax.lang",
+    "GoExpr": "go/reader.lang",
+    "ZigBinding": "zig/reader.lang",
+    "MdHtml": "commonmark/blocks.lang",
+    "MdLine": "commonmark/lex.lang",
+    "MdInline": "commonmark/inline.lang",
+    "MdBracket": "commonmark/inline.lang",
+}
+
+
 class Result(NamedTuple):
     termination: str
     stdout: bytes
@@ -57,7 +68,7 @@ def emit(out, compiler, name, env):
     ir = out / f"{name}.ll"
     sources = [FIXTURES / f"{name}.lang"]
     if name == "access":
-        sources.append(FIXTURES / "values.lang")
+        sources.extend([FIXTURES / "values.lang", FIXTURES / "readers.lang"])
     run_case(out, f"emit-{name}", [compiler, *sources, "-o", ir],
              dict(env, LANG_CACHE=str(out / f"cache-{name}")), build=True)
     # Keep the full IR and an index of the address and memory instructions.
@@ -178,7 +189,7 @@ def image(guard, data):
 def copy_row(name, guard, size, copied):
     source = bytes(range(1, size + 1))
     dest = source[:copied] + b"\xcc" * (size - copied)
-    return (f"{name}.copy cc source" + image(guard, source)
+    return (f"{name}.copy cc copied={copied}/{size} source" + image(guard, source)
             + " destination" + image(guard, dest))
 
 
@@ -203,6 +214,44 @@ def value_rows(spec, model):
     yield "Bytes.local" + (caller if model == "word-slot" else " disabled")
 
 
+def fields(path, name):
+    # Preserve token boundaries (e.g. "foo bar" versus "foob ar").
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', path.read_text(), flags=re.S)
+    matches = re.findall(rf"\bstruct\s+{name}\s*\{{([^{{}}]*)\}}", text)
+    if len(matches) != 1:
+        raise RuntimeError(f"{path}: expected one declaration of {name}")
+    return re.findall(r"\w+|[^\s\w]", matches[0])
+
+
+def check_readers():
+    for name, path in READERS.items():
+        source = Path("example") / path
+        if fields(FIXTURES / "readers.lang", name) != fields(source, name):
+            raise RuntimeError(f"{name}: fields differ from {source}")
+        print(name, "declaration MATCH", source)
+
+
+def reader_rows(spec, model):
+    guard = spec["guard"]
+    for name in READERS:
+        case = spec[model]["readers"][name]
+        offsets = case["offsets"]
+        size = offsets[-1] + 8
+        row = name + " 00" + "".join(f" offset={n}" for n in offsets)
+        a, b = case["flags"]
+        data = bytearray(2 * size)
+        for x, y in ((1, 0), (1, 1), (0, 1)):
+            data[a], data[b] = x, y
+            row += f" reads={x},{y}" + image(guard, data)
+        data = bytearray(2 * size)
+        stride = case["stride"]
+        row += f" stride={stride} intact=1" + image(guard, data)
+        data[offsets[-1]] = case["last"]
+        row += f" stride={stride} intact={case['intact']}" + image(guard, data)
+        yield row
+        yield copy_row(name, guard, size, case["copied"])
+
+
 def expected_rows(spec):
     expected = {"overlap": {}, "access": {}, "natural": {"C11": (0, spec["natural"])}}
     for model in MODELS:
@@ -211,6 +260,7 @@ def expected_rows(spec):
                 for name, case in (("Bytes", spec[model]["Bytes"]), ("Pair", spec["Pair"]))
                 for fill in ("00", "cc")]
         rows.extend(value_rows(spec, model))
+        rows.extend(reader_rows(spec, model))
         expected["access"][model] = (0, rows)
     return expected
 
@@ -267,6 +317,7 @@ def self_test(out, binary, env, spec):
 
 
 def check_modes(out, compiler, env, spec, expect, controls):
+    check_readers()
     inputs = {"overlap": [emit(out, compiler, "overlap", env)],
               "access": [emit(out, compiler, "access", env), FIXTURES / "observe.c"],
               "natural": [FIXTURES / "natural.c"]}
@@ -345,10 +396,14 @@ def main():
     files = [Path("test/run_native_layout.py"), *sorted(FIXTURES.glob("*.*"))]
     for path in files:
         shutil.copyfile(path, sources / path.name)
+    examples = {Path("example") / path for path in READERS.values()}
+    for path in sorted(examples):
+        (sources / path.parent).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, sources / path)
     save(out / "host.json", dict(host=platform.platform(), python=sys.version,
                                  clang=version.stdout.decode(), compiler=str(compiler),
                                  sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest()
-                                         for p in [compiler, *files]}))
+                                         for p in [compiler, *files, *sorted(examples)]}))
     spec = json.loads((sources / "expected.json").read_text())
     ok = check_modes(out, compiler, env, spec, args.expect, args.self_test)
     print(f"{args.expect} trace: {'MATCH' if ok else 'FAIL'}")

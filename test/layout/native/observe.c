@@ -6,7 +6,7 @@
 extern void probe_bytes(uintptr_t);
 extern void probe_pair(uintptr_t);
 
-enum { GUARD = 8, CAPACITY = 64 };
+enum { GUARD = 8, CAPACITY = 144 };
 static _Alignas(8) unsigned char storage[GUARD + CAPACITY + GUARD];
 static unsigned char *const base = storage + GUARD;
 
@@ -85,7 +85,9 @@ static void copy(const char *name, size_t size, void (*probe)(uintptr_t, uintptr
     memcpy(source, storage, size + 2 * GUARD);
     pattern(source + GUARD);
     probe((uintptr_t)base, (uintptr_t)(source + GUARD));
-    printf(" source");
+    size_t prefix = 0;
+    while (prefix < size && base[prefix] == (unsigned char)(prefix + 1)) ++prefix;
+    printf(" copied=%zu/%zu source", prefix, size);
     snapshot(source);
     printf(" destination");
     snapshot(storage);
@@ -133,6 +135,46 @@ static void values(void) {
 #endif
 }
 
+// Compare the live pointer as bytes. Only normalize an exact match in the
+// snapshot, leaving the actual pointer and any overwrite untouched.
+static uint64_t live;
+
+void layout_pointer(uintptr_t address) {
+    uintptr_t next = address - (uintptr_t)base;
+    uintptr_t expected = (uintptr_t)&live;
+    if (next > payload - sizeof expected) abort();
+    int intact = memcmp(base + next, &expected, sizeof expected) == 0;
+    unsigned char image[sizeof storage];
+    memcpy(image, storage, payload + 2 * GUARD);
+    if (intact) memset(image + GUARD + next, 0, sizeof expected);
+    printf(" stride=%" PRIuPTR " intact=%d", next, intact);
+    snapshot(image);
+}
+
+void layout_reset(void) {
+    memset(base, 0, payload);
+}
+
+// Sizes are handwritten single-record reservations, independent of C layout.
+#define READER(name, size) do { \
+    extern void probe_##name(uintptr_t, uintptr_t); \
+    extern void probe_copy_##name(uintptr_t, uintptr_t); \
+    reset(#name, 0, 2 * (size)); \
+    probe_##name((uintptr_t)base, (uintptr_t)&live); \
+    putchar('\n'); \
+    copy(#name ".copy", size, probe_copy_##name); \
+} while (0)
+
+static void readers(void) {
+    READER(LoxRecovery, 32);
+    READER(GoExpr, 64);
+    READER(ZigBinding, 56);
+    READER(MdHtml, 24);
+    READER(MdLine, 56);
+    READER(MdInline, 72);
+    READER(MdBracket, 40);
+}
+
 // Isolated C replay of the zero-filled Pair row, then a disjoint copy.
 // Each invocation changes at most one operation.
 static int control(const char *fault) {
@@ -168,5 +210,6 @@ int64_t layout_run(void) {
         }
     }
     values();
+    readers();
     return 0;
 }
