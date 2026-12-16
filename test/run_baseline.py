@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproduce the current compiler baseline on this native host, without publishing."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -13,6 +14,42 @@ import sys
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent.parent
+C_READER = 'SKIP C reader fixtures (requires Linux x86-64)'
+
+
+def check_skips(text, profile, *, combined=False, ledger=None):
+    """Check a standalone suite or the LLVM and C reader portions of verify."""
+    inventory = json.loads((ROOT / 'test/baseline_skips.json').read_text())
+    if ledger is None:
+        ledger = {}
+    errors = []
+
+    def compare(suite, lines, expected):
+        actual = sorted(line for line in lines if line.startswith('SKIP '))
+        expected = sorted(expected)
+        ledger[suite] = {'expected': expected, 'actual': actual}
+        if actual != expected:
+            missing = Counter(expected) - Counter(actual)
+            extra = Counter(actual) - Counter(expected)
+            errors.extend(f'{suite}: missing {line}' for line in missing.elements())
+            errors.extend(f'{suite}: unexpected {line}' for line in extra.elements())
+
+    lines = text.splitlines()
+    if profile == 'llvm-wasm32':
+        compare(profile, lines, inventory[profile])
+    else:
+        try:
+            boundary = lines.index('All tests passed!')
+        except ValueError:
+            raise RuntimeError(f'{profile}: missing All tests passed!') from None
+        compare(profile, lines[:boundary], inventory[profile])
+        if combined:
+            compare('c-reader', lines[boundary + 1:], [C_READER] if profile == 'llvm-macos' else [])
+        else:
+            compare('after LLVM', lines[boundary + 1:], [])
+    if errors:
+        raise RuntimeError('\n'.join(errors))
+    return ledger
 
 
 def main():
@@ -24,7 +61,9 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     # Avoid inherited cross-target/compiler selections silently changing the proof.
     env = dict(os.environ)
-    for key in ('LANGBE', 'LANGOS', 'COMPILER', 'LANGLIBC', 'LANG_ROOT', 'LANG_CACHE', 'LANG_LAYOUT_PROFILE'):
+    for key in ('LANGBE', 'LANGOS', 'COMPILER', 'LANGLIBC', 'LANG_ROOT', 'LANG_CACHE', 'LANG_LAYOUT_PROFILE',
+                'VERIFY_CASE', 'MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS', 'MAKEOVERRIDES', 'MAKEFILES',
+                'MAKELEVEL', 'MAKE', 'BOOTSTRAP_LL', 'BOOTSTRAP_FROM'):
         env.pop(key, None)
     env.update(JOBS='2', LANG_VERIFY_FRESH='1', PUBLISH_BOOTSTRAP='0', COMPILER=str(ROOT / 'out/bootstrap_verify/kernel2'), TMPDIR=str(output / 'tmp'),
                EFFECTS_EVIDENCE_DIR=str(output / 'effects'), COMPILER_RECEIPT=str(ROOT / 'out/verify-receipt.json'))
@@ -66,10 +105,13 @@ def main():
             points = receipt['fixed_points']
             row['pass'] &= points['kernel2.ll'] == points['kernel3.ll'] and points['reader_ast1.ast'] == points['reader_ast2.ast']
         if skips is not None:
-            actual = sorted(re.findall(r'^SKIP .+$', text, re.M))
-            expected = json.loads(Path('test/baseline_skips.json').read_text())[skips]
-            row.update(skips=actual, expected_skips=expected)
-            row['pass'] &= actual == expected
+            row['skips'] = {}
+            try:
+                check_skips(text, skips, combined=name == 'verify', ledger=row['skips'])
+            except RuntimeError as error:
+                row['error'] = str(error)
+                row['pass'] = False
+                print(error, file=sys.stderr)
         receipt['gates'].append(row)
         save()
         print(f'{"PASS" if row["pass"] else "FAIL"} {name}: {log}', flush=True)
@@ -78,6 +120,20 @@ def main():
     try:
         if (platform.system(), platform.machine()) not in [('Linux', 'x86_64'), ('Darwin', 'arm64')]:
             raise RuntimeError('supported native baseline hosts: Linux x86_64 and macOS arm64')
+        members = ('COMMIT', 'PROVENANCE', 'compiler_linux.ll', 'compiler_macos.ll', 'lang_reader/source.ast')
+        roots = Path('bootstrap/current')
+        if roots.is_symlink() or (roots / 'lang_reader').is_symlink():
+            raise RuntimeError('linked bootstrap directory')
+        unexpected = receipt['bootstrap_before'].keys() - {str(roots / name) for name in members}
+        if unexpected:
+            raise RuntimeError(f'unexpected bootstrap roots: {sorted(unexpected)}')
+        for member in members:
+            path = roots / member
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f'invalid bootstrap root: {path}')
+            committed = subprocess.check_output(['git', 'show', f'HEAD:{path}'])
+            if receipt['bootstrap_before'][str(path)] != hashlib.sha256(committed).hexdigest():
+                raise RuntimeError(f'bootstrap root differs from HEAD: {path}')
         tools = {'clang': ['--version'], 'lli': ['--version'], 'wasm-ld': ['--version'],
                  'node': ['--version'], 'make': ['--version'], 'python3': ['--version']}
         if platform.system() == 'Linux':
