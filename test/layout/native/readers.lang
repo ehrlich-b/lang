@@ -1,0 +1,249 @@
+// Pointer-only dependencies. No probe follows these pointers.
+struct Tokenizer { word i64; }
+struct ZigType { word i64; }
+struct ZigValue { word i64; }
+struct PNode { word i64; }
+struct MdShape { word i64; }
+
+extern func layout_pointer(address i64) void;
+extern func layout_reset() void;
+
+struct LoxRecovery {
+    tokens *Tokenizer;
+    panic bool;
+    previous_semi bool;
+    errors i64;
+}
+
+func probe_LoxRecovery(p *LoxRecovery, live *Tokenizer) void {
+    layout_offset(&p[0].tokens);
+    layout_offset(&p[0].panic);
+    layout_offset(&p[0].previous_semi);
+    layout_offset(&p[0].errors);
+    p[0].panic = true;
+    layout_snapshot(p[0].panic, p[0].previous_semi);
+    p[0].previous_semi = true;
+    layout_snapshot(p[0].panic, p[0].previous_semi);
+    p[0].panic = false;
+    layout_snapshot(p[0].panic, p[0].previous_semi);
+
+    layout_reset();
+    p[1].tokens = live;
+    layout_pointer(&p[1].tokens);
+    p[0].errors = 42;
+    layout_pointer(&p[1].tokens);
+}
+
+func probe_copy_LoxRecovery(dst *LoxRecovery, src *LoxRecovery) void {
+    dst[0] = src[0];
+}
+
+struct GoExpr {
+    value *u8;
+    slot *u8;
+    target *u8;
+    typ i64;
+    cast_type i64;
+    pkg *u8;
+    constant bool;
+    builtin_len bool;
+}
+
+func probe_GoExpr(p *GoExpr, live *u8) void {
+    layout_offset(&p[0].value);
+    layout_offset(&p[0].slot);
+    layout_offset(&p[0].target);
+    layout_offset(&p[0].typ);
+    layout_offset(&p[0].cast_type);
+    layout_offset(&p[0].pkg);
+    layout_offset(&p[0].constant);
+    layout_offset(&p[0].builtin_len);
+    p[0].constant = true;
+    layout_snapshot(p[0].constant, p[0].builtin_len);
+    p[0].builtin_len = true;
+    layout_snapshot(p[0].constant, p[0].builtin_len);
+    p[0].constant = false;
+    layout_snapshot(p[0].constant, p[0].builtin_len);
+
+    layout_reset();
+    p[1].value = live;
+    layout_pointer(&p[1].value);
+    p[0].builtin_len = true;
+    layout_pointer(&p[1].value);
+}
+
+func probe_copy_GoExpr(dst *GoExpr, src *GoExpr) void {
+    dst[0] = src[0];
+}
+
+struct ZigBinding {
+    ty *ZigType;
+    name *u8;
+    mutable bool;
+    constant *ZigValue;
+    source *PNode;
+    used bool;
+    changed bool;
+}
+
+func probe_ZigBinding(p *ZigBinding, live *ZigType) void {
+    layout_offset(&p[0].ty);
+    layout_offset(&p[0].name);
+    layout_offset(&p[0].mutable);
+    layout_offset(&p[0].constant);
+    layout_offset(&p[0].source);
+    layout_offset(&p[0].used);
+    layout_offset(&p[0].changed);
+    p[0].used = true;
+    layout_snapshot(p[0].used, p[0].changed);
+    p[0].changed = true;
+    layout_snapshot(p[0].used, p[0].changed);
+    p[0].used = false;
+    layout_snapshot(p[0].used, p[0].changed);
+
+    layout_reset();
+    p[1].ty = live;
+    layout_pointer(&p[1].ty);
+    p[0].changed = true;
+    layout_pointer(&p[1].ty);
+}
+
+func probe_copy_ZigBinding(dst *ZigBinding, src *ZigBinding) void {
+    dst[0] = src[0];
+}
+
+struct MdHtml {
+    terminator *u8;
+    interrupts bool;
+    fold bool;
+}
+
+func probe_MdHtml(p *MdHtml, live *u8) void {
+    layout_offset(&p[0].terminator);
+    layout_offset(&p[0].interrupts);
+    layout_offset(&p[0].fold);
+    p[0].interrupts = true;
+    layout_snapshot(p[0].interrupts, p[0].fold);
+    p[0].fold = true;
+    layout_snapshot(p[0].interrupts, p[0].fold);
+    p[0].interrupts = false;
+    layout_snapshot(p[0].interrupts, p[0].fold);
+
+    layout_reset();
+    p[1].terminator = live;
+    layout_pointer(&p[1].terminator);
+    p[0].fold = true;
+    layout_pointer(&p[1].terminator);
+}
+
+func probe_copy_MdHtml(dst *MdHtml, src *MdHtml) void {
+    dst[0] = src[0];
+}
+
+struct MdLine {
+    text *u8;
+    column i64;
+    newline bool;
+    lazy bool;
+    shape *MdShape;
+    source_start i64;
+    source_end i64;
+}
+
+func probe_MdLine(p *MdLine, live *u8) void {
+    layout_offset(&p[0].text);
+    layout_offset(&p[0].column);
+    layout_offset(&p[0].newline);
+    layout_offset(&p[0].lazy);
+    layout_offset(&p[0].shape);
+    layout_offset(&p[0].source_start);
+    layout_offset(&p[0].source_end);
+    p[0].newline = true;
+    layout_snapshot(p[0].newline, p[0].lazy);
+    p[0].lazy = true;
+    layout_snapshot(p[0].newline, p[0].lazy);
+    p[0].newline = false;
+    layout_snapshot(p[0].newline, p[0].lazy);
+
+    layout_reset();
+    p[1].text = live;
+    layout_pointer(&p[1].text);
+    p[0].source_end = 42;
+    layout_pointer(&p[1].text);
+}
+
+func probe_copy_MdLine(dst *MdLine, src *MdLine) void {
+    dst[0] = src[0];
+}
+
+struct MdInline {
+    prev *MdInline;
+    next *MdInline;
+    html *u8;
+    plain *u8;
+    marker i64;
+    length i64;
+    original i64;
+    opens bool;
+    closes bool;
+}
+
+func probe_MdInline(p *MdInline, live *MdInline) void {
+    layout_offset(&p[0].prev);
+    layout_offset(&p[0].next);
+    layout_offset(&p[0].html);
+    layout_offset(&p[0].plain);
+    layout_offset(&p[0].marker);
+    layout_offset(&p[0].length);
+    layout_offset(&p[0].original);
+    layout_offset(&p[0].opens);
+    layout_offset(&p[0].closes);
+    p[0].opens = true;
+    layout_snapshot(p[0].opens, p[0].closes);
+    p[0].closes = true;
+    layout_snapshot(p[0].opens, p[0].closes);
+    p[0].opens = false;
+    layout_snapshot(p[0].opens, p[0].closes);
+
+    layout_reset();
+    p[1].prev = live;
+    layout_pointer(&p[1].prev);
+    p[0].closes = true;
+    layout_pointer(&p[1].prev);
+}
+
+func probe_copy_MdInline(dst *MdInline, src *MdInline) void {
+    dst[0] = src[0];
+}
+
+struct MdBracket {
+    previous *MdBracket;
+    node *MdInline;
+    start i64;
+    image bool;
+    active bool;
+}
+
+func probe_MdBracket(p *MdBracket, live *MdBracket) void {
+    layout_offset(&p[0].previous);
+    layout_offset(&p[0].node);
+    layout_offset(&p[0].start);
+    layout_offset(&p[0].image);
+    layout_offset(&p[0].active);
+    p[0].image = true;
+    layout_snapshot(p[0].image, p[0].active);
+    p[0].active = true;
+    layout_snapshot(p[0].image, p[0].active);
+    p[0].image = false;
+    layout_snapshot(p[0].image, p[0].active);
+
+    layout_reset();
+    p[1].previous = live;
+    layout_pointer(&p[1].previous);
+    p[0].active = true;
+    layout_pointer(&p[1].previous);
+}
+
+func probe_copy_MdBracket(dst *MdBracket, src *MdBracket) void {
+    dst[0] = src[0];
+}

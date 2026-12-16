@@ -1,0 +1,9 @@
+include "std/core.lang"
+struct Bytes { a u8; b u8; }
+func main() i64 {
+    var p *Bytes = alloc(32);
+    p[1].a = 17;
+    p[0].b = 42;
+    if p[1].a != 17 { return 1; }
+    return p[0].b;
+}
