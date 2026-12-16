@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -54,8 +55,10 @@ def run_case(out, name, command, env, *, build=False):
 
 def emit(out, compiler, name, env):
     ir = out / f"{name}.ll"
-    source = FIXTURES / f"{name}.lang"
-    run_case(out, f"emit-{name}", [compiler, source, "-o", ir],
+    sources = [FIXTURES / f"{name}.lang"]
+    if name == "access":
+        sources.append(FIXTURES / "values.lang")
+    run_case(out, f"emit-{name}", [compiler, *sources, "-o", ir],
              dict(env, LANG_CACHE=str(out / f"cache-{name}")), build=True)
     # Keep the full IR and an index of the address and memory instructions.
     lines = []
@@ -72,12 +75,132 @@ def emit(out, compiler, name, env):
     return ir
 
 
+def stack_copy(ir, kind):
+    """Recognize the straight-line K2 copy from entry through its first use.
+
+    Consume every instruction in order. Even a branch to a later label, an
+    intervening store or an unfamiliar lowering invalidates this proof.
+    """
+    local = kind == "local"
+    name = "probe_bytes_" + kind
+    param = "%p.arg" if local else "%value.arg"
+    body = re.search(rf"^define \w+ @{name}\(i64 {re.escape(param)}\) \{{\n(.*?)^\}}",
+                     ir, re.M | re.S)
+    if not body:
+        raise RuntimeError(f"missing {name}")
+    lines = iter(line.strip() for line in body[1].splitlines() if line.strip())
+
+    def take(pattern):
+        line = next(lines, "")
+        match = re.fullmatch(pattern, line)
+        if not match:
+            raise RuntimeError(f"{name}: unproved stack copy at {line!r}")
+        return match
+
+    def assign(expr):
+        return re.escape(take(r"(%[\w.]+) = " + expr)[1])
+
+    take("L.entry:")
+    source = re.escape(param)
+    if local:
+        slot = assign("alloca i64")
+        take(rf"store i64 {source}, i64\* {slot}")
+    alloc = take(r"(%[\w.]+) = alloca \[(\d+) x i8\](?:, align (\d+))?")
+    extent, alignment = int(alloc[2]), int(alloc[3] or 1)
+    array = rf"\[{extent} x i8\]"
+    if local:
+        base = assign(rf"load i64, i64\* {slot}")
+        ptr = assign(rf"inttoptr i64 {base} to {array}\*")
+        first = assign(rf"getelementptr {array}, {array}\* {ptr}, i64 0")
+        source = assign(rf"ptrtoint {array}\* {first} to i64")
+    address = rf"ptrtoint {array}\* {re.escape(alloc[1])} to i64"
+    dest = assign(address)
+
+    def word(base, offset):
+        addr = assign(rf"add i64 {base}, {offset}")
+        return assign(rf"inttoptr i64 {addr} to i64\*")
+
+    if extent not in (8, 16):
+        raise RuntimeError(f"{name}: unexpected destination extent {extent}")
+    offsets = list(range(0, extent, 8))
+    for offset in offsets:
+        src = word(source, offset)
+        value = assign(rf"load i64, i64\* {src}")
+        dst = word(dest, offset)
+        take(rf"store i64 {value}, i64\* {dst}")
+    if local:
+        take(r"%[\w.]+ = alloca i64")
+        arg = assign(address)
+        assign(rf"call i64 @probe_bytes_arg\(i64 {arg}\)")
+    else:
+        obj = assign(address)
+        field = assign(rf"inttoptr i64 {obj} to i(?:8|64)\*")
+        take(rf"store i(8|64) 99, i\1\* {field}")
+    return dict(extent=extent, offsets=offsets, alignment=alignment)
+
+
+def inspect_stack(out, ir, controls):
+    copies = {kind: stack_copy(ir, kind) for kind in ("local", "arg")}
+    save(out / "stack.json", copies)
+    for kind, copy in copies.items():
+        print("Bytes", kind, copy)
+        if controls:
+            # Mutate only text given to the inspector. Never link altered IR.
+            start = re.search(rf"^define \w+ @probe_bytes_{kind}\(", ir, re.M).start()
+            store = re.search(r"    store i64 %t\d+, i64\* %t\d+", ir[start:])
+            pos = start + store.start()
+            for fault, replacement in (
+                ("constant", re.sub(r"%t\d+", "0", store[0], count=1)),
+                ("skipped", "    br label %after\ndead:\n" + store[0] +
+                            "\n    br label %after\nafter:"),
+            ):
+                try:
+                    stack_copy(ir[:pos] + replacement + ir[start + store.end():], kind)
+                except RuntimeError:
+                    print("Bytes", kind, fault, "store detected")
+                else:
+                    raise RuntimeError(f"{kind}: accepted {fault} store")
+    return copies
+
+
 def access_row(name, fill, case, guard):
     offsets = ",".join(map(str, case["offsets"]))
     row = f"{name} {fill} offsets={offsets} alias={case['alias']}"
     for reads, image in case[fill]:
         row += f" reads={reads} guard={guard} bytes={image}"
     return row
+
+
+def image(guard, data):
+    return f" guard={guard} bytes={data.hex()}"
+
+
+def copy_row(name, guard, size, copied):
+    source = bytes(range(1, size + 1))
+    dest = source[:copied] + b"\xcc" * (size - copied)
+    return (f"{name}.copy cc source" + image(guard, source)
+            + " destination" + image(guard, dest))
+
+
+def value_rows(spec, model):
+    guard = spec["guard"]
+    case = spec[model]["values"]
+    for name, (value, failed, indexed, data) in zip(("direct", "indexed"), case["box"]):
+        yield (f"Box.{name} cc observed={value} failed={failed} indexed={indexed}"
+               f" guard={guard} bytes={data}")
+    for name, trace in (("Nested.direct", case["nested"]), ("Nested.indirect", case["nested"]),
+                        ("Bytes.rows", case["rows"]), ("Pair.rows", spec["word-slot"]["values"]["rows"])):
+        row = name + " 00" + "".join(f" offset={n}" for n in trace["offsets"])
+        for reads, data in trace["steps"]:
+            row += f" reads={reads} guard={guard} bytes={data}"
+        yield row
+    yield copy_row("Bytes", guard, 16, case["copied"])
+    yield copy_row("Pair", guard, 16, 16)
+    first = bytes.fromhex(spec["copy"])
+    yield "Pair.next 00" + image(guard, first * 2 + bytes(range(33, 49)))
+    caller = " 00 " + spec["local"] + image(guard, bytes.fromhex("0a000000000000002000000000000000"))
+    yield "Pair.local" + caller
+    yield "Bytes.local" + (caller if model == "word-slot" else " disabled")
 
 
 def expected_rows(spec):
@@ -87,6 +210,7 @@ def expected_rows(spec):
         rows = [access_row(name, fill, case, spec["guard"])
                 for name, case in (("Bytes", spec[model]["Bytes"]), ("Pair", spec["Pair"]))
                 for fill in ("00", "cc")]
+        rows.extend(value_rows(spec, model))
         expected["access"][model] = (0, rows)
     return expected
 
@@ -108,11 +232,12 @@ def compare(result, code, rows):
         fields = row.encode().split(b" ")
         values = line.split(b" ")
         if len(fields) != len(values):
-            return ["fields"]
+            differences.append("fields")
+            continue
         for field, value in zip(fields, values):
             if field != value:
                 key = field.partition(b"=")[0].decode()
-                if key == "offsets":
+                if key in ("offsets", "offset"):
                     key = "stride"
                 if key not in differences:
                     differences.append(key)
@@ -147,7 +272,17 @@ def check_modes(out, compiler, env, spec, expect, controls):
               "natural": [FIXTURES / "natural.c"]}
     expected = expected_rows(spec)
     print("offsets: p[0], p[0].b, p[1], p[1].a, p+1   reads: b,next-a after each store")
+    copies = inspect_stack(out, inputs["access"][0].read_text(), controls)
+    safe = all(c["extent"] == 16 and c["offsets"] == [0, 8] and c["alignment"] >= 8
+               for c in copies.values())
     passed = True
+    for model in MODELS:
+        wanted = spec[model]["values"]["stack"]
+        match = all(all(c[k] == v for k, v in wanted.items()) for c in copies.values())
+        match = match and (model == "legacy" or safe)
+        print("Bytes stack", model, "MATCH" if match else "VIOLATION")
+        if model == expect and not match:
+            passed = False
     for mode in ("O0", "O2"):
         directory = out / mode
         directory.mkdir()
@@ -155,6 +290,8 @@ def check_modes(out, compiler, env, spec, expect, controls):
         for name, sources in inputs.items():
             binary = directory / name
             flags = [] if name == "overlap" else ["-std=c11"]
+            if name == "access":
+                flags.append(f"-DSAFE_BYTES_STACK={int(safe)}")
             run_case(directory, f"link-{name}", ["clang", "-" + mode, *flags, *sources, "-o", binary],
                      env, build=True)
             result = run_case(directory, name, [binary], env)
@@ -167,6 +304,10 @@ def check_modes(out, compiler, env, spec, expect, controls):
                 comparisons[name][model] = dict(exit=code, rows=rows, differences=issues)
                 if issues:
                     print(mode, name, model, "VIOLATION", ",".join(issues), f"(expected exit {code})")
+                    if name == "access":
+                        mismatches = [row.split()[0] for row, actual in zip(rows, result.stdout.splitlines())
+                                      if row.encode() != actual]
+                        print(mode, model, "differing probes", *dict.fromkeys(mismatches))
                 else:
                     print(mode, name, model, "MATCH")
                 if model in (expect, "C11") and issues:

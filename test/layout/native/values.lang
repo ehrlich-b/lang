@@ -1,0 +1,82 @@
+extern func layout_local(result i64, a i64, b i64) void;
+
+func probe_bytes_arg(value Bytes) i64 {
+    value.a = 99;
+    return value.a + value.b;
+}
+
+func probe_bytes_local(p *Bytes) void {
+    var local Bytes = p[0];
+    var result i64 = probe_bytes_arg(local);
+    layout_local(result, local.a, local.b);
+}
+
+func probe_pair_arg(value Pair) i64 {
+    value.a = 99;
+    return value.a + value.b;
+}
+
+func probe_pair_local(p *Pair) void {
+    var local Pair = p[0];
+    var result i64 = probe_pair_arg(local);
+    layout_local(result, local.a, local.b);
+}
+
+struct Box<T> { value T; }
+struct Nested { head i64; inner Bytes; tail i64; }
+
+extern func layout_width(observed i64, failed i64, indexed i64) void;
+extern func layout_offset(address i64) void;
+
+func probe_box(small *Box<u8>, indexed i64) void {
+    var q *u8 = &small.value;
+    if indexed == 0 { small.value = 258; }
+    else { q[0] = 258; }
+    var observed i64 = small.value;
+    var failed i64 = 0;
+    if observed != 2 { failed = 1; }
+    layout_width(observed, failed, q[0]);
+}
+
+func probe_nested(p *Nested, indirect i64) void {
+    layout_offset(&p[0].inner);
+    layout_offset(&p[0].inner.b);
+    layout_offset(&p[0].tail);
+    layout_offset(&p[1]);
+    p[0].head = 91;
+    layout_snapshot(p[0].head, p[0].tail);
+    p[0].tail = 17;
+    layout_snapshot(p[0].head, p[0].tail);
+    if indirect == 0 { p[0].inner.b = 42; }
+    else {
+        var slot *u8 = &p[0].inner.b;
+        *slot = 42;
+    }
+    layout_snapshot(p[0].head, p[0].tail);
+}
+
+func probe_rows_bytes(rows *[2]Bytes) void {
+    layout_offset(&rows[0][1]);
+    layout_offset(&rows[1][0]);
+    layout_offset(&rows[0][1].b);
+    layout_offset(&rows[1][0].a);
+    rows[1][0].a = 17;
+    layout_snapshot(rows[0][1].b, rows[1][0].a);
+    rows[0][1].b = 42;
+    layout_snapshot(rows[0][1].b, rows[1][0].a);
+}
+
+func probe_rows_pair(rows *[2]Pair) void {
+    layout_offset(&rows[0][1]);
+    layout_offset(&rows[1][0]);
+    layout_offset(&rows[0][1].b);
+    layout_offset(&rows[1][0].a);
+    rows[1][0].a = 17;
+    layout_snapshot(rows[0][1].b, rows[1][0].a);
+    rows[0][1].b = 42;
+    layout_snapshot(rows[0][1].b, rows[1][0].a);
+}
+
+func probe_copy_bytes(dst *Bytes, src *Bytes) void { dst[0] = src[0]; }
+func probe_copy_pair(dst *Pair, src *Pair) void { dst[0] = src[0]; }
+func probe_next_pair(p *Pair) void { p[1] = p[0]; }
