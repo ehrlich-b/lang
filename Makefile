@@ -7,7 +7,8 @@
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 GIT_DIRTY := $(shell test -z "$$(git status --porcelain -- src std example test/reader_locations Makefile scripts/build_receipt.py web/build.sh web/build_compiler.sh web/build_stdlib.js 2>/dev/null)" || echo "-dirty")
 VERSION := $(GIT_COMMIT)$(GIT_DIRTY)
-BOOTSTRAP_FROM := $(shell cat bootstrap/current/COMMIT 2>/dev/null || echo "unknown")
+# Never block on a substituted FIFO or read unbounded metadata at parse time.
+BOOTSTRAP_FROM := $(shell test -f bootstrap/current/COMMIT && head -c 64 bootstrap/current/COMMIT || echo "unknown")
 
 # The canonical bootstrap archives the previous root of trust on GitHub.
 # bootstrap-local runs the identical pipeline with only that external upload
@@ -94,12 +95,26 @@ endif
 generate-version-info:
 	@python3 scripts/build_inputs.py --version '$(VERSION)' --backend '$(LANGBE)' --os '$(LANGOS)' --arch '$(BUILD_ARCH)' --libc '$(EFFECTIVE_LIBC)' --bootstrap '$(BOOTSTRAP_FROM)'
 
+# Check the actual Make selections before probing tools or replaying a receipt.
+.PHONY: seed-preflight seed-init-preflight
+seed-preflight seed-init-preflight: override export SEED_MEMBER := $(BOOTSTRAP_LL)
+seed-preflight seed-init-preflight: override export SEED_PARENT := $(BOOTSTRAP_FROM)
+seed-preflight seed-init-preflight:
+	@python3 -B scripts/seed_set.py current --member="$$SEED_MEMBER" --parent="$$SEED_PARENT" \
+		$(if $(filter seed-init-preflight,$@),--external-init) \
+		$(if $(filter-out file,$(origin BOOTSTRAP_LL)),--member-override) \
+		$(if $(filter-out file,$(origin BOOTSTRAP_FROM)),--parent-override)
+
 # Native root cache identities include the effective clang target and driver flags.
 CLANG ?= clang
 INIT_FLAGS ?= -O2
 INIT_TARGET ?=
 INIT_ABI ?= native-v1
-init:
+ifeq ($(origin BOOTSTRAP_LL),command line)
+init: seed-init-preflight
+else
+init: seed-preflight
+endif
 	@$(MAKE) generate-os-layer LANGBE=llvm LANGOS=$(PLATFORM) LANGLIBC=libc
 	python3 scripts/native_seed_cache.py --seed "$(BOOTSTRAP_LL)" --clang "$(CLANG)" --flags="$(INIT_FLAGS)" --target="$(INIT_TARGET)" --abi="$(INIT_ABI)" --output out/lang_bootstrap
 
@@ -130,7 +145,7 @@ build:
 #   Stage 7: Archive the old root, then promote and install
 #
 # Run this ONE command. Nothing else. No shortcuts.
-bootstrap:
+bootstrap: seed-preflight
 	@mkdir -p out
 	@# Generate version info with LLVM backend (bootstrap always uses LLVM)
 	@$(MAKE) --no-print-directory generate-version-info LANGBE=llvm LANGOS=$(PLATFORM) LANGLIBC=libc
@@ -405,6 +420,7 @@ bootstrap-local:
 # Diagnostic fixed-point check only. Promotion always uses bootstrap above.
 bootstrap-verify: LANGBE=llvm
 bootstrap-verify: LANGLIBC=libc
+bootstrap-verify: seed-preflight
 bootstrap-verify:
 	python3 scripts/gate_receipt.py -- make _verify-complete MAKE=make
 
@@ -412,7 +428,8 @@ bootstrap-verify:
 .PHONY: _verify-complete
 _verify-complete: LANGBE=llvm
 _verify-complete: LANGLIBC=libc
-_verify-complete: generate-os-layer generate-version-info
+_verify-complete: seed-preflight
+	@$(MAKE) --no-print-directory generate-os-layer generate-version-info LANGBE=llvm LANGLIBC=libc
 	@rm -rf $(BOOTSTRAP_VERIFY_DIR)
 	@mkdir -p out out/ast $(BOOTSTRAP_VERIFY_DIR)
 	@if [ ! -f $(BOOTSTRAP_LL) ]; then echo "ERROR: $(BOOTSTRAP_LL) not found"; exit 1; fi
