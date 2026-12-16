@@ -355,12 +355,52 @@ class ReceiptTests(unittest.TestCase):
 
     def test_production_boundary_preserves_full_suite_and_promotion(self):
         text = (Path(__file__).resolve().parents[1] / 'Makefile').read_text()
-        verifier = text.split('_verify-complete: generate-os-layer generate-version-info\n', 1)[1].split('# Non-promoting', 1)[0]
-        for proof in ('diff -q $(BOOTSTRAP_VERIFY_DIR)/kernel2.ll',
-                      'diff -q $(BOOTSTRAP_VERIFY_DIR)/reader_ast1.ast',
-                      'COMPILER=$(BOOTSTRAP_VERIFY_DIR)/kernel2 ./test/run_llvm_suite.sh',
-                      'scripts/build_receipt.py finish'):
-            self.assertIn(proof, verifier)
+        # Run the unmodified recipe in isolation. Record calls from inside the
+        # tools so even a successful early shell exit cannot fake completion.
+        (self.root / 'Makefile').write_text(text)
+        for directory in ('scripts', 'test', 'bootstrap/current'):
+            (self.root / directory).mkdir(parents=True)
+        for platform in ('linux', 'macos'):
+            (self.root / f'bootstrap/current/compiler_{platform}.ll').touch()
+        for script in ('write_if_changed', 'build_inputs'):
+            (self.root / f'scripts/{script}.py').touch()
+        for script in ('seed_set', 'build_receipt'):
+            (self.root / f'scripts/{script}.py').write_text(
+                'import sys\nwith open("calls", "a") as log:\n'
+                '    print(*sys.argv[:2], file=log)\n')
+
+        def executable(name, body):
+            path = self.root / name
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o755)
+
+        # Each compiler stage emits the same runnable stand-in at -o.
+        executable('clang', 'while [ "$#" -gt 2 ]; do shift; done\n'
+                            '[ "$1" = -o ] && cp "$0" "$2"')
+        executable('diff', 'echo "diff $*" >> calls\ncommand -p diff "$@"')
+        executable('test/run_llvm_suite.sh', 'echo "suite $COMPILER argc=$#" >> calls\n'
+                                             'exit "$SUITE_STATUS"')
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS', 'MAKEOVERRIDES', 'MAKEFILES')}
+        env.pop('COMPILER', None)
+        env['PATH'] = str(self.root.resolve()) + os.pathsep + env['PATH']
+        build = self.root.resolve() / 'out/bootstrap_verify'
+        calls = self.root / 'calls'
+        expected = ['scripts/seed_set.py current', 'scripts/build_receipt.py start',
+                    f'diff -q {build}/kernel2.ll {build}/kernel3.ll',
+                    f'diff -q {build}/reader_ast1.ast {build}/reader_ast2.ast',
+                    f'suite {build}/kernel2 argc=0']
+        self.maxDiff = None
+        for status in (0, 1):
+            with self.subTest(suite_status=status):
+                calls.write_text('')
+                result = subprocess.run(['make', '_verify-complete'], cwd=self.root,
+                                        env=dict(env, SUITE_STATUS=str(status)),
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode == 0, status == 0, result.stdout + result.stderr)
+                self.assertEqual(calls.read_text().splitlines(),
+                                 expected + (['scripts/build_receipt.py finish'] if status == 0 else []))
+
         promotion = text.split('\nbootstrap:', 1)[1].split('\nbootstrap-local:', 1)[0]
         self.assertNotIn('gate_receipt', promotion)
         self.assertIn('./test/run_llvm_suite.sh', promotion)

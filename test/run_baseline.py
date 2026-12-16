@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,11 +55,16 @@ def check_skips(text, profile, *, combined=False, ledger=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True, help='new directory for logs and receipt.json')
+    parser.add_argument('--output', type=Path,
+                        help='new directory for logs and receipt.json (default: a fresh temporary directory)')
     args = parser.parse_args()
     os.chdir(ROOT)
-    output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    if args.output is None:
+        output = Path(tempfile.mkdtemp(prefix='lang-baseline-')).resolve()
+    else:
+        output = args.output.resolve()
+        output.mkdir(parents=True, exist_ok=False)
+    print(f'Baseline output: {output}', flush=True)
     # Avoid inherited cross-target/compiler selections silently changing the proof.
     env = dict(os.environ)
     for key in ('LANGBE', 'LANGOS', 'COMPILER', 'LANGLIBC', 'LANG_ROOT', 'LANG_CACHE', 'LANG_LAYOUT_PROFILE',
