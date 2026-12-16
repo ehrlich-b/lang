@@ -7280,6 +7280,7 @@ func phase_read_lang_include(path *u8) *u8 {
 include "src/numeric.lang"
 
 include "src/layout.lang"
+include "src/layout_native.lang"
 
 // Reader call context is host-minted and passed out of band from source text.
 func phase_reader_call_context(node *u8) void {

@@ -1,0 +1,187 @@
+// The driver supplies one declaration unit followed by (type, selector) pairs.
+// Both targets run in this process, including recovery after every refusal.
+include "std/core.lang"
+include "src/lexer.lang"
+include "src/parser.lang"
+include "src/codegen.lang"
+include "src/ast_emit.lang"
+include "src/codegen_llvm.lang"
+include "src/codegen_wasm.lang"
+include "src/sexpr_reader.lang"
+include "src/compiler_readers_none.lang"
+var add_reader_mode i64 = 0;
+func find_kernel_builtin(name *u8, len i64) *u8 { return nil; }
+func has_kernel_module(name *u8, len i64) i64 { return 0; }
+
+func probe_type(t *u8) void {
+    if t == nil { print("nil"); return; }
+    var kind i64 = type_kind(t);
+    if kind == TYPE_BASE {
+        file_write(1, base_type_name(t), base_type_name_len(t));
+    } else if kind == TYPE_ARRAY {
+        print("["); print_int(array_type_size(t)); print("]");
+        probe_type(array_type_elem(t));
+    } else if kind == TYPE_PTR {
+        print("*"); probe_type(ptr_type_elem(t));
+    } else if kind == TYPE_FUNC {
+        print("fn");
+    } else if kind == TYPE_CLOSURE {
+        print("closure");
+    } else {
+        print("type kind "); print_int(kind);
+    }
+}
+
+func probe_failure(root *u8, failure *NativeFailure) void {
+    var i i64 = failure.depth;
+    var fields **u8 = &failure.fields;
+    if i > 0 { probe_type(root); }
+    while i > 0 {
+        i = i - 1;
+        var field *u8 = fields[i];
+        if field == nil {
+            print("[0]");
+        } else {
+            print("."); file_write(1, struct_field_name(field), struct_field_name_len(field));
+        }
+    }
+    if failure.depth > 0 { print(" -> "); }
+    probe_type(failure.failed_type);
+    print("\n");
+}
+
+func probe_poison(row *NativeLayout) void {
+    row.alignment = 11; row.extent = 22; row.stride = 33;
+    row.offset = 44; row.storage_bytes = 55; row.value_bytes = 66;
+}
+
+func probe_print(status i64, row *NativeLayout) void {
+    print_int(status); print(" "); print(layout_native_error(status));
+    print(" "); print_int(row.alignment); print(" "); print_int(row.extent);
+    print(" "); print_int(row.stride); print(" "); print_int(row.offset);
+    print(" "); print_int(row.storage_bytes); print(" "); print_int(row.value_bytes);
+    print("\n");
+}
+
+func probe_query(prog *u8, profile *u8, name *u8, selector *u8) void {
+    var decls *u8 = program_decls(prog);
+    var count i64 = program_decl_count(prog);
+    var t *u8 = nil;
+    if streq(name, "Box<u8>") {
+        // Use the concrete name produced by the parser for the use site.
+        var site *u8 = get_decl(decls, 0);
+        if node_kind(site) != NODE_VAR_DECL { exit(2); }
+        t = var_decl_type(site);
+    } else {
+        t = parse_type_from_string(name, "<native-query>");
+        if t == nil { exit(3); }
+    }
+    var target *u8 = profile;
+    var index i64 = -1;
+    if *selector >= 48 && *selector <= 57 {
+        var p *u8 = selector;
+        index = 0;
+        while *p != 0 { index = index * 10 + (*p - 48); p = p + 1; }
+    }
+    if streq(selector, "-2") { index = -2; }
+    if streq(selector, "nil") { t = nil; }
+    if streq(selector, "kind") { type_set_kind(t, 99); }
+    if streq(selector, "negative") { array_type_set_size(t, -1); }
+    if streq(selector, "bad-profile") { target = "llvm-macos-arm64"; }
+    if streq(selector, "wasm") { target = "llvm-wasm32"; }
+    if streq(selector, "no-profile") { target = nil; }
+    if streq(selector, "no-table") { decls = nil; }
+    if streq(selector, "negative-decls") { count = -1; }
+    if streq(selector, "huge-decls") { count = 1152921504606846976; }
+    if streq(selector, "negative-fields") || streq(selector, "huge-fields") {
+        var synthetic *u8 = parse_program_from_named_string("struct Bad { x u8; }", "<counts>");
+        decls = program_decls(synthetic);
+        count = 1;
+        var n i64 = -1;
+        if streq(selector, "huge-fields") { n = 384307168202282326; }
+        struct_decl_set_field_count(get_decl(decls, 0), n);
+    }
+
+    var row NativeLayout;
+    probe_poison(&row);
+    var budget i64 = 0;
+    if streq(selector, "one-visit") { budget = 1; }
+    if streq(selector, "six-visits") { budget = 6; }
+    var status i64 = 0;
+    if budget != 0 {
+        status = layout_native_walk(t, target, decls, count, index, budget, &row, nil);
+    } else {
+        status = layout_native_query(t, target, decls, count, index, &row);
+    }
+    probe_print(status, &row);
+    if status != LAYOUT_OK {
+        // Replay the same walk with diagnostic capture. The public result
+        // above must agree with the diagnostic, including all six zeros.
+        var failure NativeFailure;
+        if budget == 0 { budget = phase_node_limit(); }
+        probe_poison(&row);
+        if layout_native_walk(t, target, decls, count, index, budget, &row, &failure) != status { exit(9); }
+        if row.alignment != 0 || row.extent != 0 || row.stride != 0 ||
+           row.offset != 0 || row.storage_bytes != 0 || row.value_bytes != 0 { exit(10); }
+        probe_failure(t, &failure);
+        var good *u8 = parse_type_from_string("Bytes", "<recovery>");
+        status = layout_native_query(good, profile, program_decls(prog), program_decl_count(prog), 1, &row);
+        probe_print(status, &row);
+    }
+}
+
+// Only call the old functions on known, finite inputs. They do not supply
+// any of the expectations for the new query.
+func probe_controls(prog *u8, profile *u8) void {
+    // get_type_size looks up f32 in the legacy registry before falling back.
+    cg_init_tables();
+    var old StorageLayout;
+    var zero *u8 = parse_type_from_string("[0]u8", "<zero>");
+    if layout_query(zero, profile, &old) != LAYOUT_OK || old.stride != 0 { exit(4); }
+    if layout_target_query(zero, profile, nil, 0, 0, &old) != LAYOUT_OK || old.stride != 0 { exit(5); }
+    if layout_native_query(zero, profile, nil, 0, -1, nil) != LAYOUT_UNSUPPORTED { exit(6); }
+    if layout_native_align(-1, 8) != -1 || layout_native_align(1, 0) != -1 ||
+       layout_native_align(9223372036854775807, 1) != 9223372036854775807 { exit(7); }
+    var i i64 = 0;
+    while i < program_decl_count(prog) {
+        var d *u8 = get_decl(program_decls(prog), i);
+        i = i + 1;
+        if node_kind(d) != NODE_STRUCT_DECL { continue; }
+        var name *u8 = str_dup_n(struct_decl_name(d), struct_decl_name_len(d));
+        if streq(name, "Bytes") {
+            var t *u8 = parse_type_from_string(name, "<target>");
+            if layout_target_query(t, profile, &d, 1, 0, &old) != LAYOUT_OK { exit(8); }
+            print("target Bytes "); print_int(old.size);
+            print(" "); print_int(layout_target_field_offset(d, 0, profile, &d, 1));
+            print(" "); print_int(layout_target_field_offset(d, 1, profile, &d, 1)); print("\n");
+        }
+        if streq(name, "LangGenerics") || streq(name, "Odd") || streq(name, "Mixed") {
+            print("legacy "); print(name); print(" "); print_int(get_struct_size(d));
+            if streq(name, "Odd") { print(" "); print_int(get_field_offset(d, "end", 3)); }
+            if streq(name, "Mixed") {
+                print(" "); print_int(get_type_size(struct_field_type(get_struct_field(struct_decl_fields(d), 2))));
+            }
+            print("\n");
+        }
+    }
+}
+
+func main(argc i64, argv **u8) i64 {
+    if argc < 4 || argc % 2 != 0 { return 1; }
+    var prog *u8 = parse_program_from_named_string(argv[1], "<native-layout>");
+    if prog == nil { return 2; }
+    var pass i64 = 0;
+    while pass < 2 {
+        var profile *u8 = layout_target_profile("x86_64-linux-gnu");
+        if pass == 1 { profile = layout_target_profile("aarch64-apple-darwin"); }
+        println(profile);
+        var i i64 = 2;
+        while i < argc {
+            probe_query(prog, profile, argv[i], argv[i + 1]);
+            i = i + 2;
+        }
+        probe_controls(prog, profile);
+        pass = pass + 1;
+    }
+    return 0;
+}

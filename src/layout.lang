@@ -164,3 +164,15 @@ func layout_target_field_offset(d *u8, index i64, profile *u8,
     }
     return -1;
 }
+
+// See src/layout_native.lang for the checked word-slot query. It describes
+// storage only. No calling convention is implied.
+// A field selection changes the last three values, never the enclosing layout.
+struct NativeLayout {
+    alignment i64;
+    extent i64;
+    stride i64;
+    offset i64;
+    storage_bytes i64;
+    value_bytes i64;
+}

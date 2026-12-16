@@ -1,0 +1,224 @@
+// Keep this query out of the target reflection module. Readers that include
+// std/stage.lang emit every function in that module into their programs.
+include "src/layout.lang"
+
+var LAYOUT_UNRESOLVED_NAME i64 = 6;
+var LAYOUT_AMBIGUOUS_NAME i64 = 7;
+var LAYOUT_FIELD_INDEX i64 = 8;
+var LAYOUT_EMPTY_OBJECT i64 = 9;
+var LAYOUT_CYCLE i64 = 10;
+var LAYOUT_DEPTH_LIMIT i64 = 11;
+var LAYOUT_WORK_LIMIT i64 = 12;
+var LAYOUT_TAGGED_PAYLOAD i64 = 13;
+
+func layout_native_error(status i64) *u8 {
+    if status == LAYOUT_OK { return "ok"; }
+    if status == LAYOUT_PROFILE { return "profile"; }
+    if status == LAYOUT_UNSUPPORTED { return "unsupported"; }
+    if status == LAYOUT_COUNT { return "count"; }
+    if status == LAYOUT_OVERFLOW { return "overflow"; }
+    if status == LAYOUT_UNRESOLVED_NAME { return "unresolved-name"; }
+    if status == LAYOUT_AMBIGUOUS_NAME { return "ambiguous-name"; }
+    if status == LAYOUT_FIELD_INDEX { return "field-index"; }
+    if status == LAYOUT_EMPTY_OBJECT { return "empty-object"; }
+    if status == LAYOUT_CYCLE { return "cycle"; }
+    if status == LAYOUT_DEPTH_LIMIT { return "depth-limit"; }
+    if status == LAYOUT_WORK_LIMIT { return "work-limit"; }
+    if status == LAYOUT_TAGGED_PAYLOAD { return "tagged-payload"; }
+    return "unknown";
+}
+
+// A negative result is never a valid offset or reservation.
+func layout_native_align(x i64, a i64) i64 {
+    if x < 0 || a <= 0 { return -1; }
+    var pad i64 = (a - x % a) % a;
+    if x > 9223372036854775807 - pad { return -1; }
+    return x + pad;
+}
+
+// Stack-local links keep siblings independent, including on early returns.
+struct NativePath {
+    decl *u8;
+    parent *NativePath;
+}
+
+// Optional, caller-owned diagnostic. Save AST pointers only on the failing
+// branch, from leaf to root. A nil field denotes an array element. Parents
+// at depths 0..64 can report at most 65 steps, including the rejected visit.
+struct NativeFailure {
+    failed_type *u8;
+    depth i64;
+    fields [65]*u8;
+}
+
+func layout_native_child_error(failure *NativeFailure, child *u8, field *u8, status i64) i64 {
+    if failure != nil {
+        if failure.depth == 0 { failure.failed_type = child; }
+        var fields **u8 = &failure.fields;
+        fields[failure.depth] = field;
+        failure.depth = failure.depth + 1;
+    }
+    return status;
+}
+
+func layout_native_resolve(t *u8, decls *u8, count i64, path *NativePath) i64 {
+    var name *u8 = base_type_name(t);
+    var len i64 = base_type_name_len(t);
+    path.decl = nil;
+    var i i64 = 0;
+    while i < count {
+        var d *u8 = get_decl(decls, i);
+        i = i + 1;
+        if d == nil { continue; }
+        var kind i64 = node_kind(d);
+        if kind == NODE_STRUCT_DECL {
+            if !str_eq_n(name, len, struct_decl_name(d), struct_decl_name_len(d)) { continue; }
+        } else if kind == NODE_ENUM_DECL {
+            if !str_eq_n(name, len, enum_decl_name(d), enum_decl_name_len(d)) { continue; }
+        } else {
+            continue;
+        }
+        if path.decl != nil { return LAYOUT_AMBIGUOUS_NAME; }
+        path.decl = d;
+    }
+    if path.decl == nil { return LAYOUT_UNRESOLVED_NAME; }
+    if node_kind(path.decl) == NODE_ENUM_DECL { return LAYOUT_TAGGED_PAYLOAD; }
+    var p *NativePath = path.parent;
+    while p != nil {
+        if p.decl == path.decl { return LAYOUT_CYCLE; }
+        p = p.parent;
+    }
+    return LAYOUT_OK;
+}
+
+func layout_native_record(decls *u8, count i64, index i64, depth i64,
+                          path *NativePath, remaining *i64, out *NativeLayout,
+                          failure *NativeFailure) i64 {
+    var n i64 = struct_decl_field_count(path.decl);
+    if n < 0 { return LAYOUT_COUNT; }
+    if n > 9223372036854775807 / 24 { return LAYOUT_OVERFLOW; }
+    if n == 0 { return LAYOUT_EMPTY_OBJECT; }
+    if index >= n { return LAYOUT_FIELD_INDEX; }
+    var fields *u8 = struct_decl_fields(path.decl);
+    if fields == nil { return LAYOUT_UNSUPPORTED; }
+
+    var cursor i64 = 0;
+    var i i64 = 0;
+    var child NativeLayout;
+    while i < n {
+        var field *u8 = get_struct_field(fields, i);
+        var t *u8 = struct_field_type(field);
+        var status i64 = layout_native_visit(t, decls, count, -1, depth + 1,
+                                             path, remaining, &child, failure);
+        if status != LAYOUT_OK { return layout_native_child_error(failure, t, field, status); }
+        // A scalar or handle fits one word. Round arrays only as a whole.
+        var storage i64 = layout_native_align(child.extent, 8);
+        cursor = layout_native_align(cursor, 8);
+        if storage <= 0 || cursor < 0 || cursor > 9223372036854775807 - storage {
+            return layout_native_child_error(failure, t, field, LAYOUT_OVERFLOW);
+        }
+        if i == index {
+            out.offset = cursor;
+            out.storage_bytes = storage;
+            out.value_bytes = child.extent;
+        }
+        cursor = cursor + storage;
+        i = i + 1;
+    }
+    out.alignment = 8;
+    out.extent = layout_native_align(cursor, 8);
+    if out.extent < 0 { return LAYOUT_OVERFLOW; }
+    return LAYOUT_OK;
+}
+
+func layout_native_visit(t *u8, decls *u8, count i64, index i64, depth i64,
+                         parent *NativePath, remaining *i64, out *NativeLayout,
+                         failure *NativeFailure) i64 {
+    if *remaining <= 0 { return LAYOUT_WORK_LIMIT; }
+    *remaining = *remaining - 1;
+    if depth > 64 { return LAYOUT_DEPTH_LIMIT; }
+    if t == nil { return LAYOUT_UNSUPPORTED; }
+    var kind i64 = type_kind(t);
+    if kind == TYPE_ARRAY {
+        if index != -1 { return LAYOUT_FIELD_INDEX; }
+        var n i64 = array_type_size(t);
+        if n < 0 { return LAYOUT_COUNT; }
+        if n == 0 { return LAYOUT_EMPTY_OBJECT; }
+        var elem NativeLayout;
+        var element *u8 = array_type_elem(t);
+        var status i64 = layout_native_visit(element, decls, count, -1, depth + 1,
+                                             parent, remaining, &elem, failure);
+        if status != LAYOUT_OK { return layout_native_child_error(failure, element, nil, status); }
+        if elem.stride <= 0 || n > 9223372036854775807 / elem.stride { return LAYOUT_OVERFLOW; }
+        out.alignment = elem.alignment;
+        out.extent = n * elem.stride;
+    } else if kind == TYPE_PTR || kind == TYPE_FUNC || kind == TYPE_CLOSURE {
+        if index != -1 { return LAYOUT_FIELD_INDEX; }
+        out.alignment = 8;
+        out.extent = 8;
+    } else if kind == TYPE_BASE {
+        var name *u8 = base_type_name(t);
+        var len i64 = base_type_name_len(t);
+        if name == nil || len <= 0 { return LAYOUT_UNSUPPORTED; }
+        if str_eq_n(name, len, "void", 4) || str_eq_n(name, len, "i128", 4) ||
+           str_eq_n(name, len, "u128", 4) { return LAYOUT_UNSUPPORTED; }
+        var width i64 = 0;
+        // Avoid copying arbitrarily long declaration names for scalar lookup.
+        if len <= 4 { width = layout_scalar_bytes(t); }
+        if width != 0 {
+            if index != -1 { return LAYOUT_FIELD_INDEX; }
+            out.alignment = width;
+            out.extent = width;
+        } else {
+            var path NativePath;
+            path.parent = parent;
+            var status i64 = layout_native_resolve(t, decls, count, &path);
+            if status != LAYOUT_OK { return status; }
+            status = layout_native_record(decls, count, index, depth, &path, remaining, out, failure);
+            if status != LAYOUT_OK { return status; }
+        }
+    } else {
+        return LAYOUT_UNSUPPORTED;
+    }
+    out.stride = out.extent;
+    if index == -1 {
+        out.offset = 0;
+        out.storage_bytes = out.extent;
+        out.value_bytes = out.extent;
+    }
+    return LAYOUT_OK;
+}
+
+// The public query always supplies the phase limit. Keep the budget local
+// so a failed walk cannot reduce the next query's allowance.
+func layout_native_walk(t *u8, profile *u8, decls *u8, count i64,
+                        index i64, budget i64, out *NativeLayout, failure *NativeFailure) i64 {
+    if failure != nil {
+        failure.failed_type = t;
+        failure.depth = 0;
+    }
+    if out == nil { return LAYOUT_UNSUPPORTED; }
+    out.alignment = 0; out.extent = 0; out.stride = 0;
+    out.offset = 0; out.storage_bytes = 0; out.value_bytes = 0;
+    if layout_limit(profile) == 0 { return LAYOUT_PROFILE; }
+    if !streq(profile, layout_target_profile("x86_64-linux-gnu")) &&
+       !streq(profile, layout_target_profile("aarch64-apple-darwin")) { return LAYOUT_PROFILE; }
+    if count < 0 { return LAYOUT_COUNT; }
+    if count > 9223372036854775807 / 8 { return LAYOUT_OVERFLOW; }
+    if count != 0 && decls == nil { return LAYOUT_UNSUPPORTED; }
+    if index < -1 { return LAYOUT_FIELD_INDEX; }
+
+    // A later sibling can still invalidate an already selected field.
+    var result NativeLayout;
+    var remaining i64 = budget;
+    var status i64 = layout_native_visit(t, decls, count, index, 0, nil, &remaining, &result, failure);
+    if status != LAYOUT_OK { return status; }
+    out.alignment = result.alignment; out.extent = result.extent; out.stride = result.stride;
+    out.offset = result.offset; out.storage_bytes = result.storage_bytes; out.value_bytes = result.value_bytes;
+    return LAYOUT_OK;
+}
+
+func layout_native_query(t *u8, profile *u8, decls *u8, count i64,
+                         index i64, out *NativeLayout) i64 {
+    return layout_native_walk(t, profile, decls, count, index, phase_node_limit(), out, nil);
+}

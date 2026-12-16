@@ -1,0 +1,99 @@
+{
+  "declarations": [
+    "struct Box<T> { value T; } var small Box<u8>;",
+    "struct Bytes { a u8; b u8; }",
+    "struct Pair { a i64; b i64; }",
+    "struct Mixed { flag bool; s i16; f f32; p *u8; cb fn(i64) i64; c closure() i64; }",
+    "struct Nested { head i64; inner Bytes; tail i64; }",
+    "struct Siblings { left Bytes; right Bytes; }",
+    "struct Odd { data [9]u8; end i64; }",
+    "struct Short { data [3]u8; end i64; }",
+    "struct Max { data [1152921504606846975]i64; }",
+    "struct Node { next *Node; }",
+    "struct Add { data [1152921504606846975]i64; extra i64; }",
+    "struct Round { data [9223372036854775807]u8; }",
+    "struct Empty {} enum Choice { Nothing, Some(Bytes) }",
+    "struct Twice { x i64; } struct Twice { y u8; }",
+    "struct Late { first u8; last Missing; }",
+    "struct Batch { first Bytes; items [2]Late; }",
+    "struct A { x A; } struct B { c C; } struct C { b B; }",
+    "struct Loop { x [1]Loop; }",
+    "var Missing i64; struct MissinG { x i64; } struct MissingMore { y i64; }"
+  ],
+  "widths": {
+    "i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "u64": 8,
+    "f32": 4, "f64": 8, "bool": 1, "*u8": 8, "*Node": 8, "*Choice": 8, "*Empty": 8,
+    "*Missing": 8, "*[0]u8": 8, "fn(i64) i64": 8, "closure() i64": 8,
+    "fn(Missing) void": 8, "closure(A) Choice": 8
+  },
+  "arrays": {
+    "[2]Bytes": [8, 32], "[2]Pair": [8, 32], "[3]u8": [1, 3], "[9]u8": [1, 9],
+    "[2][3]u8": [1, 6], "[3]f32": [4, 12],
+    "[1152921504606846975]i64": [8, 9223372036854775800],
+    "[9223372036854775807]u8": [1, 9223372036854775807]
+  },
+  "records": {
+    "Bytes": [16, {"a": [0, 8, 1], "b": [8, 8, 1]}],
+    "Pair": [16, {"a": [0, 8, 8], "b": [8, 8, 8]}],
+    "Box<u8>": [8, {"value": [0, 8, 1]}],
+    "LangGenerics": [80, {
+      "source": [0, 8, 8], "sources": [8, 8, 8], "load_include": [16, 8, 8],
+      "stage": [24, 8, 8], "template": [32, 8, 8], "args": [40, 8, 8],
+      "validating": [48, 8, 1], "closing": [56, 8, 1], "angle_depth": [64, 8, 8], "depth": [72, 8, 8]
+    }],
+    "Mixed": [48, {
+      "flag": [0, 8, 1], "s": [8, 8, 2], "f": [16, 8, 4], "p": [24, 8, 8],
+      "cb": [32, 8, 8], "c": [40, 8, 8]
+    }],
+    "Nested": [32, {"head": [0, 8, 8], "inner": [8, 16, 16], "tail": [24, 8, 8]}],
+    "Siblings": [32, {"left": [0, 16, 16], "right": [16, 16, 16]}],
+    "Odd": [24, {"data": [0, 16, 9], "end": [16, 8, 8]}],
+    "Short": [16, {"data": [0, 8, 3], "end": [8, 8, 8]}],
+    "Max": [9223372036854775800, {"data": [0, 9223372036854775800, 9223372036854775800]}],
+    "Node": [8, {"next": [0, 8, 8]}]
+  },
+  "constructors": {
+    "LoxRecovery": [32, "alloc(32)"], "GoExpr": [64, "calloc(1, 8 * 8)"],
+    "ZigBinding": [56, "alloc(56)"], "MdHtml": [24, "alloc(8 * 3)"],
+    "MdLine": [56, "alloc(8 * 7)"], "MdInline": [72, "alloc(8 * 9)"],
+    "MdBracket": [40, "alloc(8 * 5)"]
+  },
+  "controls": ["target Bytes 2 0 1", "legacy Odd 24 9", "legacy Mixed 48 8", "legacy LangGenerics 72"],
+  "refusals": [
+    ["u8", "nil", 2, "unsupported", "nil"],
+    ["void", "-1", 2, "unsupported"],
+    ["i128", "-1", 2, "unsupported"],
+    ["u128", "-1", 2, "unsupported"],
+    ["u8", "kind", 2, "unsupported", "type kind 99"],
+    ["Bytes", "no-table", 2, "unsupported"],
+    ["Missing", "-1", 6, "unresolved-name"],
+    ["Twice", "-1", 7, "ambiguous-name"],
+    ["Late", "0", 6, "unresolved-name", "Late.last -> Missing"],
+    ["Batch", "0", 6, "unresolved-name", "Batch.items[0].last -> Missing"],
+    ["[1]u8", "negative", 4, "count", "[-1]u8"],
+    ["Bytes", "negative-decls", 4, "count"],
+    ["Bad", "negative-fields", 4, "count"],
+    ["Bytes", "huge-decls", 5, "overflow"],
+    ["Bad", "huge-fields", 5, "overflow"],
+    ["[0]u8", "-1", 9, "empty-object"],
+    ["Empty", "-1", 9, "empty-object"],
+    ["Choice", "-1", 13, "tagged-payload"],
+    ["Pair", "-2", 8, "field-index"],
+    ["Pair", "2", 8, "field-index"],
+    ["i64", "0", 8, "field-index"],
+    ["*Node", "0", 8, "field-index"],
+    ["[2]Bytes", "0", 8, "field-index"],
+    ["u8", "bad-profile", 1, "profile"],
+    ["Bytes", "wasm", 1, "profile"],
+    ["u8", "no-profile", 1, "profile"],
+    ["[1152921504606846976]i64", "-1", 5, "overflow"],
+    ["[2][1152921504606846975]i64", "-1", 5, "overflow"],
+    ["Add", "0", 5, "overflow", "Add.extra -> i64"],
+    ["Round", "0", 5, "overflow", "Round.data -> [9223372036854775807]u8"],
+    ["A", "-1", 10, "cycle", "A.x -> A"],
+    ["B", "-1", 10, "cycle", "B.c.b -> B"],
+    ["Loop", "-1", 10, "cycle", "Loop.x[0] -> Loop"],
+    ["[1]u8", "one-visit", 12, "work-limit", "[1]u8[0] -> u8"],
+    ["Siblings", "six-visits", 12, "work-limit", "Siblings.right.b -> u8"]
+  ]
+}
