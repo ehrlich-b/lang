@@ -328,9 +328,11 @@ def inventory(compiler, baseline, receipt_path, out):
         fixtures = [row for group in groups for row in group]
         report = reconcile(rows, fixtures, arrays, modules, compare)
         audit = tmp / "audit"
-        subprocess.run([sys.executable, "-B", "test/run_layout_audit.py", "--output", audit],
+        subprocess.run([sys.executable, "-B", "test/run_layout_audit.py",
+                        "--baseline-compiler", baseline, "--output", audit],
                        check=True, env=dict(env, COMPILER=str(compiler)))
-        save(out / "audit.json", json.loads((audit / "receipt.json").read_text()))
+        audit_receipt, = audit.glob("lang-layout-audit-*/receipt.json")
+        save(out / "audit.json", json.loads(audit_receipt.read_text()))
         save(out / "inventory.json", dict(profile=host()[2], compilers=identities,
             baseline_revision=revision, baseline_receipt_sha256=digest(receipt_path),
             observed_bytes="LLVM load width in an isolated direct field accessor. Unknown for aggregates and refusals.",

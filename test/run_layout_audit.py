@@ -14,7 +14,8 @@ from native_inventory import FIXTURES, kernel_inputs
 ROOT = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, help='artifact parent outside the checkout')
-parser.add_argument('--baseline-compiler', type=Path, help='verified pre-change compiler')
+parser.add_argument('--baseline-compiler', type=Path, required=True,
+                    help='verified pre-change compiler (required for legacy byte preservation)')
 args = parser.parse_args()
 if args.output:
     parent = args.output.resolve()
@@ -95,9 +96,7 @@ for target in ('linux', 'macos'):
     for i, sources in enumerate([*FIXTURES, kernel_inputs()]):
         tag = f'legacy-{target}-{i}'
         variants = {}
-        tools = [('candidate', compiler)]
-        if args.baseline_compiler:
-            tools.insert(0, ('baseline', str(args.baseline_compiler.resolve())))
+        tools = [('baseline', str(args.baseline_compiler.resolve())), ('candidate', compiler)]
         for version, tool in tools:
             for profile in ('unset', 'bootstrap-internal-v1'):
                 env = dict(base, LANGOS=target)
@@ -106,7 +105,7 @@ for target in ('linux', 'macos'):
                 else:
                     env['LANG_LAYOUT_PROFILE'] = profile
                 variants[version + '-' + profile] = emit(tag + '-' + version + '-' + profile, sources, env, tool)
-        canonical = next(iter(variants.values()))
+        canonical = variants['baseline-unset']
         for name, data in variants.items():
             require(tag + '-equal-' + name, data == canonical)
         comparisons.append(dict(name=tag, inputs=[str(s) for s in sources],

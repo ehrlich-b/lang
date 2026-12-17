@@ -57,8 +57,8 @@ self-compilation under this profile remain refused until separately admitted.
 
 The default remains `bootstrap-internal-v1`; unset and explicit legacy output
 must compare byte-for-byte. `test/run_layout_audit.py --baseline-compiler PATH`
-compares both native targets on the eight native-query fixture groups and the
-same current compiler sources, and exercises admission, ABI and warm-cache
+requires a verified pre-change compiler and compares both native targets on the
+eight native-query fixture groups and the same current compiler sources, and exercises admission, ABI and warm-cache
 refusals. Linux execution does not substitute for Darwin host execution.
 
 Machine address width, language pointer slot size, execution target and output
