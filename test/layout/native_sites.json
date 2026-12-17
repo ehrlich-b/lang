@@ -1,0 +1,941 @@
+{
+  "units": "Bytes. Step and copy describe current operations. Required gives the proposed bound. Shared lowering applies to every corresponding record use.",
+  "scope": "src, std, the seven reader implementations and the named layout probes. Untyped addresses from other clients or external C are unknown.",
+  "traces": "Each change maps to source paths and line numbers in that record's callers. Aliases and declarations document cases without live indexing or construction.",
+  "shared": {
+    "LLVM field access": {
+      "request": "get_field_offset and field type",
+      "charge": "none found",
+      "allocation": "enclosing object",
+      "step": "enclosing stride",
+      "offset": "sum max(8, get_type_size)",
+      "copy": "aggregate words only",
+      "required": "offset + accessed width <= extent",
+      "disposition": "Use the same reservations for reads, writes and address taking. Preserve the address of a nested aggregate. Narrow both sides of scalar accesses together.",
+      "absent": "No independent field allocation.",
+      "callers": [
+        {"path": "src/codegen_llvm.lang", "line": 3509, "function": "llvm_emit_expr_inner", "source": "var field_offset i64 = get_field_offset(struct_decl, field_name, field_len);", "use": "use checked offsets"},
+        {"path": "src/codegen_llvm.lang", "line": 3960, "function": "llvm_emit_expr_inner", "source": "var field_offset i64 = get_field_offset(struct_decl, field_name, field_len);", "use": "use checked offsets"},
+        {"path": "src/codegen_llvm.lang", "line": 5712, "function": "llvm_emit_stmt_inner", "source": "var field_offset i64 = get_field_offset(struct_decl, field_name, field_len);", "use": "use checked offsets"},
+        {"path": "src/codegen_llvm.lang", "line": 4014, "function": "llvm_emit_expr_inner", "source": "llvm_emit_str(\" = load i64, i64* %t\");", "use": "select scalar memory width instead of unconditional i64"},
+        {"path": "src/codegen_llvm.lang", "line": 5818, "function": "llvm_emit_stmt_inner", "source": "llvm_emit_str(\"    store i64 \");", "use": "select scalar memory width instead of unconditional i64"},
+        {"path": "src/codegen_llvm.lang", "line": 5807, "function": "llvm_emit_stmt_inner", "source": "copy_i = copy_i + 8;", "use": "bound aggregate field copies by child extent"}
+      ]
+    },
+    "LLVM aggregate storage": {
+      "request": "get_struct_size or get_enum_size",
+      "charge": "none found",
+      "allocation": "local, argument or indexed object",
+      "step": "aggregate extent, recursively for arrays",
+      "offset": "index * stride",
+      "copy": "indexed bytes, otherwise words",
+      "required": "complete object in both source and destination, including final partial word",
+      "disposition": "Migrate GEP, pointer scaling, stack extent/alignment and all generated copies together. Reject unproved tails.",
+      "absent": "No allocator charge for stack objects.",
+      "callers": [
+        {"path": "src/codegen_llvm.lang", "line": 995, "function": "llvm_aggregate_type_size", "source": "if sd != nil { return get_struct_size(sd); }", "use": "step by checked aggregate or element stride"},
+        {"path": "src/codegen_llvm.lang", "line": 1666, "function": "llvm_emit_index_storage_type", "source": "var storage_size i64 = llvm_storage_size(t, llvm_layout_node);", "use": "step by checked aggregate or element stride"},
+        {"path": "src/codegen_llvm.lang", "line": 1674, "function": "llvm_emit_index_storage_type", "source": "var size i64 = llvm_aggregate_type_size(t);", "use": "step by checked aggregate or element stride"},
+        {"path": "src/codegen_llvm.lang", "line": 1692, "function": "llvm_emit_pointer_step_type", "source": "llvm_emit_index_storage_type(t);", "use": "step by checked aggregate or element stride"},
+        {"path": "src/codegen_llvm.lang", "line": 5040, "function": "llvm_emit_stmt_inner", "source": "alloc_size = get_struct_size(struct_decl);", "use": "allocate and copy the complete local"},
+        {"path": "src/codegen_llvm.lang", "line": 5346, "function": "llvm_emit_stmt_inner", "source": "while copy_i < alloc_size {", "use": "allocate and copy the complete local"},
+        {"path": "src/codegen_llvm.lang", "line": 5394, "function": "llvm_emit_stmt_inner", "source": "copy_i = copy_i + 8;", "use": "allocate and copy the complete local"},
+        {"path": "src/codegen_llvm.lang", "line": 5580, "function": "llvm_emit_stmt_inner", "source": "var aggregate_size i64 = llvm_aggregate_type_size(elem_type);", "use": "copy each byte of the indexed element"},
+        {"path": "src/codegen_llvm.lang", "line": 5601, "function": "llvm_emit_stmt_inner", "source": "while copy_i < aggregate_size {", "use": "copy each byte of the indexed element"},
+        {"path": "src/codegen_llvm.lang", "line": 5629, "function": "llvm_emit_stmt_inner", "source": "copy_i = copy_i + 1;", "use": "copy each byte of the indexed element"},
+        {"path": "src/codegen_llvm.lang", "line": 6104, "function": "llvm_emit_stmt_inner", "source": "aggregate_size = get_struct_size(struct_decl);", "use": "bound assignment words"},
+        {"path": "src/codegen_llvm.lang", "line": 6133, "function": "llvm_emit_stmt_inner", "source": "while copy_i < aggregate_size {", "use": "bound assignment words"},
+        {"path": "src/codegen_llvm.lang", "line": 6181, "function": "llvm_emit_stmt_inner", "source": "copy_i = copy_i + 8;", "use": "bound assignment words"},
+        {"path": "src/codegen_llvm.lang", "line": 6469, "function": "llvm_emit_func", "source": "var param_agg_size i64 = llvm_aggregate_type_size(ptype);", "use": "reserve and copy by-value parameters"},
+        {"path": "src/codegen_llvm.lang", "line": 6487, "function": "llvm_emit_func", "source": "while pcopy < param_agg_size {", "use": "reserve and copy by-value parameters"},
+        {"path": "src/codegen_llvm.lang", "line": 6533, "function": "llvm_emit_func", "source": "pcopy = pcopy + 8;", "use": "reserve and copy by-value parameters"}
+      ]
+    },
+    "Token": {
+      "request": "alloc(56)",
+      "charge": "none found",
+      "allocation": 56,
+      "step": "one object, vector of pointers",
+      "offset": "0..48 by 8",
+      "copy": 0,
+      "required": 56,
+      "disposition": "Keep the seven-word buffer returned as *u8. The accessor cast does not create another record.",
+      "absent": "No per-token realloc, indexed record array, malloc, calloc or whole-record memcpy found.",
+      "callers": [
+        {"path": "src/lexer.lang", "line": 229, "function": "tok_alloc", "source": "return alloc(56);  // 7 fields * 8 bytes", "use": "reserve seven words"},
+        {"path": "src/lexer.lang", "line": 159, "function": "tok_type", "source": "var t *Token = tok;", "use": "retain opaque pointer and typed view"},
+        {"path": "src/lexer.lang", "line": 334, "function": "make_token", "source": "var tok *u8 = tok_alloc();", "use": "retain opaque pointer and typed view"},
+        {"path": "src/lexer.lang", "line": 344, "function": "error_token", "source": "var tok *u8 = tok_alloc();", "use": "retain opaque pointer and typed view"},
+        {"path": "src/lexer.lang", "line": 628, "function": "scan_char", "source": "var tok *u8 = tok_alloc();", "use": "retain opaque pointer and typed view"},
+        {"path": "src/lexer.lang", "line": 770, "function": "scan_reader_macro", "source": "var tok *u8 = tok_alloc();", "use": "retain opaque pointer and typed view"}
+      ]
+    },
+    "raw registries": {
+      "request": "capacity * width, double capacity on growth",
+      "charge": "capacity * width",
+      "allocation": "capacity * 24",
+      "step": 24,
+      "offset": "0,8,16",
+      "copy": "old capacity * 24",
+      "required": "capacity <= byte limit / 24",
+      "disposition": "Preserve the name, length and declaration pointer slots. Growth moves entries, never the records referenced from +16.",
+      "absent": "No inline LangGenerics or reader objects. Index and visibility tables are independent words.",
+      "callers": [
+        {"path": "src/compiler_tables.lang", "line": 11, "function": "compiler_table_new", "source": "phase_charge(capacity * width);", "use": "charge new capacity and copy only old capacity"},
+        {"path": "src/compiler_tables.lang", "line": 12, "function": "compiler_table_new", "source": "var data *u8 = alloc(capacity * width);", "use": "charge new capacity and copy only old capacity"},
+        {"path": "src/compiler_tables.lang", "line": 21, "function": "compiler_table_grow", "source": "var storage *u8 = compiler_table_new(capacity * 2, width);", "use": "charge new capacity and copy only old capacity"},
+        {"path": "src/compiler_tables.lang", "line": 22, "function": "compiler_table_grow", "source": "memcpy(storage, data, capacity * width);", "use": "charge new capacity and copy only old capacity"},
+        {"path": "src/codegen.lang", "line": 429, "function": "cg_reserve_struct", "source": "cg_structs = compiler_table_grow(cg_structs, cg_struct_capacity, 24);", "use": "preserve 24-byte registry entries"},
+        {"path": "src/codegen.lang", "line": 437, "function": "cg_reserve_enum", "source": "cg_enums = compiler_table_grow(cg_enums, cg_enum_capacity, 24);", "use": "preserve 24-byte registry entries"},
+        {"path": "src/codegen.lang", "line": 506, "function": "cg_init_tables", "source": "cg_structs = compiler_table_new(cg_struct_capacity, 24);", "use": "preserve 24-byte registry entries"},
+        {"path": "src/codegen.lang", "line": 511, "function": "cg_init_tables", "source": "cg_enums = compiler_table_new(cg_enum_capacity, 24);", "use": "preserve 24-byte registry entries"}
+      ]
+    },
+    "pointer arrays": {
+      "request": "[1024]*u8 or [256]*u8",
+      "charge": "none found",
+      "allocation": "8192 or 2048 per global",
+      "step": 8,
+      "offset": "i * 8",
+      "copy": 0,
+      "required": "1024 or 256 words including nil terminator",
+      "disposition": "Keep pointer-sized slots when changing pointee layouts. Check the emitted global types.",
+      "absent": "Static storage, no dynamic growth, heap charge or record copy.",
+      "callers": [
+        {"path": "src/codegen.lang", "line": 237, "function": "global", "source": "var embedded_reader_names [1024]*u8 = [];    // [\"lang\", \"lisp\", nil, ...]", "use": "keep both 8192-byte reader tables"},
+        {"path": "src/codegen.lang", "line": 238, "function": "global", "source": "var embedded_reader_funcs [1024]*u8 = [];    // [reader_lang, reader_lisp, nil, ...]", "use": "keep both 8192-byte reader tables"},
+        {"path": "src/codegen.lang", "line": 1531, "function": "find_embedded_reader_func", "source": "var rname *u8 = embedded_reader_names[i];", "use": "keep both 8192-byte reader tables"},
+        {"path": "src/codegen.lang", "line": 1537, "function": "find_embedded_reader_func", "source": "return embedded_reader_funcs[i];", "use": "keep both 8192-byte reader tables"},
+        {"path": "src/main.lang", "line": 226, "function": "global", "source": "var kernel_modules [256]*u8 = [];", "use": "keep all three 2048-byte module tables"},
+        {"path": "src/main.lang", "line": 231, "function": "global", "source": "var kernel_builtin_modules [256]*u8 = [];  // Extension-less names: \"std/core\", ...", "use": "keep all three 2048-byte module tables"},
+        {"path": "src/main.lang", "line": 232, "function": "global", "source": "var kernel_builtin_asts [256]*u8 = [];     // Full AST strings: \"(program ...)\", ...", "use": "keep all three 2048-byte module tables"},
+        {"path": "src/main.lang", "line": 244, "function": "find_kernel_builtin", "source": "var mod *u8 = kernel_builtin_modules[i];", "use": "keep all three 2048-byte module tables"},
+        {"path": "src/main.lang", "line": 250, "function": "find_kernel_builtin", "source": "return kernel_builtin_asts[i];", "use": "keep all three 2048-byte module tables"},
+        {"path": "src/main.lang", "line": 264, "function": "has_kernel_module", "source": "var mod *u8 = kernel_modules[i];", "use": "keep all three 2048-byte module tables"}
+      ]
+    }
+  },
+  "records": {
+    "src/lang_generics.lang:LangGenerics": {
+      "request": "bytes = 80, alloc(bytes)",
+      "charge": 80,
+      "allocation": 80,
+      "step": 72,
+      "offset": "0..72 by 8, flags 48/56, angle_depth 64, depth 72",
+      "copy": 0,
+      "required": 80,
+      "disposition": "Preserve the charge, request and every address. A 72-byte object would lose depth. Change generated stride to 80 and flag loads and stores together.",
+      "absent": "Only pointer aliases found. No malloc, calloc, growth, pointer scaling, array, by-value copy or memcpy of this state.",
+      "changes": {
+        "size": [72, 80],
+        "stride": [72, 80],
+        "validating.load": [8, 1],
+        "closing.load": [8, 1]
+      },
+      "traces": {
+        "size": {"src/lang_generics.lang": [53, 54, 55, 64, 65, 326, 342, 347, 367, 395, 413]},
+        "stride": {"src/lang_generics.lang": [55, 177, 234, 247, 324, 385, 423], "src/parser.lang": [4541, 4542, 4576]},
+        "validating.load": {"src/lang_generics.lang": [62, 351, 378, 380]},
+        "closing.load": {"src/lang_generics.lang": [63, 334, 339, 340, 345]}
+      },
+      "callers": [
+        {"path": "src/lang_generics.lang", "line": 53, "function": "parse_generic_begin", "source": "var bytes i64 = 80;", "use": "keep charge and allocation at 80"},
+        {"path": "src/lang_generics.lang", "line": 54, "function": "parse_generic_begin", "source": "phase_charge(bytes);", "use": "keep charge and allocation at 80"},
+        {"path": "src/lang_generics.lang", "line": 55, "function": "parse_generic_begin", "source": "var state *LangGenerics = alloc(bytes);", "use": "keep charge and allocation at 80"},
+        {"path": "src/lang_generics.lang", "line": 62, "function": "parse_generic_begin", "source": "state.validating = false;", "use": "narrow validating reads and writes together at offset 48"},
+        {"path": "src/lang_generics.lang", "line": 63, "function": "parse_generic_begin", "source": "state.closing = false;", "use": "narrow closing reads and writes together at offset 56"},
+        {"path": "src/lang_generics.lang", "line": 64, "function": "parse_generic_begin", "source": "state.angle_depth = 0;", "use": "keep the angle depth word at offset 64"},
+        {"path": "src/lang_generics.lang", "line": 65, "function": "parse_generic_begin", "source": "state.depth = 0;", "use": "zero depth at 72 through byte 79"},
+        {"path": "src/parser.lang", "line": 4541, "function": "parse_program_impl", "source": "var saved_generics *LangGenerics = parse_generics;", "use": "save, reassign and restore pointer only"},
+        {"path": "src/parser.lang", "line": 4542, "function": "parse_program_impl", "source": "parse_generics = parse_generic_begin(inherited, load_include);", "use": "save, reassign and restore pointer only"},
+        {"path": "src/parser.lang", "line": 4576, "function": "parse_program_impl", "source": "parse_generics = saved_generics;", "use": "save, reassign and restore pointer only"},
+        {"path": "src/lang_generics.lang", "line": 177, "function": "parse_generic_include", "source": "var state *LangGenerics = parse_generics;", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 234, "function": "parse_generic_lookup", "source": "var state *LangGenerics = parse_generics;", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 247, "function": "parse_generic_binding", "source": "var params *u8 = parse_generics.template.params;", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 324, "function": "parse_generic_request", "source": "var state *LangGenerics = parse_generics;", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 385, "function": "parse_generic_materialize", "source": "var state *LangGenerics = parse_generics;", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 423, "function": "parse_generic_at_declaration", "source": "var templ *LangGenericTemplate = parse_generic_local(parse_generics.source, parse_peek());", "use": "keep borrowed parser state and pointers"},
+        {"path": "src/lang_generics.lang", "line": 326, "function": "parse_generic_request", "source": "state.angle_depth = state.angle_depth + 1;", "use": "keep the angle depth word at offset 64"},
+        {"path": "src/lang_generics.lang", "line": 334, "function": "parse_generic_request", "source": "if state.closing || !parse_match(TOKEN_COMMA) { break; }", "use": "narrow closing reads and writes together at offset 56"},
+        {"path": "src/lang_generics.lang", "line": 339, "function": "parse_generic_request", "source": "if state.closing {", "use": "narrow closing reads and writes together at offset 56"},
+        {"path": "src/lang_generics.lang", "line": 340, "function": "parse_generic_request", "source": "state.closing = false;", "use": "narrow closing reads and writes together at offset 56"},
+        {"path": "src/lang_generics.lang", "line": 342, "function": "parse_generic_request", "source": "if state.angle_depth == 1 || !parse_match(TOKEN_GTGT) {", "use": "keep the angle depth word at offset 64"},
+        {"path": "src/lang_generics.lang", "line": 345, "function": "parse_generic_request", "source": "state.closing = true;", "use": "narrow closing reads and writes together at offset 56"},
+        {"path": "src/lang_generics.lang", "line": 347, "function": "parse_generic_request", "source": "state.angle_depth = state.angle_depth - 1;", "use": "keep the angle depth word at offset 64"},
+        {"path": "src/lang_generics.lang", "line": 351, "function": "parse_generic_request", "source": "if state.validating { return templ.name; }", "use": "narrow validating reads and writes together at offset 48"},
+        {"path": "src/lang_generics.lang", "line": 378, "function": "parse_generic_validate", "source": "parse_generics.validating = true;", "use": "narrow validating reads and writes together at offset 48"},
+        {"path": "src/lang_generics.lang", "line": 380, "function": "parse_generic_validate", "source": "parse_generics.validating = false;", "use": "narrow validating reads and writes together at offset 48"},
+        {"path": "src/lang_generics.lang", "line": 367, "function": "parse_generic_request", "source": "return generic_stage_request(state.stage, key, templ, args, origin, state.depth + 1, phase_depth_limit());", "use": "read, write or clear depth at 72 through byte 79"},
+        {"path": "src/lang_generics.lang", "line": 395, "function": "parse_generic_materialize", "source": "state.depth = instance.depth;", "use": "read, write or clear depth at 72 through byte 79"},
+        {"path": "src/lang_generics.lang", "line": 413, "function": "parse_generic_materialize", "source": "state.depth = 0;", "use": "read, write or clear depth at 72 through byte 79"}
+      ]
+    },
+    "std/tok.lang:Tokenizer": {
+      "request": "alloc(TOK_STATE_SIZE)",
+      "charge": "none found",
+      "allocation": 272,
+      "step": 272,
+      "offset": "profile_boundaries at 176",
+      "copy": 272,
+      "required": 272,
+      "disposition": "Keep both reservations and the editor cursor copy. Coordinate the byte load with both flag stores.",
+      "absent": "No inline table, pointer scaling, growth, malloc or calloc of cursors found. The 512-byte diagnostic text is separate.",
+      "changes": {
+        "profile_boundaries.load": [8, 1]
+      },
+      "traces": {
+        "profile_boundaries.load": {"std/tok.lang": [124, 127, 167, 199, 632], "std/parser_editor.lang": [20, 21]}
+      },
+      "callers": [
+        {"path": "std/tok.lang", "line": 124, "function": "global", "source": "var TOK_STATE_SIZE i64 = 272;  // 34 fields * 8 bytes", "use": "keep state extent"},
+        {"path": "std/tok.lang", "line": 127, "function": "tok_new_state", "source": "var t *Tokenizer = alloc(TOK_STATE_SIZE);", "use": "keep state extent"},
+        {"path": "std/tok.lang", "line": 167, "function": "tok_new_state", "source": "t.profile_boundaries = false;", "use": "narrow profile flag reads and writes together"},
+        {"path": "std/tok.lang", "line": 199, "function": "tok_new_profile", "source": "t.profile_boundaries = true;", "use": "narrow profile flag reads and writes together"},
+        {"path": "std/tok.lang", "line": 632, "function": "tok_next", "source": "if t.profile_boundaries {", "use": "narrow profile flag reads and writes together"},
+        {"path": "std/parser_editor.lang", "line": 20, "function": "parser_editor_lex", "source": "var t *Tokenizer = alloc(TOK_STATE_SIZE);", "use": "keep private cursor and copy length"},
+        {"path": "std/parser_editor.lang", "line": 21, "function": "parser_editor_lex", "source": "memcpy(t, tokens, TOK_STATE_SIZE);", "use": "keep private cursor and copy length"}
+      ]
+    },
+    "test/layout/native/readers.lang:LoxRecovery": {
+      "request": "alloc(32)",
+      "charge": "none found",
+      "allocation": 32,
+      "step": 24,
+      "offset": "8,16 and errors 24",
+      "copy": 24,
+      "required": 32,
+      "disposition": "Keep 32 per constructor and 64 per probe pair. Raise indexed step and copy to 32. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [24, 32],
+        "stride": [24, 32],
+        "panic.load": [8, 1],
+        "previous_semi.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/lox/syntax.lang": [26, 27, 43, 45, 163, 201, 207, 208, 209], "example/lox/lower.lang": [418, 424, 426], "test/layout/native/readers.lang": [22, 33, 38], "test/layout/native/observe.c": [169]},
+        "stride": {"test/layout/native/readers.lang": [31, 32, 34, 38], "test/layout/native/observe.c": [169]},
+        "panic.load": {"example/lox/syntax.lang": [27, 43, 44, 62, 162, 198], "test/layout/native/readers.lang": [20, 23, 24, 26, 27, 28]},
+        "previous_semi.load": {"example/lox/syntax.lang": [27, 34, 63, 117, 141, 175, 182, 196], "example/lox/lower.lang": [420], "test/layout/native/readers.lang": [21, 24, 25, 26, 28]}
+      },
+      "callers": [
+        {"path": "example/lox/syntax.lang", "line": 26, "function": "lx_recovery", "source": "var r *LoxRecovery = alloc(32);", "use": "retain 32 bytes for the recovery state including errors at 24"},
+        {"path": "example/lox/syntax.lang", "line": 27, "function": "lx_recovery", "source": "r.tokens = tokens; r.panic = false; r.previous_semi = false; r.errors = 0;", "use": "initialize byte flags at 8 and 16 and zero the errors word at 24"},
+        {"path": "example/lox/syntax.lang", "line": 34, "function": "lx_advance", "source": "r.previous_semi = lx_at(r.tokens, \";\");", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 43, "function": "lx_expected", "source": "if r.panic || r.errors >= LOX_MAX_DIAGNOSTICS { return; }", "use": "read one byte at 8 and the errors word at 24 through 31"},
+        {"path": "example/lox/syntax.lang", "line": 44, "function": "lx_expected", "source": "r.panic = true;", "use": "narrow panic reads and writes together at offset 8"},
+        {"path": "example/lox/syntax.lang", "line": 45, "function": "lx_expected", "source": "r.errors = r.errors + 1;", "use": "increment the eight-byte errors counter at 24 within the 32-byte object"},
+        {"path": "example/lox/syntax.lang", "line": 62, "function": "lx_synchronize", "source": "r.panic = false;", "use": "narrow panic reads and writes together at offset 8"},
+        {"path": "example/lox/syntax.lang", "line": 63, "function": "lx_synchronize", "source": "while !tok_eof(r.tokens) && !r.previous_semi && !lx_decl_keyword(tok_text(r.tokens)) {", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 117, "function": "lx_recover_expression", "source": "r.previous_semi = false;", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 141, "function": "lx_recover_for", "source": "if body != nil { r.previous_semi = r.tokens.input[body.end - 1] == ';'; }", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 162, "function": "lx_recover_class", "source": "if r.panic { return; }", "use": "narrow panic reads and writes together at offset 8"},
+        {"path": "example/lox/syntax.lang", "line": 163, "function": "lx_recover_class", "source": "while !tok_eof(r.tokens) && !lx_at(r.tokens, \"}\") && r.errors < LOX_MAX_DIAGNOSTICS {", "use": "read errors at bytes 24 through 31 for the recovery limit"},
+        {"path": "example/lox/syntax.lang", "line": 175, "function": "lx_recover_decl", "source": "r.previous_semi = false;", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 182, "function": "lx_recover_decl", "source": "r.previous_semi = t.input[node.end - 1] == ';';", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 196, "function": "lx_recover_decl", "source": "else { r.previous_semi = false; }", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/syntax.lang", "line": 198, "function": "lx_recover_decl", "source": "if r.panic { lx_synchronize(r); }", "use": "narrow panic reads and writes together at offset 8"},
+        {"path": "example/lox/syntax.lang", "line": 201, "function": "lx_recover_block", "source": "while !tok_eof(r.tokens) && !lx_at(r.tokens, \"}\") && r.errors < LOX_MAX_DIAGNOSTICS {", "use": "read errors at bytes 24 through 31 for the recovery limit"},
+        {"path": "example/lox/syntax.lang", "line": 207, "function": "lx_recover_input", "source": "var r *LoxRecovery = lx_recovery(tokens);", "use": "retain 32 bytes for the recovery state including errors at 24"},
+        {"path": "example/lox/syntax.lang", "line": 208, "function": "lx_recover_input", "source": "while !tok_eof(tokens) && r.errors < LOX_MAX_DIAGNOSTICS { lx_recover_decl(r); }", "use": "read errors at bytes 24 through 31 for the recovery limit"},
+        {"path": "example/lox/syntax.lang", "line": 209, "function": "lx_recover_input", "source": "if r.errors == 0 { lx_expected(r, \"Expect expression.\"); }", "use": "test errors at bytes 24 through 31 before reporting a missing expression"},
+        {"path": "example/lox/lower.lang", "line": 418, "function": "lx_decls", "source": "var r *LoxRecovery = lx_recovery(p.tokens);", "use": "retain 32 bytes for the recovery state including errors at 24"},
+        {"path": "example/lox/lower.lang", "line": 420, "function": "lx_decls", "source": "r.previous_semi = p.text[item.end - 1] == ';';", "use": "narrow previous_semi reads and writes together at offset 16"},
+        {"path": "example/lox/lower.lang", "line": 424, "function": "lx_decls", "source": "r.errors = p.errors;", "use": "transfer the full errors word at bytes 24 through 31"},
+        {"path": "example/lox/lower.lang", "line": 426, "function": "lx_decls", "source": "p.errors = r.errors;", "use": "transfer the full errors word at bytes 24 through 31"},
+        {"path": "test/layout/native/readers.lang", "line": 20, "function": "probe_LoxRecovery", "source": "layout_offset(&p[0].panic);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 21, "function": "probe_LoxRecovery", "source": "layout_offset(&p[0].previous_semi);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 22, "function": "probe_LoxRecovery", "source": "layout_offset(&p[0].errors);", "use": "keep errors at 24 through 31 before the next object at 32"},
+        {"path": "test/layout/native/readers.lang", "line": 23, "function": "probe_LoxRecovery", "source": "p[0].panic = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 24, "function": "probe_LoxRecovery", "source": "layout_snapshot(p[0].panic, p[0].previous_semi);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 25, "function": "probe_LoxRecovery", "source": "p[0].previous_semi = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 26, "function": "probe_LoxRecovery", "source": "layout_snapshot(p[0].panic, p[0].previous_semi);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 27, "function": "probe_LoxRecovery", "source": "p[0].panic = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 28, "function": "probe_LoxRecovery", "source": "layout_snapshot(p[0].panic, p[0].previous_semi);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 31, "function": "probe_LoxRecovery", "source": "p[1].tokens = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 32, "function": "probe_LoxRecovery", "source": "layout_pointer(&p[1].tokens);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 33, "function": "probe_LoxRecovery", "source": "p[0].errors = 42;", "use": "keep errors at 24 through 31 before the next object at 32"},
+        {"path": "test/layout/native/readers.lang", "line": 34, "function": "probe_LoxRecovery", "source": "layout_pointer(&p[1].tokens);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 38, "function": "probe_copy_LoxRecovery", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 169, "function": "readers", "source": "READER(LoxRecovery, 32);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:GoExpr": {
+      "request": "calloc(1, 8 * 8)",
+      "charge": "none found",
+      "allocation": 64,
+      "step": 56,
+      "offset": "48,56",
+      "copy": 56,
+      "required": 64,
+      "disposition": "Keep 64 per constructor and 128 per probe pair. Raise indexed step and copy to 64. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [56, 64],
+        "stride": [56, 64],
+        "constant.load": [8, 1],
+        "builtin_len.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/go/reader.lang": [420, 425, 434, 439, 462, 472, 473, 650, 663, 669, 684], "test/layout/native/readers.lang": [60, 62, 63, 64, 66, 71, 76], "test/layout/native/observe.c": [170]},
+        "stride": {"test/layout/native/readers.lang": [69, 70, 72, 76], "test/layout/native/observe.c": [170]},
+        "constant.load": {"example/go/reader.lang": [426, 671, 675, 715, 753], "test/layout/native/readers.lang": [59, 61, 62, 64, 65, 66]},
+        "builtin_len.load": {"example/go/reader.lang": [473, 663, 669], "test/layout/native/readers.lang": [60, 62, 63, 64, 66, 71]}
+      },
+      "callers": [
+        {"path": "example/go/reader.lang", "line": 420, "function": "g_expr_value", "source": "var e *GoExpr = calloc(1, 8 * 8);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 425, "function": "g_expr_constant", "source": "var e *GoExpr = g_expr_value(value, typ);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 426, "function": "g_expr_constant", "source": "e.constant = true;", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 434, "function": "g_expr_slot", "source": "var e *GoExpr = g_expr_value(ast_call1(\"go_load\", slot), typ);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 439, "function": "g_caster", "source": "var e *GoExpr = g_expr_value(ast_call1(\"go_caster\", ast_int(typ)), -1);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 462, "function": "g_read_name", "source": "var e *GoExpr = g_expr_value(nil, -1);", "use": "retain the pointer to the full zero-initialized 64-byte object"},
+        {"path": "example/go/reader.lang", "line": 472, "function": "g_read_name", "source": "var e *GoExpr = g_expr_value(ast_call2(\"go_builtin\", ast_string(name), ast_int(16)), 16);", "use": "retain the pointer to the full zero-initialized 64-byte object"},
+        {"path": "example/go/reader.lang", "line": 473, "function": "g_read_name", "source": "e.builtin_len = streq(name, \"len\");", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 650, "function": "g_selector", "source": "var target *GoExpr = g_expr_value(nil, -1);", "use": "retain the pointer to the full zero-initialized 64-byte object"},
+        {"path": "example/go/reader.lang", "line": 663, "function": "g_postfix", "source": "if (e.cast_type >= 0 || e.builtin_len) && vec_len(items) == 1 && !deferred && g_get(n, \"spread\") == nil {", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 669, "function": "g_postfix", "source": "if e.builtin_len {", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 671, "function": "g_postfix", "source": "if arg.constant { return g_expr_constant(call, 1); }", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 675, "function": "g_postfix", "source": "return g_numeric_expr(call, e.cast_type, arg.constant && kind >= 1 && kind <= 14);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 684, "function": "g_postfix", "source": "var indexed *GoExpr = g_expr_value(ast_call3(\"go_index\", value, index, ast_bool(pair)), -1);", "use": "retain the pointer to the full zero-initialized 64-byte object"},
+        {"path": "example/go/reader.lang", "line": 715, "function": "g_prefix_expr", "source": "return g_numeric_expr(ast_call2(\"go_unary\", ast_string(n.text), value), e.typ, e.constant);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "example/go/reader.lang", "line": 753, "function": "g_binary", "source": "return g_numeric_expr(ast_call3(\"go_binary\", ast_string(op), lhs, rhs), typ, a.constant && b.constant);", "use": "preserve zero-filled flags through expression aliases"},
+        {"path": "test/layout/native/readers.lang", "line": 59, "function": "probe_GoExpr", "source": "layout_offset(&p[0].constant);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 60, "function": "probe_GoExpr", "source": "layout_offset(&p[0].builtin_len);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 61, "function": "probe_GoExpr", "source": "p[0].constant = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 62, "function": "probe_GoExpr", "source": "layout_snapshot(p[0].constant, p[0].builtin_len);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 63, "function": "probe_GoExpr", "source": "p[0].builtin_len = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 64, "function": "probe_GoExpr", "source": "layout_snapshot(p[0].constant, p[0].builtin_len);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 65, "function": "probe_GoExpr", "source": "p[0].constant = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 66, "function": "probe_GoExpr", "source": "layout_snapshot(p[0].constant, p[0].builtin_len);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 69, "function": "probe_GoExpr", "source": "p[1].value = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 70, "function": "probe_GoExpr", "source": "layout_pointer(&p[1].value);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 71, "function": "probe_GoExpr", "source": "p[0].builtin_len = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 72, "function": "probe_GoExpr", "source": "layout_pointer(&p[1].value);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 76, "function": "probe_copy_GoExpr", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 170, "function": "readers", "source": "READER(GoExpr, 64);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:ZigBinding": {
+      "request": "alloc(56)",
+      "charge": "none found",
+      "allocation": 56,
+      "step": 48,
+      "offset": "16,40,48",
+      "copy": 48,
+      "required": 56,
+      "disposition": "Keep 56 per constructor and 112 per probe pair. Raise indexed step and copy to 56. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [48, 56],
+        "stride": [48, 56],
+        "mutable.load": [8, 1],
+        "used.load": [8, 1],
+        "changed.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/zig/reader.lang": [395, 402, 403, 411, 412, 1032], "test/layout/native/readers.lang": [96, 98, 99, 100, 102, 107, 112], "test/layout/native/observe.c": [171]},
+        "stride": {"test/layout/native/readers.lang": [105, 106, 108, 112], "test/layout/native/observe.c": [171]},
+        "mutable.load": {"example/zig/reader.lang": [397, 412, 1025], "test/layout/native/readers.lang": [92]},
+        "used.load": {"example/zig/reader.lang": [401, 413, 738, 1029], "test/layout/native/readers.lang": [95, 97, 98, 100, 101, 102]},
+        "changed.load": {"example/zig/reader.lang": [402, 412, 1032], "test/layout/native/readers.lang": [96, 98, 99, 100, 102, 107]}
+      },
+      "callers": [
+        {"path": "example/zig/reader.lang", "line": 395, "function": "zig_bind", "source": "var b *ZigBinding = alloc(56);", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 397, "function": "zig_bind", "source": "b.mutable = mutable;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 401, "function": "zig_bind", "source": "b.used = false;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 402, "function": "zig_bind", "source": "b.changed = false;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 403, "function": "zig_bind", "source": "map_set(scope.bindings, node.text, b);", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 411, "function": "zig_validate_bindings", "source": "var binding *ZigBinding = map_get(scope.bindings, vec_get(keys, i));", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 412, "function": "zig_validate_bindings", "source": "if binding.mutable && !binding.changed { zig_fail(binding.source, \"mutable local is never changed\"); }", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 413, "function": "zig_validate_bindings", "source": "if !binding.used { zig_fail(binding.source, \"unused local binding\"); }", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 738, "function": "zig_atom", "source": "local.used = true;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 1025, "function": "zig_assign", "source": "if binding == nil || !binding.mutable { zig_fail(target, \"assignment needs a mutable local\"); }", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 1029, "function": "zig_assign", "source": "binding.used = true;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "example/zig/reader.lang", "line": 1032, "function": "zig_assign", "source": "binding.changed = true;", "use": "keep binding pointers in scope maps and update all flag operations"},
+        {"path": "test/layout/native/readers.lang", "line": 92, "function": "probe_ZigBinding", "source": "layout_offset(&p[0].mutable);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 95, "function": "probe_ZigBinding", "source": "layout_offset(&p[0].used);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 96, "function": "probe_ZigBinding", "source": "layout_offset(&p[0].changed);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 97, "function": "probe_ZigBinding", "source": "p[0].used = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 98, "function": "probe_ZigBinding", "source": "layout_snapshot(p[0].used, p[0].changed);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 99, "function": "probe_ZigBinding", "source": "p[0].changed = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 100, "function": "probe_ZigBinding", "source": "layout_snapshot(p[0].used, p[0].changed);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 101, "function": "probe_ZigBinding", "source": "p[0].used = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 102, "function": "probe_ZigBinding", "source": "layout_snapshot(p[0].used, p[0].changed);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 105, "function": "probe_ZigBinding", "source": "p[1].ty = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 106, "function": "probe_ZigBinding", "source": "layout_pointer(&p[1].ty);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 107, "function": "probe_ZigBinding", "source": "p[0].changed = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 108, "function": "probe_ZigBinding", "source": "layout_pointer(&p[1].ty);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 112, "function": "probe_copy_ZigBinding", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 171, "function": "readers", "source": "READER(ZigBinding, 56);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:MdHtml": {
+      "request": "alloc(8 * 3)",
+      "charge": "none found",
+      "allocation": 24,
+      "step": 16,
+      "offset": "8,16",
+      "copy": 16,
+      "required": 24,
+      "disposition": "Keep 24 per constructor and 48 per probe pair. Raise indexed step and copy to 24. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [16, 24],
+        "stride": [16, 24],
+        "interrupts.load": [8, 1],
+        "fold.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/commonmark/blocks.lang": [55, 58, 239], "test/layout/native/readers.lang": [124, 126, 127, 128, 130, 135, 140], "test/layout/native/observe.c": [172]},
+        "stride": {"test/layout/native/readers.lang": [133, 134, 136, 140], "test/layout/native/observe.c": [172]},
+        "interrupts.load": {"example/commonmark/blocks.lang": [57, 150, 173], "test/layout/native/readers.lang": [123, 125, 126, 128, 129, 130]},
+        "fold.load": {"example/commonmark/blocks.lang": [58, 239], "test/layout/native/readers.lang": [124, 126, 127, 128, 130, 135]}
+      },
+      "callers": [
+        {"path": "example/commonmark/blocks.lang", "line": 55, "function": "md_html_start", "source": "var start *MdHtml = alloc(8 * 3);", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "example/commonmark/blocks.lang", "line": 57, "function": "md_html_start", "source": "start.interrupts = interrupts;", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "example/commonmark/blocks.lang", "line": 58, "function": "md_html_start", "source": "start.fold = fold;", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "example/commonmark/blocks.lang", "line": 150, "function": "md_interrupts", "source": "return html != nil && html.interrupts;", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "example/commonmark/blocks.lang", "line": 173, "function": "md_lazy_open", "source": "return html == nil || (was_open && !html.interrupts);", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "example/commonmark/blocks.lang", "line": 239, "function": "md_read_html", "source": "if html.terminator != nil && md_find(line.text, html.terminator, html.fold) != nil { break; }", "use": "keep block-start pointer through interrupt and terminator checks"},
+        {"path": "test/layout/native/readers.lang", "line": 123, "function": "probe_MdHtml", "source": "layout_offset(&p[0].interrupts);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 124, "function": "probe_MdHtml", "source": "layout_offset(&p[0].fold);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 125, "function": "probe_MdHtml", "source": "p[0].interrupts = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 126, "function": "probe_MdHtml", "source": "layout_snapshot(p[0].interrupts, p[0].fold);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 127, "function": "probe_MdHtml", "source": "p[0].fold = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 128, "function": "probe_MdHtml", "source": "layout_snapshot(p[0].interrupts, p[0].fold);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 129, "function": "probe_MdHtml", "source": "p[0].interrupts = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 130, "function": "probe_MdHtml", "source": "layout_snapshot(p[0].interrupts, p[0].fold);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 133, "function": "probe_MdHtml", "source": "p[1].terminator = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 134, "function": "probe_MdHtml", "source": "layout_pointer(&p[1].terminator);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 135, "function": "probe_MdHtml", "source": "p[0].fold = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 136, "function": "probe_MdHtml", "source": "layout_pointer(&p[1].terminator);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 140, "function": "probe_copy_MdHtml", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 172, "function": "readers", "source": "READER(MdHtml, 24);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:MdLine": {
+      "request": "alloc(8 * 7)",
+      "charge": "none found",
+      "allocation": 56,
+      "step": 48,
+      "offset": "16,24 and source_end 48",
+      "copy": 48,
+      "required": 56,
+      "disposition": "Keep 56 per constructor and 112 per probe pair. Raise indexed step and copy to 56. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [48, 56],
+        "stride": [48, 56],
+        "newline.load": [8, 1],
+        "lazy.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/commonmark/lex.lang": [42, 49, 136, 157, 158], "example/commonmark/blocks.lang": [214, 426], "test/layout/native/readers.lang": [160, 171, 176], "test/layout/native/observe.c": [173]},
+        "stride": {"test/layout/native/readers.lang": [169, 170, 172, 176], "test/layout/native/observe.c": [173]},
+        "newline.load": {"example/commonmark/lex.lang": [45, 134], "example/commonmark/blocks.lang": [182], "test/layout/native/readers.lang": [156, 161, 162, 164, 165, 166]},
+        "lazy.load": {"example/commonmark/lex.lang": [46, 134, 142], "example/commonmark/blocks.lang": [130, 274, 304, 310, 336, 346, 347, 369, 406], "test/layout/native/readers.lang": [157, 162, 163, 164, 166]}
+      },
+      "callers": [
+        {"path": "example/commonmark/lex.lang", "line": 42, "function": "md_line", "source": "var line *MdLine = alloc(8 * 7);", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/lex.lang", "line": 45, "function": "md_line", "source": "line.newline = newline;", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/lex.lang", "line": 46, "function": "md_line", "source": "line.lazy = lazy;", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/lex.lang", "line": 49, "function": "md_line", "source": "line.source_end = 0;", "use": "keep the source_end word at bytes 48 through 55 in each line and cut"},
+        {"path": "example/commonmark/lex.lang", "line": 134, "function": "md_cut", "source": "var cut *MdLine = md_line(s, column, line.newline, line.lazy);", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/lex.lang", "line": 136, "function": "md_cut", "source": "cut.source_end = line.source_end;", "use": "keep the source_end word at bytes 48 through 55 in each line and cut"},
+        {"path": "example/commonmark/lex.lang", "line": 142, "function": "md_lazy_line", "source": "copy.lazy = true;", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/lex.lang", "line": 157, "function": "md_lines", "source": "line.source_end = end - text;", "use": "keep the source_end word at bytes 48 through 55 in each line and cut"},
+        {"path": "example/commonmark/lex.lang", "line": 158, "function": "md_lines", "source": "vec_push(lines, line);", "use": "preserve line pointers in vectors and reconstruct cuts by constructor"},
+        {"path": "example/commonmark/blocks.lang", "line": 130, "function": "md_setext", "source": "if shape.indent >= 4 || line.lazy { return 0; }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 182, "function": "md_add_line", "source": "if line.newline || force_newline { sb_char(out, 10); }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 214, "function": "md_read_indented", "source": "vec_push(pending, line);", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 274, "function": "md_read_paragraph", "source": "if !line.lazy && md_interrupts(line) { break; }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 304, "function": "md_read_quote", "source": "if shape.kind == MD_START_QUOTE && !line.lazy {", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 310, "function": "md_read_quote", "source": "if !open || (!line.lazy && md_interrupts(line)) { break; }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 336, "function": "md_read_item", "source": "if next.indent >= marker.width && !line.lazy && !(marker.empty && vec_len(child) == 1 && blank_start >= 0) {", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 346, "function": "md_read_item", "source": "if (!line.lazy && (next.kind == MD_START_BULLET || next.kind == MD_START_ORDERED)) ||", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 347, "function": "md_read_item", "source": "!open || blank_start >= 0 || (!line.lazy && md_interrupts(line)) { break; }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 369, "function": "md_read_list", "source": "if line.lazy || shape.kind != first_shape.kind { break; }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 406, "function": "md_blocks", "source": "if depth >= 128 || line.lazy { block = md_read_paragraph(cursor, refs, true); }", "use": "retain vector pointers and read one byte per line flag"},
+        {"path": "example/commonmark/blocks.lang", "line": 426, "function": "md_blocks", "source": "block.end = md_at(lines, cursor.index - 1).source_end;", "use": "read source_end at bytes 48 through 55 through the line vector"},
+        {"path": "test/layout/native/readers.lang", "line": 156, "function": "probe_MdLine", "source": "layout_offset(&p[0].newline);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 157, "function": "probe_MdLine", "source": "layout_offset(&p[0].lazy);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 160, "function": "probe_MdLine", "source": "layout_offset(&p[0].source_end);", "use": "keep source_end at 48 through 55 before the next object at 56"},
+        {"path": "test/layout/native/readers.lang", "line": 161, "function": "probe_MdLine", "source": "p[0].newline = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 162, "function": "probe_MdLine", "source": "layout_snapshot(p[0].newline, p[0].lazy);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 163, "function": "probe_MdLine", "source": "p[0].lazy = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 164, "function": "probe_MdLine", "source": "layout_snapshot(p[0].newline, p[0].lazy);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 165, "function": "probe_MdLine", "source": "p[0].newline = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 166, "function": "probe_MdLine", "source": "layout_snapshot(p[0].newline, p[0].lazy);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 169, "function": "probe_MdLine", "source": "p[1].text = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 170, "function": "probe_MdLine", "source": "layout_pointer(&p[1].text);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 171, "function": "probe_MdLine", "source": "p[0].source_end = 42;", "use": "keep source_end at 48 through 55 before the next object at 56"},
+        {"path": "test/layout/native/readers.lang", "line": 172, "function": "probe_MdLine", "source": "layout_pointer(&p[1].text);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 176, "function": "probe_copy_MdLine", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 173, "function": "readers", "source": "READER(MdLine, 56);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:MdInline": {
+      "request": "alloc(8 * 9)",
+      "charge": "none found",
+      "allocation": 72,
+      "step": 64,
+      "offset": "56,64",
+      "copy": 64,
+      "required": 72,
+      "disposition": "Keep 72 per constructor and 144 per probe pair. Raise indexed step and copy to 72. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [64, 72],
+        "stride": [64, 72],
+        "opens.load": [8, 1],
+        "closes.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/commonmark/inline.lang": [23, 32, 37, 40, 71, 80, 86, 101, 427], "test/layout/native/readers.lang": [200, 202, 203, 204, 206, 211, 216], "test/layout/native/observe.c": [174]},
+        "stride": {"test/layout/native/readers.lang": [209, 210, 212, 216], "test/layout/native/observe.c": [174]},
+        "opens.load": {"example/commonmark/inline.lang": [31, 70, 83, 86, 100, 426], "test/layout/native/readers.lang": [199, 201, 202, 204, 205, 206]},
+        "closes.load": {"example/commonmark/inline.lang": [32, 71, 80, 86, 101, 427], "test/layout/native/readers.lang": [200, 202, 203, 204, 206, 211]}
+      },
+      "callers": [
+        {"path": "example/commonmark/inline.lang", "line": 23, "function": "md_node", "source": "var node *MdInline = alloc(8 * 9);", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 31, "function": "md_node", "source": "node.opens = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 32, "function": "md_node", "source": "node.closes = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 37, "function": "md_insert", "source": "node.prev = after;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 40, "function": "md_insert", "source": "after.next = node;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 70, "function": "md_delimiter", "source": "node.opens = left && (node.marker == 42 || !right || md_unicode_punct(before));", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 71, "function": "md_delimiter", "source": "node.closes = right && (node.marker == 42 || !left || md_unicode_punct(after));", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 80, "function": "md_emphasis", "source": "if closer.length > 0 && closer.closes {", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 83, "function": "md_emphasis", "source": "if opener.opens && opener.length > 0 && opener.marker == closer.marker {", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 86, "function": "md_emphasis", "source": "if !multiple || (!opener.closes && !closer.opens) { break; }", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 100, "function": "md_emphasis", "source": "inner.opens = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 101, "function": "md_emphasis", "source": "inner.closes = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 426, "function": "md_inline", "source": "child.opens = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 427, "function": "md_inline", "source": "child.closes = false;", "use": "preserve linked nodes and delimiter aliases"},
+        {"path": "test/layout/native/readers.lang", "line": 199, "function": "probe_MdInline", "source": "layout_offset(&p[0].opens);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 200, "function": "probe_MdInline", "source": "layout_offset(&p[0].closes);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 201, "function": "probe_MdInline", "source": "p[0].opens = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 202, "function": "probe_MdInline", "source": "layout_snapshot(p[0].opens, p[0].closes);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 203, "function": "probe_MdInline", "source": "p[0].closes = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 204, "function": "probe_MdInline", "source": "layout_snapshot(p[0].opens, p[0].closes);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 205, "function": "probe_MdInline", "source": "p[0].opens = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 206, "function": "probe_MdInline", "source": "layout_snapshot(p[0].opens, p[0].closes);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 209, "function": "probe_MdInline", "source": "p[1].prev = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 210, "function": "probe_MdInline", "source": "layout_pointer(&p[1].prev);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 211, "function": "probe_MdInline", "source": "p[0].closes = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 212, "function": "probe_MdInline", "source": "layout_pointer(&p[1].prev);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 216, "function": "probe_copy_MdInline", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 174, "function": "readers", "source": "READER(MdInline, 72);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/readers.lang:MdBracket": {
+      "request": "alloc(8 * 5)",
+      "charge": "none found",
+      "allocation": 40,
+      "step": 32,
+      "offset": "24,32",
+      "copy": 32,
+      "required": 40,
+      "disposition": "Keep 40 per constructor and 80 per probe pair. Raise indexed step and copy to 40. Narrow every flag read and store together.",
+      "absent": "No production inline array, record pointer math, table resizing, extra malloc, raw record copy or by-value pass found. Generated indexed copies are exercised by the probes.",
+      "changes": {
+        "size": [32, 40],
+        "stride": [32, 40],
+        "image.load": [8, 1],
+        "active.load": [8, 1]
+      },
+      "traces": {
+        "size": {"example/commonmark/inline.lang": [394, 395, 399, 400, 405, 406, 408, 432, 433], "test/layout/native/readers.lang": [232, 234, 235, 236, 238, 243, 248], "test/layout/native/observe.c": [175]},
+        "stride": {"test/layout/native/readers.lang": [241, 242, 244, 248], "test/layout/native/observe.c": [175]},
+        "image.load": {"example/commonmark/inline.lang": [398, 412, 433], "test/layout/native/readers.lang": [231, 233, 234, 236, 237, 238]},
+        "active.load": {"example/commonmark/inline.lang": [399, 408, 433], "test/layout/native/readers.lang": [232, 234, 235, 236, 238, 243]}
+      },
+      "callers": [
+        {"path": "example/commonmark/inline.lang", "line": 394, "function": "md_inline", "source": "var entry *MdBracket = alloc(8 * 5);", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 395, "function": "md_inline", "source": "entry.previous = bracket;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 398, "function": "md_inline", "source": "entry.image = c == 33;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 399, "function": "md_inline", "source": "entry.active = true;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 400, "function": "md_inline", "source": "bracket = entry;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 405, "function": "md_inline", "source": "var opener *MdBracket = bracket;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 406, "function": "md_inline", "source": "bracket = bracket.previous;", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 408, "function": "md_inline", "source": "if opener.active { link = md_bracket_link(text, i, opener, refs); }", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 412, "function": "md_inline", "source": "if opener.image {", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 432, "function": "md_inline", "source": "while prior != nil {", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "example/commonmark/inline.lang", "line": 433, "function": "md_inline", "source": "if !prior.image { prior.active = false; }", "use": "preserve stack links and opener/prior aliases"},
+        {"path": "test/layout/native/readers.lang", "line": 231, "function": "probe_MdBracket", "source": "layout_offset(&p[0].image);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 232, "function": "probe_MdBracket", "source": "layout_offset(&p[0].active);", "use": "preserve the flag address"},
+        {"path": "test/layout/native/readers.lang", "line": 233, "function": "probe_MdBracket", "source": "p[0].image = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 234, "function": "probe_MdBracket", "source": "layout_snapshot(p[0].image, p[0].active);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 235, "function": "probe_MdBracket", "source": "p[0].active = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 236, "function": "probe_MdBracket", "source": "layout_snapshot(p[0].image, p[0].active);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 237, "function": "probe_MdBracket", "source": "p[0].image = false;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 238, "function": "probe_MdBracket", "source": "layout_snapshot(p[0].image, p[0].active);", "use": "read each flag as a byte"},
+        {"path": "test/layout/native/readers.lang", "line": 241, "function": "probe_MdBracket", "source": "p[1].previous = live;", "use": "keep next pointer beyond last field"},
+        {"path": "test/layout/native/readers.lang", "line": 242, "function": "probe_MdBracket", "source": "layout_pointer(&p[1].previous);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 243, "function": "probe_MdBracket", "source": "p[0].active = true;", "use": "store a single flag byte"},
+        {"path": "test/layout/native/readers.lang", "line": 244, "function": "probe_MdBracket", "source": "layout_pointer(&p[1].previous);", "use": "check the next pointer at the corrected stride"},
+        {"path": "test/layout/native/readers.lang", "line": 248, "function": "probe_copy_MdBracket", "source": "dst[0] = src[0];", "use": "copy full record"},
+        {"path": "test/layout/native/observe.c", "line": 175, "function": "readers", "source": "READER(MdBracket, 40);", "use": "keep two guarded records and a full-size destination"}
+      ]
+    },
+    "test/layout/native/overlap.lang:Bytes": {
+      "request": "alloc(32)",
+      "charge": "none found",
+      "allocation": 32,
+      "step": 8,
+      "offset": "a 0, b 8",
+      "copy": 0,
+      "required": 32,
+      "disposition": "Retain the pair allocation. Step by 16 so the second byte field cannot overwrite the next a. Use byte accesses.",
+      "absent": "No whole-record copy or growth in this program.",
+      "changes": {
+        "size": [8, 16],
+        "stride": [8, 16],
+        "a.load": [8, 1],
+        "b.load": [8, 1]
+      },
+      "traces": {
+        "size": {"test/layout/native/overlap.lang": [4, 6, 8]},
+        "stride": {"test/layout/native/overlap.lang": [5, 7]},
+        "a.load": {"test/layout/native/overlap.lang": [5, 7]},
+        "b.load": {"test/layout/native/overlap.lang": [6, 8]}
+      },
+      "callers": [
+        {"path": "test/layout/native/overlap.lang", "line": 4, "function": "main", "source": "var p *Bytes = alloc(32);", "use": "keep two disjoint elements"},
+        {"path": "test/layout/native/overlap.lang", "line": 5, "function": "main", "source": "p[1].a = 17;", "use": "keep two disjoint elements"},
+        {"path": "test/layout/native/overlap.lang", "line": 6, "function": "main", "source": "p[0].b = 42;", "use": "keep two disjoint elements"},
+        {"path": "test/layout/native/overlap.lang", "line": 7, "function": "main", "source": "if p[1].a != 17 { return 1; }", "use": "keep two disjoint elements"},
+        {"path": "test/layout/native/overlap.lang", "line": 8, "function": "main", "source": "return p[0].b;", "use": "keep two disjoint elements"}
+      ]
+    },
+    "test/layout/native/access.lang:Bytes": {
+      "request": "C reset(32), generated alloca[8]",
+      "charge": "none found",
+      "allocation": "32 for pair, 8 per stack slot",
+      "step": 8,
+      "offset": "a 0, b 8",
+      "copy": 8,
+      "required": 16,
+      "disposition": "Raise both stack slots, parameter and indexed copy lengths and pointer steps to 16, align to 8. Use byte loads and stores. Leave unsafe stack execution disabled.",
+      "absent": "No heap or growth in access, only guarded external buffers and compiler slots.",
+      "changes": {
+        "size": [8, 16],
+        "stride": [8, 16],
+        "a.load": [8, 1],
+        "b.load": [8, 1]
+      },
+      "traces": {
+        "size": {"test/layout/native/values.lang": [4, 5, 9, 10, 11, 80], "test/layout/native/observe.c": [123, 132, 206]},
+        "stride": {"test/layout/native/access.lang": [9, 10, 11, 12, 13], "test/layout/native/values.lang": [9, 61, 62, 63, 64, 65, 66, 80]},
+        "a.load": {"test/layout/native/access.lang": [9, 10, 11, 13], "test/layout/native/values.lang": [4, 5, 11, 62, 63, 64, 66]},
+        "b.load": {"test/layout/native/access.lang": [9, 11, 12, 13], "test/layout/native/values.lang": [5, 11, 43, 50, 52, 53, 61, 64, 65, 66]}
+      },
+      "callers": [
+        {"path": "test/layout/native/access.lang", "line": 9, "function": "probe_bytes", "source": "layout_addresses(&p[0], &p[0].b, &p[1], &p[1].a, p + 1);", "use": "separate indexed and pointer additions"},
+        {"path": "test/layout/native/access.lang", "line": 10, "function": "probe_bytes", "source": "p[1].a = 17;", "use": "separate indexed and pointer additions"},
+        {"path": "test/layout/native/access.lang", "line": 11, "function": "probe_bytes", "source": "layout_snapshot(p[0].b, p[1].a);", "use": "load one byte per field from separate elements"},
+        {"path": "test/layout/native/access.lang", "line": 12, "function": "probe_bytes", "source": "p[0].b = 42;", "use": "separate indexed and pointer additions"},
+        {"path": "test/layout/native/access.lang", "line": 13, "function": "probe_bytes", "source": "layout_snapshot(p[0].b, p[1].a);", "use": "load one byte per field from separate elements"},
+        {"path": "test/layout/native/values.lang", "line": 4, "function": "probe_bytes_arg", "source": "value.a = 99;", "use": "increase local and argument bounds"},
+        {"path": "test/layout/native/values.lang", "line": 5, "function": "probe_bytes_arg", "source": "return value.a + value.b;", "use": "increase local and argument bounds"},
+        {"path": "test/layout/native/values.lang", "line": 9, "function": "probe_bytes_local", "source": "var local Bytes = p[0];", "use": "increase local and argument bounds"},
+        {"path": "test/layout/native/values.lang", "line": 10, "function": "probe_bytes_local", "source": "var result i64 = probe_bytes_arg(local);", "use": "increase local and argument bounds"},
+        {"path": "test/layout/native/values.lang", "line": 11, "function": "probe_bytes_local", "source": "layout_local(result, local.a, local.b);", "use": "read byte fields within the 16-byte local"},
+        {"path": "test/layout/native/values.lang", "line": 43, "function": "probe_nested", "source": "layout_offset(&p[0].inner.b);", "use": "use the same byte width for nested b and its pointer alias"},
+        {"path": "test/layout/native/values.lang", "line": 50, "function": "probe_nested", "source": "if indirect == 0 { p[0].inner.b = 42; }", "use": "use the same byte width for nested b and its pointer alias"},
+        {"path": "test/layout/native/values.lang", "line": 52, "function": "probe_nested", "source": "var slot *u8 = &p[0].inner.b;", "use": "use the same byte width for nested b and its pointer alias"},
+        {"path": "test/layout/native/values.lang", "line": 53, "function": "probe_nested", "source": "*slot = 42;", "use": "use the same byte width for nested b and its pointer alias"},
+        {"path": "test/layout/native/values.lang", "line": 61, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1].b);", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 62, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0].a);", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 63, "function": "probe_rows_bytes", "source": "rows[1][0].a = 17;", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 64, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 65, "function": "probe_rows_bytes", "source": "rows[0][1].b = 42;", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 66, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "use byte accesses and keep adjacent rows disjoint"},
+        {"path": "test/layout/native/values.lang", "line": 80, "function": "probe_copy_bytes", "source": "func probe_copy_bytes(dst *Bytes, src *Bytes) void { dst[0] = src[0]; }", "use": "copy both slots"},
+        {"path": "test/layout/native/observe.c", "line": 123, "function": "values", "source": "copy(\"Bytes.copy\", 16, probe_copy_bytes);", "use": "preserve external bounds"},
+        {"path": "test/layout/native/observe.c", "line": 132, "function": "values", "source": "local(\"Bytes.local\", probe_bytes_local);", "use": "preserve external bounds"},
+        {"path": "test/layout/native/observe.c", "line": 206, "function": "layout_run", "source": "reset(kind ? \"Pair\" : \"Bytes\", fills[i], 32);", "use": "preserve external bounds"}
+      ]
+    },
+    "test/layout/native/values.lang:Nested": {
+      "request": "C reset(32)",
+      "charge": "none found",
+      "allocation": 32,
+      "step": 24,
+      "offset": "head 0, inner 8, inner.b 16, tail 16",
+      "copy": 0,
+      "required": 32,
+      "disposition": "Move tail to 24 and change step to 32. Keep inner.b at 16 and synchronize direct and indirect widths.",
+      "absent": "No heap, whole-record copy or resizing. External storage is already sufficient.",
+      "changes": {
+        "size": [24, 32],
+        "stride": [24, 32],
+        "inner.helper": [8, 16],
+        "tail.offset": [16, 24]
+      },
+      "traces": {
+        "size": {"test/layout/native/observe.c": [113], "test/layout/native/values.lang": [48]},
+        "stride": {"test/layout/native/values.lang": [45]},
+        "inner.helper": {"test/layout/native/values.lang": [42, 43, 50, 52, 53]},
+        "tail.offset": {"test/layout/native/values.lang": [44, 47, 48, 49, 55]}
+      },
+      "callers": [
+        {"path": "test/layout/native/values.lang", "line": 42, "function": "probe_nested", "source": "layout_offset(&p[0].inner);", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 43, "function": "probe_nested", "source": "layout_offset(&p[0].inner.b);", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 44, "function": "probe_nested", "source": "layout_offset(&p[0].tail);", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 45, "function": "probe_nested", "source": "layout_offset(&p[1]);", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 47, "function": "probe_nested", "source": "layout_snapshot(p[0].head, p[0].tail);", "use": "read the tail at 24 through 31 after reserving both slots of inner"},
+        {"path": "test/layout/native/values.lang", "line": 48, "function": "probe_nested", "source": "p[0].tail = 17;", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 49, "function": "probe_nested", "source": "layout_snapshot(p[0].head, p[0].tail);", "use": "read the tail at 24 through 31 after reserving both slots of inner"},
+        {"path": "test/layout/native/values.lang", "line": 50, "function": "probe_nested", "source": "if indirect == 0 { p[0].inner.b = 42; }", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 52, "function": "probe_nested", "source": "var slot *u8 = &p[0].inner.b;", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 53, "function": "probe_nested", "source": "*slot = 42;", "use": "separate nested access, tail and next object"},
+        {"path": "test/layout/native/values.lang", "line": 55, "function": "probe_nested", "source": "layout_snapshot(p[0].head, p[0].tail);", "use": "read the tail at 24 through 31 after reserving both slots of inner"},
+        {"path": "test/layout/native/observe.c", "line": 113, "function": "values", "source": "reset(i ? \"Nested.indirect\" : \"Nested.direct\", 0, 32);", "use": "preserve 32-byte payload"}
+      ]
+    },
+    "test/suite/304_generic_structs.lang:Box<u8>": {
+      "request": "local slot or external probe",
+      "charge": "none found",
+      "allocation": 8,
+      "step": 8,
+      "offset": 0,
+      "copy": 0,
+      "required": 8,
+      "disposition": "Use a byte load/store for value at offset zero, matching indexed u8 aliases. Recheck direct generic reads after truncation.",
+      "absent": "No heap, growth, memcpy or by-value Box<u8> parameter found.",
+      "changes": {
+        "value.load": [8, 1]
+      },
+      "traces": {
+        "value.load": {"test/suite/304_generic_structs.lang": [3, 5, 12]}
+      },
+      "callers": [
+        {"path": "test/suite/304_generic_structs.lang", "line": 3, "function": "main", "source": "var small Box<u8>;", "use": "keep reservation and narrow direct access"},
+        {"path": "test/suite/304_generic_structs.lang", "line": 5, "function": "main", "source": "small.value = 258;", "use": "keep reservation and narrow direct access"},
+        {"path": "test/suite/304_generic_structs.lang", "line": 12, "function": "main", "source": "return nested.value.value - 256 + cast(i64, small.value);", "use": "keep reservation and narrow direct access"}
+      ]
+    },
+    "test/layout/native/values.lang:Box<u8>": {
+      "request": "local slot or external probe",
+      "charge": "none found",
+      "allocation": 8,
+      "step": 8,
+      "offset": 0,
+      "copy": 0,
+      "required": 8,
+      "disposition": "Use a byte load/store for value at offset zero, matching indexed u8 aliases. Recheck direct generic reads after truncation.",
+      "absent": "No heap, growth, memcpy or by-value Box<u8> parameter found.",
+      "changes": {
+        "value.load": [8, 1]
+      },
+      "traces": {
+        "value.load": {"test/layout/native/values.lang": [32, 33, 34, 35, 38], "test/layout/native/observe.c": [108]}
+      },
+      "callers": [
+        {"path": "test/layout/native/values.lang", "line": 32, "function": "probe_box", "source": "var q *u8 = &small.value;", "use": "keep reservation and narrow direct access"},
+        {"path": "test/layout/native/values.lang", "line": 33, "function": "probe_box", "source": "if indexed == 0 { small.value = 258; }", "use": "keep reservation and narrow direct access"},
+        {"path": "test/layout/native/values.lang", "line": 34, "function": "probe_box", "source": "else { q[0] = 258; }", "use": "keep reservation and narrow direct access"},
+        {"path": "test/layout/native/values.lang", "line": 35, "function": "probe_box", "source": "var observed i64 = small.value;", "use": "keep reservation and narrow direct access"},
+        {"path": "test/layout/native/values.lang", "line": 38, "function": "probe_box", "source": "layout_width(observed, failed, q[0]);", "use": "keep reservation and narrow direct access"},
+        {"path": "test/layout/native/observe.c", "line": 108, "function": "values", "source": "reset(i ? \"Box.indexed\" : \"Box.direct\", 0xcc, 8);", "use": "retain one slot"}
+      ]
+    },
+    "test/layout/native/inventory.lang:Odd": {
+      "request": "declaration only",
+      "charge": "none found",
+      "allocation": "none",
+      "step": 24,
+      "offset": "data 0, end 9",
+      "copy": 0,
+      "required": 24,
+      "disposition": "Reserve 16 for nine bytes. Move end to 16 despite equal size. Reconcile any external data before reading it.",
+      "absent": "Synthetic declaration has no construction, access, allocation or copy.",
+      "changes": {
+        "end.offset": [9, 16]
+      },
+      "traces": {
+        "end.offset": {"test/layout/native/inventory.lang": [3]}
+      },
+      "callers": [
+        {"path": "test/layout/native/inventory.lang", "line": 3, "function": "global", "source": "struct Odd { data [9]u8; end i64; }", "use": "detect moved end"}
+      ]
+    },
+    "test/layout/native/inventory.lang:Choice": {
+      "request": "8 + max(8, maximum payload)",
+      "charge": "none found",
+      "allocation": "17 for enum, 9 for Long binding",
+      "step": 8,
+      "offset": "tag 0, payload 8, final word 16..23",
+      "copy": "two 8-byte words for Long",
+      "required": "24 enum and 16 binding for word copying, or exact bounded copies",
+      "disposition": "Block tagged migration. Construction writes through byte 23 and may overread Long. Match reads through byte 23 and overwrites its nine-byte binding. Decide tag, padding, Small aggregate and tail-copy policy first.",
+      "absent": "Declaration only. No live Choice producer or consumer. Inspected both lowering paths without executing them.",
+      "changes": {
+        "refusal": "tagged-payload"
+      },
+      "traces": {
+        "refusal": {"test/layout/native/inventory.lang": [2], "src/codegen.lang": [2737, 2754], "src/codegen_llvm.lang": [2135, 2136, 2158, 2171, 2186, 2195, 2214, 2262, 4538, 4553, 4587, 4592, 4649]}
+      },
+      "callers": [
+        {"path": "test/layout/native/inventory.lang", "line": 2, "function": "global", "source": "enum Choice { Empty, Small(Bytes), Long([9]u8) }", "use": "retain refusal"},
+        {"path": "src/codegen.lang", "line": 2737, "function": "get_enum_max_payload", "source": "var size i64 = get_type_size(vtype);", "use": "include tag and maximum payload"},
+        {"path": "src/codegen.lang", "line": 2754, "function": "get_enum_size", "source": "return 8 + max_payload;  // tag + payload", "use": "include tag and maximum payload"},
+        {"path": "src/codegen_llvm.lang", "line": 2135, "function": "llvm_emit_expr_inner", "source": "var enum_size i64 = get_enum_size(enum_decl);", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2136, "function": "llvm_emit_expr_inner", "source": "var enum_var *u8 = llvm_alloc_local_size(enum_size);", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2158, "function": "llvm_emit_expr_inner", "source": "llvm_emit_str(\" = ptrtoint \");", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2171, "function": "llvm_emit_expr_inner", "source": "llvm_emit_str(\"    store i64 \");", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2186, "function": "llvm_emit_expr_inner", "source": "payload_size = get_type_size(payload_type);", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2195, "function": "llvm_emit_expr_inner", "source": "llvm_emit_line(\", 8\");", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2214, "function": "llvm_emit_expr_inner", "source": "while copy_i < payload_size {", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 2262, "function": "llvm_emit_expr_inner", "source": "copy_i = copy_i + 8;", "use": "bound source and destination during construction"},
+        {"path": "src/codegen_llvm.lang", "line": 4538, "function": "llvm_emit_expr_inner", "source": "payload_size = get_type_size(payload_type);", "use": "bound payload and binding during match"},
+        {"path": "src/codegen_llvm.lang", "line": 4553, "function": "llvm_emit_expr_inner", "source": "llvm_emit_line(\", 8\");", "use": "bound payload and binding during match"},
+        {"path": "src/codegen_llvm.lang", "line": 4587, "function": "llvm_emit_expr_inner", "source": "llvm_emit_int(payload_size);", "use": "bound payload and binding during match"},
+        {"path": "src/codegen_llvm.lang", "line": 4592, "function": "llvm_emit_expr_inner", "source": "while copy_i < payload_size {", "use": "bound payload and binding during match"},
+        {"path": "src/codegen_llvm.lang", "line": 4649, "function": "llvm_emit_expr_inner", "source": "copy_i = copy_i + 8;", "use": "bound payload and binding during match"}
+      ]
+    },
+    "Bytes": {
+      "request": "C reset(64)",
+      "charge": "none found",
+      "allocation": 64,
+      "step": 8,
+      "offset": "row[0][1].b 16, row[1][0].a 16",
+      "copy": 0,
+      "required": 16,
+      "disposition": "Use 16 for Bytes. Separate b at 24 from the next row at 32.",
+      "absent": "No heap growth or whole-row copy.",
+      "changes": {
+        "helper_stride": [8, 16]
+      },
+      "traces": {
+        "helper_stride": {"test/layout/native/values.lang": [58, 59, 60, 61, 62, 63, 64, 65, 66], "test/layout/native/observe.c": [117]}
+      },
+      "callers": [
+        {"path": "test/layout/native/values.lang", "line": 58, "function": "probe_rows_bytes", "source": "func probe_rows_bytes(rows *[2]Bytes) void {", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 59, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 60, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 61, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1].b);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 62, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0].a);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 63, "function": "probe_rows_bytes", "source": "rows[1][0].a = 17;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 64, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/values.lang", "line": 65, "function": "probe_rows_bytes", "source": "rows[0][1].b = 42;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 66, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/observe.c", "line": 117, "function": "values", "source": "reset(\"Bytes.rows\", 0, 64);", "use": "keep 64-byte grid"}
+      ]
+    },
+    "[2]Bytes": {
+      "request": "C reset(64)",
+      "charge": "none found",
+      "allocation": 64,
+      "step": 16,
+      "offset": "row[0][1].b 16, row[1][0].a 16",
+      "copy": 0,
+      "required": 32,
+      "disposition": "Use 32 for [2]Bytes. Separate b at 24 from the next row at 32.",
+      "absent": "No heap growth or whole-row copy.",
+      "changes": {
+        "helper_stride": [16, 32]
+      },
+      "traces": {
+        "helper_stride": {"test/layout/native/values.lang": [58, 59, 60, 61, 62, 63, 64, 65, 66], "test/layout/native/observe.c": [117]}
+      },
+      "callers": [
+        {"path": "test/layout/native/values.lang", "line": 58, "function": "probe_rows_bytes", "source": "func probe_rows_bytes(rows *[2]Bytes) void {", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 59, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 60, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 61, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1].b);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 62, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0].a);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 63, "function": "probe_rows_bytes", "source": "rows[1][0].a = 17;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 64, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/values.lang", "line": 65, "function": "probe_rows_bytes", "source": "rows[0][1].b = 42;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 66, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/observe.c", "line": 117, "function": "values", "source": "reset(\"Bytes.rows\", 0, 64);", "use": "keep 64-byte grid"}
+      ]
+    },
+    "[2][2]Bytes": {
+      "request": "C reset(64)",
+      "charge": "none found",
+      "allocation": 64,
+      "step": 32,
+      "offset": "row[0][1].b 16, row[1][0].a 16",
+      "copy": 0,
+      "required": 64,
+      "disposition": "Use 64 for [2][2]Bytes. Separate b at 24 from the next row at 32.",
+      "absent": "No heap growth or whole-row copy.",
+      "changes": {
+        "helper_stride": [32, 64]
+      },
+      "traces": {
+        "helper_stride": {"test/layout/native/values.lang": [58, 59, 60, 61, 62, 63, 64, 65, 66], "test/layout/native/observe.c": [117]}
+      },
+      "callers": [
+        {"path": "test/layout/native/values.lang", "line": 58, "function": "probe_rows_bytes", "source": "func probe_rows_bytes(rows *[2]Bytes) void {", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 59, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 60, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0]);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 61, "function": "probe_rows_bytes", "source": "layout_offset(&rows[0][1].b);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 62, "function": "probe_rows_bytes", "source": "layout_offset(&rows[1][0].a);", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 63, "function": "probe_rows_bytes", "source": "rows[1][0].a = 17;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 64, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/values.lang", "line": 65, "function": "probe_rows_bytes", "source": "rows[0][1].b = 42;", "use": "use element stride 16 and row stride 32"},
+        {"path": "test/layout/native/values.lang", "line": 66, "function": "probe_rows_bytes", "source": "layout_snapshot(rows[0][1].b, rows[1][0].a);", "use": "load the last field of one row separately from the next row"},
+        {"path": "test/layout/native/observe.c", "line": 117, "function": "values", "source": "reset(\"Bytes.rows\", 0, 64);", "use": "keep 64-byte grid"}
+      ]
+    },
+    "f32": {
+      "request": "local [3]f32",
+      "charge": "none found",
+      "allocation": 12,
+      "step": 4,
+      "offset": "0,4,8",
+      "copy": 0,
+      "required": 4,
+      "disposition": "Treat 8 per f32 as legacy helper fallback. Preserve the existing float array, stores and loads at stride 4.",
+      "absent": "No heap, manual copy or table. No inference about scalar ABI.",
+      "changes": {
+        "helper_stride": [8, 4]
+      },
+      "traces": {
+        "helper_stride": {"src/codegen.lang": [2724], "src/codegen_llvm.lang": [941, 5033, 5178], "test/layout/f32_literal.lang": [3, 4, 5, 6]}
+      },
+      "callers": [
+        {"path": "src/codegen.lang", "line": 2724, "function": "get_type_size", "source": "return 8;  // default", "use": "distinguish fallback from memory width"},
+        {"path": "src/codegen_llvm.lang", "line": 941, "function": "llvm_storage_size", "source": "return storage.size;", "use": "retain scalar layout path"},
+        {"path": "src/codegen_llvm.lang", "line": 5033, "function": "llvm_emit_stmt_inner", "source": "alloc_size = llvm_storage_size(var_type, stmt);", "use": "retain scalar layout path"},
+        {"path": "src/codegen_llvm.lang", "line": 5178, "function": "llvm_emit_stmt_inner", "source": "var elem_bytes i64 = llvm_storage_size(lit_elem_type, stmt);", "use": "retain scalar layout path"},
+        {"path": "test/layout/f32_literal.lang", "line": 3, "function": "main", "source": "var floats [3]f32 = [1.5, 2.5, 3.0];", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 4, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[0]) != 1069547520 { return 1; }", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 5, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[1]) != 1075838976 { return 2; }", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 6, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[2]) != 1077936128 { return 3; }", "use": "preserve float element type"}
+      ]
+    },
+    "[3]f32": {
+      "request": "local [3]f32",
+      "charge": "none found",
+      "allocation": 12,
+      "step": 4,
+      "offset": "0,4,8",
+      "copy": 0,
+      "required": 12,
+      "disposition": "Treat 8 per f32 as legacy helper fallback. Preserve the existing float array, stores and loads at stride 4.",
+      "absent": "No heap, manual copy or table. No inference about scalar ABI.",
+      "changes": {
+        "helper_stride": [24, 12]
+      },
+      "traces": {
+        "helper_stride": {"src/codegen.lang": [2724], "src/codegen_llvm.lang": [941, 5033, 5178], "test/layout/f32_literal.lang": [3, 4, 5, 6]}
+      },
+      "callers": [
+        {"path": "src/codegen.lang", "line": 2724, "function": "get_type_size", "source": "return 8;  // default", "use": "distinguish fallback from memory width"},
+        {"path": "src/codegen_llvm.lang", "line": 941, "function": "llvm_storage_size", "source": "return storage.size;", "use": "retain scalar layout path"},
+        {"path": "src/codegen_llvm.lang", "line": 5033, "function": "llvm_emit_stmt_inner", "source": "alloc_size = llvm_storage_size(var_type, stmt);", "use": "retain scalar layout path"},
+        {"path": "src/codegen_llvm.lang", "line": 5178, "function": "llvm_emit_stmt_inner", "source": "var elem_bytes i64 = llvm_storage_size(lit_elem_type, stmt);", "use": "retain scalar layout path"},
+        {"path": "test/layout/f32_literal.lang", "line": 3, "function": "main", "source": "var floats [3]f32 = [1.5, 2.5, 3.0];", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 4, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[0]) != 1069547520 { return 1; }", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 5, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[1]) != 1075838976 { return 2; }", "use": "preserve float element type"},
+        {"path": "test/layout/f32_literal.lang", "line": 6, "function": "main", "source": "if __core_numeric(\"bitcast\", \"u32\", \"f32\", floats[2]) != 1077936128 { return 3; }", "use": "preserve float element type"}
+      ]
+    }
+  }
+}

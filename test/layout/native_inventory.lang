@@ -1,0 +1,160 @@
+// Test-only registration observer. The driver splices one call into a private
+// LLVM emitter. Tab-separated diagnostics go to stdout, IR to the requested file.
+func inventory_type(t *u8) void {
+    if t == nil { print("-"); return; }
+    var k i64 = type_kind(t);
+    if k == TYPE_BASE {
+        file_write(1, base_type_name(t), base_type_name_len(t));
+    } else if k == TYPE_ARRAY {
+        print("["); print_int(array_type_size(t)); print("]");
+        inventory_type(array_type_elem(t));
+    } else if k == TYPE_PTR {
+        print("*"); inventory_type(ptr_type_elem(t));
+    } else if k == TYPE_FUNC || k == TYPE_CLOSURE {
+        if k == TYPE_FUNC { print("fn("); } else { print("closure("); }
+        var i i64 = 0;
+        while i < func_type_param_count(t) {
+            if i != 0 { print(", "); }
+            inventory_type(vec_get(func_type_params(t), i));
+            i = i + 1;
+        }
+        print(") "); inventory_type(func_type_ret(t));
+    } else { print("unknown"); }
+}
+
+func inventory_number(n i64) void { print("\t"); print_int(n); }
+
+func inventory_result(status i64, row *NativeLayout) void {
+    print("\t"); print(layout_native_error(status));
+    inventory_number(row.alignment); inventory_number(row.extent);
+    inventory_number(row.stride); inventory_number(row.offset);
+    inventory_number(row.storage_bytes); inventory_number(row.value_bytes);
+}
+
+// A successful full walk proves resolution, acyclicity and positive sizes.
+// Leave room for get_type_size's double-width f32 fallback, even in arrays.
+func inventory_safe(t *u8, profile *u8, decls *u8, count i64) bool {
+    var row NativeLayout;
+    return layout_native_query(t, profile, decls, count, -1, &row) == LAYOUT_OK &&
+           row.extent <= 9223372036854775807 / 2 - 8;
+}
+
+func inventory_record(d *u8, profile *u8, decls *u8, count i64) void {
+    var t *u8 = base_type_alloc();
+    var tagged bool = node_kind(d) == NODE_ENUM_DECL;
+    var n i64 = 0;
+    print("D\t"); print(node_origin_source(d)); inventory_number(node_origin_line(d));
+    if tagged {
+        print("\tenum\t");
+        base_type_set_name(t, enum_decl_name(d));
+        base_type_set_name_len(t, enum_decl_name_len(d));
+        n = enum_decl_variant_count(d);
+    } else {
+        print("\tstruct\t");
+        base_type_set_name(t, struct_decl_name(d));
+        base_type_set_name_len(t, struct_decl_name_len(d));
+        n = struct_decl_field_count(d);
+    }
+    inventory_type(t); inventory_number(n);
+    var row NativeLayout;
+    var status i64 = layout_native_query(t, profile, decls, count, -1, &row);
+    inventory_result(status, &row);
+    var safe bool = inventory_safe(t, profile, decls, count);
+    var i i64 = 0;
+    if tagged && status == LAYOUT_TAGGED_PAYLOAD {
+        // Never lower a construction or match. Validate every payload before
+        // asking either recursive legacy helper about the enum.
+        safe = true;
+        while i < n {
+            var payload *u8 = enum_variant_type(get_enum_variant(enum_decl_variants(d), i));
+            if payload != nil && !inventory_safe(payload, profile, decls, count) { safe = false; }
+            i = i + 1;
+        }
+    }
+    if safe {
+        if tagged { inventory_number(get_enum_size(d)); }
+        else { inventory_number(get_struct_size(d)); }
+        inventory_number(get_type_size(t));
+    } else { print("\tunknown\tunknown"); }
+    if tagged && safe { inventory_number(get_enum_max_payload(d)); }
+    print("\t"); inventory_type(t);
+    if status != LAYOUT_OK {
+        var failure NativeFailure;
+        if layout_native_walk(t, profile, decls, count, -1, phase_node_limit(), &row, &failure) != status { exit(2); }
+        i = failure.depth;
+        var fields **u8 = &failure.fields;
+        while i > 0 {
+            i = i - 1;
+            var f *u8 = fields[i];
+            if f == nil { print("[0]"); }
+            else { print("."); file_write(1, struct_field_name(f), struct_field_name_len(f)); }
+        }
+        print(" -> "); inventory_type(failure.failed_type);
+    }
+    print("\n");
+
+    i = 0;
+    while i < n {
+        print("F\t");
+        if tagged {
+            var v *u8 = get_enum_variant(enum_decl_variants(d), i);
+            file_write(1, enum_variant_name(v), enum_variant_name_len(v));
+            var vt *u8 = enum_variant_type(v);
+            print("\t"); inventory_type(vt);
+            if safe && vt != nil { inventory_number(8); inventory_number(get_type_size(vt)); }
+            else { print("\tunknown\tunknown"); }
+        } else {
+            var field *u8 = get_struct_field(struct_decl_fields(d), i);
+            var name *u8 = struct_field_name(field);
+            var len i64 = struct_field_name_len(field);
+            file_write(1, name, len); print("\t"); inventory_type(struct_field_type(field));
+            if safe {
+                inventory_number(get_field_offset(d, name, len));
+                inventory_number(get_type_size(struct_field_type(field)));
+            } else { print("\tunknown\tunknown"); }
+        }
+        status = layout_native_query(t, profile, decls, count, i, &row);
+        inventory_result(status, &row); print("\n");
+        i = i + 1;
+    }
+}
+
+func native_inventory(argc i64, argv **u8) void {
+    var profile *u8 = layout_target_profile(cg_llvm_output_target());
+    var count i64 = cg_struct_count + cg_enum_count;
+    var decls **u8 = alloc(count * 8);
+    var i i64 = 0;
+    while i < count {
+        var entry *u8 = cg_structs + i * 24;
+        if i >= cg_struct_count { entry = cg_enums + (i - cg_struct_count) * 24; }
+        var slot **u8 = entry + 16;
+        decls[i] = *slot;
+        i = i + 1;
+    }
+    print("I\t"); print(profile); inventory_number(count); print("\n");
+    i = 0;
+    while i < count {
+        inventory_record(decls[i], profile, decls, count);
+        i = i + 1;
+    }
+    // The declarations-only process can also request each array dimension.
+    i = 1;
+    while i < argc {
+        var arg *u8 = argv[i];
+        if *arg == '[' {
+            var t *u8 = parse_type_from_string(arg, "<inventory>");
+            while t != nil {
+                print("A\t"); inventory_type(t);
+                var row NativeLayout;
+                var status i64 = layout_native_query(t, profile, decls, count, -1, &row);
+                inventory_result(status, &row);
+                if inventory_safe(t, profile, decls, count) { inventory_number(get_type_size(t)); }
+                else { print("\tunknown"); }
+                print("\n");
+                if type_kind(t) != TYPE_ARRAY { break; }
+                t = array_type_elem(t);
+            }
+        }
+        i = i + 1;
+    }
+}

@@ -1,0 +1,3 @@
+// Parsed only. In particular, never construct or match Long.
+enum Choice { Empty, Small(Bytes), Long([9]u8) }
+struct Odd { data [9]u8; end i64; }

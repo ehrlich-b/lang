@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the native layout API against literal byte counts and the reader probes."""
+"""Check the native layout API or inventory native records and compare LLVM IR."""
 import argparse
 import hashlib
 import json
@@ -208,14 +208,22 @@ def check_bad_path(text, spec, expected, children, objects, cases):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["api"])
+    parser.add_argument("mode", choices=["api", "inventory"])
     parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--baseline-compiler", type=Path)
+    parser.add_argument("--baseline-receipt", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     out = args.output.resolve()
     if out == ROOT or ROOT in out.parents:
         parser.error("use an output directory outside the checkout")
+    if args.mode == "inventory":
+        if not args.baseline_compiler or not args.baseline_receipt:
+            parser.error("inventory requires --baseline-compiler and --baseline-receipt")
+        from native_inventory import inventory
+        inventory(compiler, args.baseline_compiler.resolve(), args.baseline_receipt.resolve(), out)
+        return
     out.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)
     spec = json.loads(Path("test/layout/native_query.json").read_text())

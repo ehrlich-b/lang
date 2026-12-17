@@ -1,0 +1,52 @@
+// Link with the ordinary compiler inputs except main. Parse each source with
+// no includes or inherited generics and keep only its record declarations.
+// The source arena stays alive until the last query has finished.
+var add_reader_mode i64 = 0;
+func find_kernel_builtin(name *u8, len i64) *u8 { return nil; }
+func has_kernel_module(name *u8, len i64) i64 { return 0; }
+
+// This independent list survives a parser rejection or a dropped AST node.
+// Scan to EOF even in sources the host never includes.
+func inventory_index(path *u8, source *u8) void {
+    lexer_init(source);
+    var depth i64 = 0;
+    while true {
+        var tok *u8 = scan_token();
+        var k i64 = tok_type(tok);
+        if k == TOKEN_ERROR { eprintln(path); exit(3); }
+        if k == TOKEN_EOF { return; }
+        if depth == 0 && (k == TOKEN_STRUCT || k == TOKEN_ENUM) {
+            var name *u8 = scan_token();
+            if tok_type(name) != TOKEN_IDENT { eprintln(path); exit(4); }
+            print("N\t"); print(path); inventory_number(tok_line(tok));
+            if k == TOKEN_STRUCT { print("\tstruct\t"); } else { print("\tenum\t"); }
+            file_write(1, tok_lexeme(name), tok_lexeme_len(name)); print("\n");
+        }
+        depth = depth + phase_token_nesting(k);
+        if k == TOKEN_DOLLAR_LBRACE { depth = depth + 1; }
+    }
+}
+
+func main(argc i64, argv **u8) i64 {
+    cg_init_tables();
+    var i i64 = 1;
+    while i < argc {
+        var path *u8 = argv[i];
+        i = i + 1;
+        if *path == '[' { continue; }
+        var source *u8 = phase_read_file(path);
+        if source == nil { eprintln(path); return 1; }
+        inventory_index(path, source);
+        var prog *u8 = parse_program_from_named_string(source, path);
+        if prog == nil { eprintln(path); return 2; }
+        var j i64 = 0;
+        while j < program_decl_count(prog) {
+            var d *u8 = get_decl(program_decls(prog), j);
+            if node_kind(d) == NODE_STRUCT_DECL { add_struct(d); }
+            if node_kind(d) == NODE_ENUM_DECL { add_enum(d); }
+            j = j + 1;
+        }
+    }
+    native_inventory(argc, argv);
+    return 0;
+}
