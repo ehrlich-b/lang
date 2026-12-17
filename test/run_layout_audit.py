@@ -6,16 +6,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
-from native_inventory import FIXTURES, digest, kernel_inputs
+from native_inventory import FIXTURES, digest, identity, kernel_inputs
 
 ROOT = Path(__file__).resolve().parent.parent
+BASELINE_REVISION = 'c60c7f2fb93345770b2cbf6beb8249910a11bfd2'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, help='artifact parent outside the checkout')
 parser.add_argument('--baseline-compiler', type=Path, required=True,
                     help='verified pre-change compiler (required for legacy byte preservation)')
+parser.add_argument('--baseline-receipt', type=Path, required=True,
+                    help='trusted verify-receipt.json from the clean pre-change build')
 args = parser.parse_args()
 compiler = (ROOT / os.environ.get('COMPILER', 'out/bootstrap_verify/kernel2')).resolve()
 baseline = args.baseline_compiler.resolve()
@@ -25,6 +29,24 @@ for label, path in [('candidate', compiler), ('pre-change baseline', baseline)]:
 compiler_hashes = dict(candidate=digest(compiler), baseline=digest(baseline))
 if compiler_hashes['candidate'] == compiler_hashes['baseline']:
     parser.error('the pre-change baseline must be different from the candidate compiler')
+try:
+    receipt_bytes = args.baseline_receipt.read_bytes()
+    verification = json.loads(receipt_bytes)
+    source = verification['source']
+    if source['revision'] != BASELINE_REVISION or source['dirty'] is not False:
+        raise ValueError(f'expected a clean verification build at {BASELINE_REVISION}')
+    artifact = verification['compiler']
+    if (artifact['sha256'] != compiler_hashes['baseline'] or
+            artifact['bytes'] != baseline.stat().st_size):
+        raise ValueError('compiler does not match the baseline verification receipt')
+    verified = identity(baseline, os.environ, verification)
+    version = re.fullmatch(r'lang \S+ \(([0-9a-f]{7,40})\)', verified['version'].splitlines()[0])
+    if not version or not BASELINE_REVISION.startswith(version[1]):
+        raise ValueError('baseline compiler version does not identify the pre-change revision')
+except (KeyError, IndexError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+    parser.error(f'pre-change baseline provenance: {error}')
+baseline_provenance = dict(revision=BASELINE_REVISION, compiler=verified,
+                           receipt_sha256=hashlib.sha256(receipt_bytes).hexdigest())
 if args.output:
     parent = args.output.resolve()
     if parent == ROOT or ROOT in parent.parents:
@@ -41,7 +63,7 @@ comparisons = []
 
 def receipt():
     (out / 'receipt.json').write_text(json.dumps(dict(
-        compilers=compiler_hashes, rows=rows, comparisons=comparisons,
+        compilers=compiler_hashes, baseline=baseline_provenance, rows=rows, comparisons=comparisons,
         pass_=all(r['pass_'] for r in rows)), indent=2) + '\n')
 
 
@@ -73,6 +95,12 @@ base = dict(os.environ, LANGBE='llvm',
             LANGOS='macos' if os.uname().sysname == 'Darwin' else 'linux',
             LANG_LAYOUT_PROFILE='bootstrap-internal-v1', LANG_CACHE=str(out / 'cache'))
 base.pop('LANG_ROOT', None)
+# The pinned compiler predates the opt-in; a forwarder to the candidate
+# cannot supply this control even if it impersonates the baseline's version.
+check('baseline-native-profile-unknown',
+      [baseline, 'test/layout/profile/pair.lang', '-o', out / 'baseline-native.ll'],
+      dict(base, LANG_LAYOUT_PROFILE='native-word-slots-v1'),
+      expected=1, diagnostic=b'unknown layout profile')
 check('emit', [compiler, 'test/layout_audit.lang', '-o', out / 'audit.ll'], base)
 check('link', ['clang', '-O0', out / 'audit.ll', '-o', out / 'audit'])
 check('calculators', [out / 'audit'], base, stdout=b'16 0 8 16 0 8\n8 0 8 2 0 1\n')
@@ -181,5 +209,6 @@ for fixture in ('warm', 'warm_cached'):
     require(fixture + '-recovery-equal', recovered == first)
 
 receipt()
+execution = 'Darwin execution checked' if base['LANGOS'] == 'macos' else 'Linux execution checked; Darwin emission checked'
 print(f'PASS {len(rows)} layout audit checks; {len(comparisons)} complete-byte comparisons; '
-      'Darwin emission checked, Darwin host execution remains required', flush=True)
+      f'{execution}', flush=True)

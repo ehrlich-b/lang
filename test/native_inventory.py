@@ -329,7 +329,8 @@ def inventory(compiler, baseline, receipt_path, out):
         report = reconcile(rows, fixtures, arrays, modules, compare)
         audit = tmp / "audit"
         subprocess.run([sys.executable, "-B", "test/run_layout_audit.py",
-                        "--baseline-compiler", baseline, "--output", audit],
+                        "--baseline-compiler", baseline, "--baseline-receipt", receipt_path,
+                        "--output", audit],
                        check=True, env=dict(env, COMPILER=str(compiler)))
         audit_receipt, = audit.glob("lang-layout-audit-*/receipt.json")
         save(out / "audit.json", json.loads(audit_receipt.read_text()))

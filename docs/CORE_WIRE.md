@@ -57,9 +57,12 @@ cannot authorize a native-profile aggregate. Reader runtime records and compiler
 self-compilation under this profile remain refused until separately admitted.
 
 The default remains `bootstrap-internal-v1`; unset and explicit legacy output
-must compare byte-for-byte. `test/run_layout_audit.py --baseline-compiler PATH`
-requires a distinct verified pre-change compiler. The audit records both
-compiler hashes and compares both native targets on the eight native-query
+must compare byte-for-byte. Pass `--baseline-compiler PATH --baseline-receipt PATH`
+to `test/run_layout_audit.py`, using `kernel2` and `verify-receipt.json` from
+`make bootstrap-verify` at clean revision `c60c7f2fb93345770b2cbf6beb8249910a11bfd2`.
+Keep both files from the same trusted build. The audit checks the receipt's
+source revision and compiler identity, records both compiler hashes and the
+receipt hash, and compares both native targets on the eight native-query
 fixture groups and the same current compiler sources. It also exercises
 admission, ABI and warm-cache refusals. Native execution is required on Darwin.
 

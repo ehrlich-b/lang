@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Prove the audit rejects a missing baseline and a shared legacy IR mutation."""
+"""Prove the audit rejects unverified baselines and a shared legacy IR mutation."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--compiler', type=Path, required=True)
 parser.add_argument('--baseline-compiler', type=Path, required=True)
+parser.add_argument('--baseline-receipt', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
 parent = args.output.resolve()
@@ -22,6 +24,7 @@ parent.mkdir(parents=True, exist_ok=True)
 out = Path(tempfile.mkdtemp(prefix='baseline-regression-', dir=parent))
 compiler = args.compiler.resolve()
 baseline = args.baseline_compiler.resolve()
+verification = args.baseline_receipt.resolve()
 os.chdir(ROOT)
 
 
@@ -32,21 +35,66 @@ def run(name, command, env=None):
     return result
 
 
-# Parsing must fail before the compiler can run or audit artifacts are created.
-missing = run('missing', [sys.executable, 'test/run_layout_audit.py', '--output', out / 'missing'],
-              dict(os.environ, COMPILER=str(out / 'nonexistent-compiler')))
-assert missing.returncode == 2 and b'--baseline-compiler' in missing.stderr
-assert not (out / 'missing').exists()
+audit = [sys.executable, 'test/run_layout_audit.py']
+candidate_env = dict(os.environ, COMPILER=str(compiler))
+
+
+def reject(name, diagnostic, *options):
+    dest = out / name
+    result = run(name, [*audit, '--output', dest, *options], candidate_env)
+    assert result.returncode == 2 and diagnostic in result.stderr, result.stderr
+    assert not dest.exists()
+
+
+# Parsing and receipt validation must fail before audit artifacts are created.
+reject('missing-compiler', b'--baseline-compiler', '--baseline-receipt', verification)
+reject('missing-receipt', b'--baseline-receipt', '--baseline-compiler', baseline)
 duplicate = out / 'candidate-copy'
 shutil.copy2(compiler, duplicate)
-same = run('same-baseline', [sys.executable, 'test/run_layout_audit.py', '--output', out / 'same',
-                           '--baseline-compiler', duplicate], dict(os.environ, COMPILER=str(compiler)))
-assert same.returncode == 2 and b'baseline must be different from the candidate' in same.stderr
-assert not (out / 'same').exists()
+reject('same-baseline', b'baseline must be different from the candidate',
+       '--baseline-compiler', duplicate, '--baseline-receipt', verification)
+forwarder = out / 'baseline-forwarder'
+invoked = out / 'forwarder-invoked'
+forwarder.write_text(f'#!{sys.executable}\n'
+                     'import os\nfrom pathlib import Path\nimport sys\n'
+                     f'Path({str(invoked)!r}).touch()\n'
+                     f'os.execv({str(compiler)!r}, [{str(compiler)!r}, *sys.argv[1:]])\n')
+forwarder.chmod(0o755)
+reject('forwarding-baseline', b'compiler does not match the baseline verification receipt',
+       '--baseline-compiler', forwarder, '--baseline-receipt', verification)
+assert not invoked.exists()
+
+untrusted = json.loads(verification.read_bytes())
+wrong_revision = out / 'wrong-revision.json'
+wrong_revision.write_text(json.dumps(dict(untrusted, source=dict(untrusted['source'], revision='0' * 40))))
+reject('wrong-revision', b'expected a clean verification build',
+       '--baseline-compiler', baseline, '--baseline-receipt', wrong_revision)
+
+# Rehashing the wrapper and replaying the old version string still fails the
+# behavioral control that distinguishes the pre-change compiler from the candidate.
+spoof = out / 'spoofing-baseline'
+spoof.write_text(f'#!{sys.executable}\n'
+                 'import os\nimport sys\n'
+                 'if sys.argv[1:] == ["version"]:\n'
+                 f'    sys.stdout.write({untrusted["compiler"]["version"]!r})\n'
+                 '    sys.exit(0)\n'
+                 f'os.execv({str(compiler)!r}, [{str(compiler)!r}, *sys.argv[1:]])\n')
+spoof.chmod(0o755)
+spoof_receipt = out / 'spoofing-baseline.json'
+untrusted['compiler'].update(bytes=spoof.stat().st_size, sha256=hashlib.sha256(spoof.read_bytes()).hexdigest())
+spoof_receipt.write_text(json.dumps(untrusted))
+spoofed = run('spoofing-baseline', [*audit, '--baseline-compiler', spoof, '--baseline-receipt', spoof_receipt,
+                                    '--output', out / 'spoofing-audit'], candidate_env)
+assert spoofed.returncode != 0 and b'baseline-native-profile-unknown: unexpected result' in spoofed.stderr
+
 staging_env = dict(os.environ)
 staging_env.pop('BASELINE_COMPILER', None)
+staging_env.pop('BASELINE_RECEIPT', None)
 staging = run('staging-missing', ['sh', 'test/run_staging.sh', 'P0'], staging_env)
 assert staging.returncode != 0 and b'verified pre-change compiler' in staging.stderr
+staging = run('staging-missing-receipt', ['sh', 'test/run_staging.sh', 'P0'],
+              dict(staging_env, BASELINE_COMPILER=str(baseline)))
+assert staging.returncode != 0 and b'trusted pre-change verification receipt' in staging.stderr
 
 # Reproduce a compiler regression that affects unset and explicit legacy alike.
 wrapper = out / 'mutating-compiler'
@@ -76,12 +124,12 @@ assert variants[0] == variants[1]
 r = run('baseline', [baseline, 'test/layout/equivalence.lang', '-o', out / 'baseline.ll'], env)
 assert r.returncode == 0 and variants[0] != (out / 'baseline.ll').read_bytes()
 
-failed = run('shared-mutation', [sys.executable, 'test/run_layout_audit.py',
-             '--baseline-compiler', baseline, '--output', out / 'audit'],
+failed = run('shared-mutation', [*audit, '--baseline-compiler', baseline,
+             '--baseline-receipt', verification, '--output', out / 'audit'],
              dict(env, COMPILER=str(wrapper)))
 assert failed.returncode != 0 and b'legacy-linux-0-equal-candidate-unset' in failed.stderr
 receipt_path, = (out / 'audit').glob('lang-layout-audit-*/receipt.json')
 receipt = json.loads(receipt_path.read_text())
 assert not receipt['pass_']
 assert [r['name'] for r in receipt['rows'] if not r['pass_']] == ['legacy-linux-0-equal-candidate-unset']
-print(f'PASS missing baseline, candidate copy and identical mutated legacy variants rejected; artifacts: {out}')
+print(f'PASS missing or mismatched provenance, forwarding wrappers and shared legacy mutations rejected; artifacts: {out}')
