@@ -2297,6 +2297,7 @@ func wasm_emit_data_section() void {
 }
 
 func generate_wasm(prog *u8, output_file *u8) void {
+    cg_layout_profile("wasm32-unknown-unknown");
     if timings_enabled != 0 { timings_begin(3); }
     cg_has_wasm_backend = 1;
     cg_generate_wasm_fn = &generate_wasm;

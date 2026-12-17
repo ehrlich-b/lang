@@ -163,7 +163,6 @@ func main_write_ast(output_file *u8, text *u8) i64 {
 }
 
 func main_generate_backend(prog *u8, output_file *u8) void {
-    cg_layout_profile(cg_llvm_output_target());
     if cg_backend_is_c() != 0 {
         generate_c(prog, output_file);
     } else if cg_backend_is_wasm() != 0 {

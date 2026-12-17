@@ -7207,6 +7207,7 @@ func interp_call_reader(reader_decl *u8, content *u8, content_len i64) *u8 {
 // ============================================================
 
 func generate(prog *u8, out_path *u8) void {
+    cg_layout_profile("x86");
     if timings_enabled != 0 { timings_begin(3); }
     codegen_init();
 
