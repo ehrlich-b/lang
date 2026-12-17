@@ -45,10 +45,11 @@ unknown targets refuse, even for scalar-only inputs.
 
 Only the resolved Pair control shape (exactly two i64 fields, with arbitrary
 record and field names) is admitted, with its unchanged 16-byte storage and
-0/8 offsets. Other records, nested storage, fixed arrays and tagged payloads
+0/8 offsets. Other records, nested storage, fixed arrays and enums
 refuse with a located diagnostic naming the refused record or storage kind.
 An aggregate interface on an extern or public function/global refuses pending
 an explicit ABI, including pointers and callable signatures containing records.
+Foreign calls also refuse aggregate arguments passed to scalar signatures.
 Internal calls and imports use the same checked shape admission. Scalar-only
 foreign signatures keep their existing behavior. Reader worker identities and
 specialization identities include the layout profile; a warm legacy cache
@@ -57,9 +58,10 @@ self-compilation under this profile remain refused until separately admitted.
 
 The default remains `bootstrap-internal-v1`; unset and explicit legacy output
 must compare byte-for-byte. `test/run_layout_audit.py --baseline-compiler PATH`
-requires a verified pre-change compiler and compares both native targets on the
-eight native-query fixture groups and the same current compiler sources, and exercises admission, ABI and warm-cache
-refusals. Linux execution does not substitute for Darwin host execution.
+requires a distinct verified pre-change compiler. The audit records both
+compiler hashes and compares both native targets on the eight native-query
+fixture groups and the same current compiler sources. It also exercises
+admission, ABI and warm-cache refusals. Native execution is required on Darwin.
 
 Machine address width, language pointer slot size, execution target and output
 target are four independent fields. Native execution on Linux x86-64 or macOS

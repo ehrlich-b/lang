@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,12 @@ missing = run('missing', [sys.executable, 'test/run_layout_audit.py', '--output'
               dict(os.environ, COMPILER=str(out / 'nonexistent-compiler')))
 assert missing.returncode == 2 and b'--baseline-compiler' in missing.stderr
 assert not (out / 'missing').exists()
+duplicate = out / 'candidate-copy'
+shutil.copy2(compiler, duplicate)
+same = run('same-baseline', [sys.executable, 'test/run_layout_audit.py', '--output', out / 'same',
+                           '--baseline-compiler', duplicate], dict(os.environ, COMPILER=str(compiler)))
+assert same.returncode == 2 and b'baseline must be different from the candidate' in same.stderr
+assert not (out / 'same').exists()
 staging_env = dict(os.environ)
 staging_env.pop('BASELINE_COMPILER', None)
 staging = run('staging-missing', ['sh', 'test/run_staging.sh', 'P0'], staging_env)
@@ -77,4 +84,4 @@ receipt_path, = (out / 'audit').glob('lang-layout-audit-*/receipt.json')
 receipt = json.loads(receipt_path.read_text())
 assert not receipt['pass_']
 assert [r['name'] for r in receipt['rows'] if not r['pass_']] == ['legacy-linux-0-equal-candidate-unset']
-print(f'PASS missing baseline rejected; identical mutated legacy variants rejected against baseline; artifacts: {out}')
+print(f'PASS missing baseline, candidate copy and identical mutated legacy variants rejected; artifacts: {out}')

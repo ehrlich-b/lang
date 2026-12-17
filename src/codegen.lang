@@ -1249,6 +1249,8 @@ func add_enum(decl *u8) void {
             }
             i = i + 1;
         }
+        // Even without payload variants, LLVM reserves tag and payload storage.
+        compiler_layout_refuse(decl, enum_decl_name(decl), enum_decl_name_len(decl), "enum storage is not admitted");
     }
     cg_reserve_enum();
     var name *u8 = enum_decl_name(decl);

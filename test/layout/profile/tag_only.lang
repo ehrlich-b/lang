@@ -1,0 +1,2 @@
+enum Flag { Off, On }
+func main() i64 { var flag Flag = Flag.On; return 42; }

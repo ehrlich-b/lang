@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from native_inventory import FIXTURES, kernel_inputs
+from native_inventory import FIXTURES, digest, kernel_inputs
 
 ROOT = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -17,6 +17,14 @@ parser.add_argument('--output', type=Path, help='artifact parent outside the che
 parser.add_argument('--baseline-compiler', type=Path, required=True,
                     help='verified pre-change compiler (required for legacy byte preservation)')
 args = parser.parse_args()
+compiler = (ROOT / os.environ.get('COMPILER', 'out/bootstrap_verify/kernel2')).resolve()
+baseline = args.baseline_compiler.resolve()
+for label, path in [('candidate', compiler), ('pre-change baseline', baseline)]:
+    if not path.is_file() or not os.access(path, os.X_OK):
+        parser.error(f'{label} compiler is not executable: {path}')
+compiler_hashes = dict(candidate=digest(compiler), baseline=digest(baseline))
+if compiler_hashes['candidate'] == compiler_hashes['baseline']:
+    parser.error('the pre-change baseline must be different from the candidate compiler')
 if args.output:
     parent = args.output.resolve()
     if parent == ROOT or ROOT in parent.parents:
@@ -27,14 +35,14 @@ else:
 out = Path(tempfile.mkdtemp(prefix='lang-layout-audit-', dir=parent)).resolve()
 print(f'Layout audit artifacts: {out}', flush=True)
 os.chdir(ROOT)
-compiler = str(Path(os.environ.get('COMPILER', 'out/bootstrap_verify/kernel2')).resolve())
 rows = []
 comparisons = []
 
 
 def receipt():
     (out / 'receipt.json').write_text(json.dumps(dict(
-        rows=rows, comparisons=comparisons, pass_=all(r['pass_'] for r in rows)), indent=2) + '\n')
+        compilers=compiler_hashes, rows=rows, comparisons=comparisons,
+        pass_=all(r['pass_'] for r in rows)), indent=2) + '\n')
 
 
 def require(name, good, **details):
@@ -96,7 +104,7 @@ for target in ('linux', 'macos'):
     for i, sources in enumerate([*FIXTURES, kernel_inputs()]):
         tag = f'legacy-{target}-{i}'
         variants = {}
-        tools = [('baseline', str(args.baseline_compiler.resolve())), ('candidate', compiler)]
+        tools = [('baseline', baseline), ('candidate', compiler)]
         for version, tool in tools:
             for profile in ('unset', 'bootstrap-internal-v1'):
                 env = dict(base, LANGOS=target)
@@ -122,16 +130,20 @@ for target in ('linux', 'macos'):
         legacy = emit('control-' + target + '-' + fixture, sources, dict(base, LANGOS=target))
         require('unchanged-' + target + '-' + fixture, native == legacy)
     emit('legacy-interface-' + target, [profile_dir / 'legacy_interface.lang'], dict(base, LANGOS=target))
+    for fixture in ('tag_only', 'foreign_argument'):
+        emit('legacy-' + target + '-' + fixture, [profile_dir / (fixture + '.lang')], dict(base, LANGOS=target))
     for fixture, refused in [('empty', b'Empty'), ('wide', b'Wide'), ('array_literal', b'array literal'), ('bytes', b'Bytes'), ('nested', b'Nested'), ('spoof', b'Pair'),
-                             ('box', b'__lang_generic_'), ('choice', b'Choice'), ('array', b'fixed array'),
+                             ('box', b'__lang_generic_'), ('choice', b'Choice'), ('tag_only', b'Flag'), ('array', b'fixed array'),
                              ('foreign', b'Pair'), ('export', b'Pair'), ('callback', b'Pair'),
-                             ('foreign_global', b'Pair'), ('import', b'Bytes')]:
+                             ('foreign_argument', b'Pair'), ('foreign_global', b'Pair'), ('import', b'Bytes')]:
         source = profile_dir / (fixture + '.lang')
+        module = out / (target + '-' + fixture + '.ll')
         r = check('refuse-' + target + '-' + fixture,
-                  [compiler, source, '-o', out / (target + '-' + fixture + '.ll')], env,
+                  [compiler, source, '-o', module], env,
                   expected=1, diagnostic=b'native-word-slots-v1 refused ' + refused)
         require('located-' + target + '-' + fixture, b'.lang:' in r.stderr and b': error:' in r.stderr)
-        if fixture in ('foreign', 'export', 'callback', 'foreign_global'):
+        require('no-module-' + target + '-' + fixture, not module.exists())
+        if fixture in ('foreign', 'export', 'callback', 'foreign_argument', 'foreign_global'):
             require('boundary-' + target + '-' + fixture, b'cross-profile aggregate interface' in r.stderr)
 
 for opt in ('-O0', '-O2'):

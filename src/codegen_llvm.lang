@@ -215,6 +215,15 @@ func llvm_debug_finish() void {
     }
 }
 
+func llvm_open_output(output_file *u8) void {
+    llvm_out_fd = file_open(output_file, O_WRONLY_CREAT_TRUNC);
+    if llvm_out_fd < 0 {
+        eprint("Error: cannot open output file: ");
+        eprintln(output_file);
+        exit(1);
+    }
+}
+
 func llvm_init_output(output_file *u8) void {
     llvm_buf_size = 65536;  // Grow geometrically under the host output budget
     llvm_buf = compiler_table_new(llvm_buf_size, 1);
@@ -226,12 +235,10 @@ func llvm_init_output(output_file *u8) void {
         if setting == nil || *setting == 0 { llvm_output_limit = 268435456; }
     }
 
-    llvm_out_fd = file_open(output_file, O_WRONLY_CREAT_TRUNC);
-    if llvm_out_fd < 0 {
-        eprint("Error: cannot open output file: ");
-        eprintln(output_file);
-        exit(1);
-    }
+    // Call-site aggregate checks need resolved local types from lowering.
+    // Keep native profile output buffered until those checks succeed.
+    llvm_out_fd = -1;
+    if cg_native_layout() == 0 { llvm_open_output(output_file); }
 }
 
 func llvm_reserve_output(extra i64) void {
@@ -242,7 +249,7 @@ func llvm_reserve_output(extra i64) void {
     var need i64 = llvm_len + extra;
     if need <= llvm_buf_size { return; }
     // Debug metadata may refer to the beginning of the current instruction.
-    if llvm_native_ast_output != 0 && llvm_debug_enabled == 0 {
+    if llvm_native_ast_output != 0 && llvm_debug_enabled == 0 && llvm_out_fd >= 0 {
         compiler_write_all(llvm_out_fd, llvm_buf, llvm_len);
         llvm_written = llvm_written + llvm_len;
         llvm_len = 0;
@@ -2375,10 +2382,17 @@ func llvm_emit_expr_inner(expr *u8) void {
 
         // First, emit all argument expressions and collect their values
         var arg_vals **u8 = alloc(arg_count * 8);
+        var check_foreign_args i64 = 0;
+        if cg_native_layout() {
+            check_foreign_args = is_indirect != 0;
+            if known_func != nil { check_foreign_args = func_decl_is_extern(known_func); }
+            else if func_name_len == 7 && memcmp(func_name, "syscall", 7) { check_foreign_args = 1; }
+        }
         var i i64 = 0;
         while i < arg_count {
             var arg_ptr *u8 = args + (i * 8);
             var arg **u8 = arg_ptr;
+            if check_foreign_args { compiler_check_native_type(llvm_get_expr_type(*arg), *arg, 1); }
             var destination *u8 = nil;
             if known_func != nil && i < func_decl_param_count(known_func) {
                 destination = param_type(func_decl_params(known_func) + i * 24);
@@ -7548,7 +7562,7 @@ func generate_llvm(prog *u8, output_file *u8) void {
     // Reader expansion and include parsing occur during registration. Abort
     // before the emit pass can repeat the reader or write a misleading module.
     if cg_had_error != 0 {
-        os_unlink(output_file);
+        if cg_native_layout() == 0 { os_unlink(output_file); }
         eprintln("error: compilation failed");
         exit(1);
     }
@@ -7619,13 +7633,14 @@ func generate_llvm(prog *u8, output_file *u8) void {
     // all of them into silent failures - which is exactly what used to happen,
     // since the flag was set in fifteen places and read in none.
     if cg_had_error != 0 {
-        os_unlink(output_file);
+        if llvm_out_fd >= 0 { os_unlink(output_file); }
         eprintln("error: compilation failed");
         exit(1);
     }
 
     llvm_debug_finish();
     if timings_enabled != 0 { timings_end(cg_func_count + cg_global_count + cg_struct_count + cg_enum_count); timings_begin(5); }
+    if llvm_out_fd < 0 { llvm_open_output(output_file); }
     llvm_flush();
     if timings_enabled != 0 { timings_end(llvm_written + llvm_len); }
 }

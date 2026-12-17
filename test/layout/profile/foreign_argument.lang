@@ -1,0 +1,3 @@
+struct Pair { a i64; b i64; }
+extern func consume(value i64) i64;
+func main() i64 { var p Pair; return consume(p); }
