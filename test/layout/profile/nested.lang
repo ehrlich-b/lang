@@ -1,0 +1,3 @@
+struct Pair { a i64; b i64; }
+struct Nested { inner Pair; tail i64; }
+func main() i64 { return 42; }

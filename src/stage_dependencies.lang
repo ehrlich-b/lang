@@ -69,6 +69,7 @@ pub func phase_reader_identity(wrapper *u8, llvm i64) *u8 {
     var seen *u8 = map_new();
     phase_dependency_visit(wrapper, "<reader-wrapper>", seen, dependency_bytes, 0);
     phase_buffer_int(dependency_bytes, llvm);
+    phase_buffer_field(dependency_bytes, cg_layout_profile(cg_llvm_output_target()));
     return phase_cache_identity(phase_digest(dependency_bytes.data, dependency_bytes.len), phase_compiler_digest,
                                 os_platform_name(), 1, "trusted-native;legacy-abi");
 }

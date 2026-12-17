@@ -1,0 +1,2 @@
+struct Control { left i64; right i64; }
+func main() i64 { var p Control; p.left = 17; p.right = 25; return p.left + p.right; }

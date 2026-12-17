@@ -1058,12 +1058,116 @@ func add_global(name *u8, name_len i64, t *u8, init *u8, is_extern i64, is_pub i
 // Struct registry helpers
 // ============================================================
 
+// Resolve from the requested output target, before registration or cache use.
+// Keep the historical profiles and their emissions unchanged.
+func cg_layout_profile(output_target *u8) *u8 {
+    var profile *u8 = getenv("LANG_LAYOUT_PROFILE");
+    if profile == nil { return "bootstrap-internal-v1"; }
+    if streq(profile, "bootstrap-internal-v1") || streq(profile, "audited-slots-v1") { return profile; }
+    if streq(profile, "native-word-slots-v1") {
+        var os *u8 = cg_effective_target_os();
+        if cg_backend_is_llvm() &&
+           ((streq(os, "linux") && streq(output_target, "x86_64-linux-gnu")) ||
+            (streq(os, "macos") && streq(output_target, "aarch64-apple-darwin"))) { return profile; }
+        cg_error_prefix();
+        eprint("native-word-slots-v1 refused output target: "); eprintln(os);
+        exit(1);
+    }
+    cg_error_prefix(); eprint("unknown layout profile: "); eprintln(profile); exit(1);
+    return nil;
+}
+
+func cg_native_layout() i64 {
+    return streq(cg_layout_profile(cg_llvm_output_target()), "native-word-slots-v1");
+}
+
+func compiler_layout_refuse(node *u8, name *u8, len i64, reason *u8) void {
+    cg_error_prefix_at(node);
+    eprint("native-word-slots-v1 refused "); eprint_buf(name, len);
+    eprint(": "); eprintln(reason); exit(1);
+}
+
+// Pair is a resolved shape, never a declaration or field spelling. Nothing
+// nested, pointer-shaped, empty or merely the same total size qualifies.
+func compiler_check_native_record(decl *u8) void {
+    var admitted i64 = struct_decl_field_count(decl) == 2;
+    var fields *u8 = struct_decl_fields(decl);
+    var i i64 = 0;
+    while i < struct_decl_field_count(decl) {
+        var t *u8 = struct_field_type(get_struct_field(fields, i));
+        if type_kind(t) != TYPE_BASE { admitted = 0; }
+        else if base_type_name_len(t) != 3 { admitted = 0; }
+        else if memcmp(base_type_name(t), "i64", 3) == 0 { admitted = 0; }
+        i = i + 1;
+    }
+    if admitted == 0 {
+        compiler_layout_refuse(decl, struct_decl_name(decl), struct_decl_name_len(decl), "only the two-i64 Pair shape is admitted");
+    }
+}
+
+// Follow pointers and callable signatures as well as direct values: hiding an
+// aggregate behind a pointer does not establish an external ABI contract.
+func compiler_check_native_type(t *u8, node *u8, foreign i64) void {
+    if t == nil || cg_native_layout() == 0 { return; }
+    var kind i64 = type_kind(t);
+    if kind == TYPE_PTR { compiler_check_native_type(ptr_type_elem(t), node, foreign); return; }
+    if kind == TYPE_ARRAY {
+        compiler_layout_refuse(node, "fixed array", 11, "array closure is not admitted");
+    }
+    if kind == TYPE_FUNC || kind == TYPE_CLOSURE {
+        var params *u8 = func_type_params(t); var count i64 = func_type_param_count(t);
+        var ret *u8 = func_type_ret(t);
+        if kind == TYPE_CLOSURE {
+            params = closure_type_params(t); count = closure_type_param_count(t); ret = closure_type_ret(t);
+        }
+        var i i64 = 0;
+        while i < count { compiler_check_native_type(vec_get(params, i), node, 1); i = i + 1; }
+        compiler_check_native_type(ret, node, 1); return;
+    }
+    if kind == TYPE_BASE {
+        var name *u8 = base_type_name(t); var len i64 = base_type_name_len(t);
+        var record *u8 = find_struct(name, len);
+        if record != nil {
+            compiler_check_native_record(record);
+            if foreign { compiler_layout_refuse(node, name, len, "cross-profile aggregate interface has no explicit ABI"); }
+        }
+    }
+}
+
+var cg_layout_global_decls *u8 = nil;
+
+// Run after the complete registry exists, including imports and expansions.
+func compiler_check_native_interfaces() void {
+    if cg_native_layout() == 0 { return; }
+    var i i64 = 0;
+    while i < cg_func_count {
+        var slot **u8 = cg_funcs + i * 24 + 16;
+        var decl *u8 = *slot;
+        var foreign i64 = func_decl_is_extern(decl) || func_decl_is_pub(decl);
+        compiler_check_native_type(func_decl_ret_type(decl), decl, foreign);
+        var params *u8 = func_decl_params(decl); var j i64 = 0;
+        while j < func_decl_param_count(decl) {
+            compiler_check_native_type(param_type(params + j * 24), decl, foreign); j = j + 1;
+        }
+        numeric_validate_tree(func_decl_body(decl));
+        i = i + 1;
+    }
+    i = 0;
+    while i < cg_global_count {
+        var visibility *i64 = cg_global_is_pub + i * 8;
+        var decl *u8 = map_get(cg_layout_global_decls, str_dup_n(global_get_name(i), global_get_name_len(i)));
+        compiler_check_native_type(global_get_type(i), decl, global_get_is_extern(i) || *visibility);
+        numeric_validate_tree(var_decl_init(decl));
+        i = i + 1;
+    }
+}
+
 // Opt-in audited storage boundary; bootstrap/internal-v1 stays unchanged.
 // This is an admission guard, not a replacement layout calculator.
 func compiler_check_audited_layout(decl *u8) void {
-    var profile *u8 = getenv("LANG_LAYOUT_PROFILE");
-    if profile == nil { return; }
+    var profile *u8 = cg_layout_profile(cg_llvm_output_target());
     if streq(profile, "bootstrap-internal-v1") { return; }
+    if streq(profile, "native-word-slots-v1") { compiler_check_native_record(decl); return; }
     if streq(profile, "audited-slots-v1") == 0 {
         cg_error_prefix();
         eprintln("unknown layout profile");
@@ -1137,6 +1241,15 @@ func find_struct(name *u8, name_len i64) *u8 {
 // ============================================================
 
 func add_enum(decl *u8) void {
+    if cg_native_layout() {
+        var variants *u8 = enum_decl_variants(decl); var i i64 = 0;
+        while i < enum_decl_variant_count(decl) {
+            if enum_variant_type(get_enum_variant(variants, i)) != nil {
+                compiler_layout_refuse(decl, enum_decl_name(decl), enum_decl_name_len(decl), "tagged payload is not admitted");
+            }
+            i = i + 1;
+        }
+    }
     cg_reserve_enum();
     var name *u8 = enum_decl_name(decl);
     var name_len i64 = enum_decl_name_len(decl);

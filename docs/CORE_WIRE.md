@@ -36,6 +36,31 @@ The first model can address beyond its allocation. A platform C compiler gives
 size 2 / offsets 0,1; neither legacy model is a C ABI. Repair sizes and offsets
 together in a later migration, with bootstrap and reader compatibility proof.
 
+## Closed native profile
+
+`LANG_LAYOUT_PROFILE=native-word-slots-v1` is an opt-in scaffold for LLVM's
+Linux x86-64 and Darwin arm64 output targets. The explicit output target selects
+admission; mutable backend architecture state does not. Wasm, direct x86, C and
+unknown targets refuse, even for scalar-only inputs.
+
+Only the resolved Pair control shape (exactly two i64 fields, with arbitrary
+record and field names) is admitted, with its unchanged 16-byte storage and
+0/8 offsets. Other records, nested storage, fixed arrays and tagged payloads
+refuse with a located diagnostic naming the refused record or storage kind.
+An aggregate interface on an extern or public function/global refuses pending
+an explicit ABI, including pointers and callable signatures containing records.
+Internal calls and imports use the same checked shape admission. Scalar-only
+foreign signatures keep their existing behavior. Reader worker identities and
+specialization identities include the layout profile; a warm legacy cache
+cannot authorize a native-profile aggregate. Reader runtime records and compiler
+self-compilation under this profile remain refused until separately admitted.
+
+The default remains `bootstrap-internal-v1`; unset and explicit legacy output
+must compare byte-for-byte. `test/run_layout_audit.py --baseline-compiler PATH`
+compares both native targets on the eight native-query fixture groups and the
+same current compiler sources, and exercises admission, ABI and warm-cache
+refusals. Linux execution does not substitute for Darwin host execution.
+
 Machine address width, language pointer slot size, execution target and output
 target are four independent fields. Native execution on Linux x86-64 or macOS
 arm64 uses 64-bit machine addresses and eight-byte pointer slots. wasm32 uses

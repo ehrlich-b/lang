@@ -1,0 +1,3 @@
+reader answer(text *u8) *u8 { return "(program)"; }
+#answer{ignored}
+func main() i64 { return 42; }

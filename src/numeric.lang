@@ -65,6 +65,7 @@ func numeric_validate(expr *u8) void {
 // Validate explicitly declared legacy representations too. Named aggregates and
 // function values retain the bootstrap ABI; unknown names never become i64.
 func numeric_validate_legacy_type(t *u8, node *u8) void {
+    compiler_check_native_type(t, node, 0);
     if t == nil { return; } // legacy inferred declarations
     var kind i64 = type_kind(t);
     if kind == TYPE_PTR { numeric_validate_legacy_type(ptr_type_elem(t), node); return; }
@@ -119,7 +120,10 @@ func numeric_validate_tree(node *u8) void {
         if numeric_is_call(node) { numeric_validate(node); }
         numeric_validate_tree(call_expr_func(node));
         children = call_expr_args(node); count = call_expr_arg_count(node);
-    } else if k == NODE_ARRAY_LITERAL { children = array_literal_elems(node); count = array_literal_count(node); }
+    } else if k == NODE_ARRAY_LITERAL {
+        if cg_native_layout() { compiler_layout_refuse(node, "array literal", 13, "array closure is not admitted"); }
+        children = array_literal_elems(node); count = array_literal_count(node);
+    }
     else if k == NODE_PERFORM_EXPR { children = perform_expr_args(node); count = perform_expr_arg_count(node); }
     else if k == NODE_VAR_DECL {
         numeric_validate_legacy_type(var_decl_type(node), node); numeric_validate_tree(var_decl_init(node));

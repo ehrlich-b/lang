@@ -1,0 +1,7 @@
+struct Pair { a i64; b i64; }
+func sum(p Pair) i64 { return p.a + p.b; }
+func main() i64 {
+    var p Pair; p.a = 17; p.b = 25;
+    var q Pair = p;
+    return sum(q);
+}

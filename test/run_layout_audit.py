@@ -1,45 +1,174 @@
 #!/usr/bin/env python3
-"""Audit real storage calculators and fail-closed profile admission."""
+"""Audit storage calculators, closed profile admission and complete legacy IR."""
 import argparse
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-ROOT=Path(__file__).resolve().parent.parent
+from native_inventory import FIXTURES, kernel_inputs
+
+ROOT = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--output', type=Path, help='new artifact directory (default: a fresh temporary directory)')
+parser.add_argument('--output', type=Path, help='artifact parent outside the checkout')
+parser.add_argument('--baseline-compiler', type=Path, help='verified pre-change compiler')
 args = parser.parse_args()
-if args.output is None:
-    out = Path(tempfile.mkdtemp(prefix='lang-layout-audit-')).resolve()
+if args.output:
+    parent = args.output.resolve()
+    if parent == ROOT or ROOT in parent.parents:
+        parser.error('use an output directory outside the checkout')
+    parent.mkdir(parents=True, exist_ok=True)
 else:
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    parent = None
+out = Path(tempfile.mkdtemp(prefix='lang-layout-audit-', dir=parent)).resolve()
 print(f'Layout audit artifacts: {out}', flush=True)
 os.chdir(ROOT)
-compiler=str(Path(os.environ.get('COMPILER','out/bootstrap_verify/kernel2')).resolve());rows=[]
-def check(name,command,env=None,expected=0,stdout=None,diagnostic=None):
-    r=subprocess.run(command,env=env,capture_output=True,timeout=180)
-    (out/(name+'.stdout')).write_bytes(r.stdout);(out/(name+'.stderr')).write_bytes(r.stderr)
-    good=r.returncode==expected and (stdout is None or r.stdout==stdout) and (diagnostic is None or diagnostic in r.stderr)
-    rows.append(dict(name=name,command=command,exit=r.returncode,pass_=good))
+compiler = str(Path(os.environ.get('COMPILER', 'out/bootstrap_verify/kernel2')).resolve())
+rows = []
+comparisons = []
+
+
+def receipt():
+    (out / 'receipt.json').write_text(json.dumps(dict(
+        rows=rows, comparisons=comparisons, pass_=all(r['pass_'] for r in rows)), indent=2) + '\n')
+
+
+def require(name, good, **details):
+    rows.append(dict(name=name, pass_=bool(good), **details))
+    receipt()
     if not good:
-        (out/'receipt.json').write_text(json.dumps(dict(rows=rows,pass_=False),indent=2)+'\n')
-        raise RuntimeError(name+': unexpected result; inspect saved stdout/stderr')
+        raise RuntimeError(name + ': unexpected result; inspect ' + str(out))
+
+
+def check(name, command, env=None, expected=0, stdout=None, diagnostic=None):
+    r = subprocess.run([str(c) for c in command], env=env, capture_output=True, timeout=180)
+    (out / (name + '.stdout')).write_bytes(r.stdout)
+    (out / (name + '.stderr')).write_bytes(r.stderr)
+    good = r.returncode == expected and (stdout is None or r.stdout == stdout)
+    if diagnostic is not None:
+        good = good and diagnostic in r.stderr
+    require(name, good, command=[str(c) for c in command], exit=r.returncode)
     return r
-base=dict(os.environ,LANGBE='llvm',LANGOS='macos' if os.uname().sysname=='Darwin' else 'linux',LANG_LAYOUT_PROFILE='bootstrap-internal-v1')
-check('emit',[compiler,'test/layout_audit.lang','-o',str(out/'audit.ll')],base)
-check('link',['clang','-O0',str(out/'audit.ll'),'-o',str(out/'audit')])
-check('calculators',[str(out/'audit')],base,stdout=b'16 0 8 16 0 8\n8 0 8 2 0 1\n')
-ref=out/'reference.c';ref.write_text('#include <stddef.h>\n#include <stdio.h>\nstruct Pair { long long a,b; }; struct Bytes { unsigned char a,b; };\nint main(void) { printf("%zu %zu %zu\\n%zu %zu %zu\\n",sizeof(struct Pair),offsetof(struct Pair,a),offsetof(struct Pair,b),sizeof(struct Bytes),offsetof(struct Bytes,a),offsetof(struct Bytes,b)); }\n')
-check('reference-link',['clang','-std=c11',str(ref),'-o',str(out/'reference')]);check('reference',[str(out/'reference')],stdout=b'16 0 8\n2 0 1\n')
-for backend,target in [('llvm',base['LANGOS']),('llvm','wasm'),('wasm','wasm'),('x86','linux')]:
-    if backend=='x86' and os.uname().sysname!='Linux':continue
-    env=dict(base,LANGBE=backend,LANGOS=target,LANG_LAYOUT_PROFILE='audited-slots-v1')
-    for name,field,accepted in [('pair','i64',True),('bytes','u8',False),('array','[2]i64',False),('unknown','Mystery',False)]:
-        source=out/(name+'.lang');source.write_text('struct P { a '+field+'; b '+field+'; }\nfunc main() i64 { return 42; }\n')
-        check(backend+'-'+target+'-'+name,[compiler,str(source),'-o',str(out/(backend+'-'+target+'-'+name+'.output'))],env,expected=0 if accepted else 1,diagnostic=None if accepted else b'unaudited field layout')
-(out/'receipt.json').write_text(json.dumps(dict(rows=rows,pass_=all(r['pass_'] for r in rows)),indent=2)+'\n')
-for r in rows:print(('PASS' if r['pass_'] else 'FAIL')+' '+r['name'])
-raise SystemExit(0 if all(r['pass_'] for r in rows) else 1)
+
+
+def emit(name, sources, env, tool=compiler):
+    module = out / (name + '.ll')
+    check(name, [tool, *sources, '-o', module], env)
+    return module.read_bytes()
+
+
+base = dict(os.environ, LANGBE='llvm',
+            LANGOS='macos' if os.uname().sysname == 'Darwin' else 'linux',
+            LANG_LAYOUT_PROFILE='bootstrap-internal-v1', LANG_CACHE=str(out / 'cache'))
+base.pop('LANG_ROOT', None)
+check('emit', [compiler, 'test/layout_audit.lang', '-o', out / 'audit.ll'], base)
+check('link', ['clang', '-O0', out / 'audit.ll', '-o', out / 'audit'])
+check('calculators', [out / 'audit'], base, stdout=b'16 0 8 16 0 8\n8 0 8 2 0 1\n')
+ref = out / 'reference.c'
+ref.write_text('#include <stddef.h>\n#include <stdio.h>\n'
+               'struct Pair { long long a,b; }; struct Bytes { unsigned char a,b; };\n'
+               'int main(void) { printf("%zu %zu %zu\\n%zu %zu %zu\\n",'
+               'sizeof(struct Pair),offsetof(struct Pair,a),offsetof(struct Pair,b),'
+               'sizeof(struct Bytes),offsetof(struct Bytes,a),offsetof(struct Bytes,b)); }\n')
+check('reference-link', ['clang', '-std=c11', ref, '-o', out / 'reference'])
+check('reference', [out / 'reference'], stdout=b'16 0 8\n2 0 1\n')
+
+# Preserve the earlier audited profile's independent behavior on every backend.
+for backend, target in [('llvm', base['LANGOS']), ('llvm', 'wasm'), ('wasm', 'wasm'), ('x86', 'linux')]:
+    if backend == 'x86' and os.uname().sysname != 'Linux':
+        continue
+    env = dict(base, LANGBE=backend, LANGOS=target, LANG_LAYOUT_PROFILE='audited-slots-v1')
+    for name, field, accepted in [('pair', 'i64', True), ('bytes', 'u8', False),
+                                  ('array', '[2]i64', False), ('unknown', 'Mystery', False)]:
+        source = out / (name + '.lang')
+        source.write_text('struct P { a ' + field + '; b ' + field + '; }\nfunc main() i64 { return 42; }\n')
+        tag = backend + '-' + target + '-' + name
+        check(tag, [compiler, source, '-o', out / (tag + '.output')], env,
+              expected=0 if accepted else 1, diagnostic=None if accepted else b'unaudited field layout')
+
+# Compare complete bytes, on both explicit native output targets. Include the
+# eight SPEC-5 inputs and the same current compiler sources, in the gate order.
+for target in ('linux', 'macos'):
+    for i, sources in enumerate([*FIXTURES, kernel_inputs()]):
+        tag = f'legacy-{target}-{i}'
+        variants = {}
+        tools = [('candidate', compiler)]
+        if args.baseline_compiler:
+            tools.insert(0, ('baseline', str(args.baseline_compiler.resolve())))
+        for version, tool in tools:
+            for profile in ('unset', 'bootstrap-internal-v1'):
+                env = dict(base, LANGOS=target)
+                if profile == 'unset':
+                    env.pop('LANG_LAYOUT_PROFILE')
+                else:
+                    env['LANG_LAYOUT_PROFILE'] = profile
+                variants[version + '-' + profile] = emit(tag + '-' + version + '-' + profile, sources, env, tool)
+        canonical = next(iter(variants.values()))
+        for name, data in variants.items():
+            require(tag + '-equal-' + name, data == canonical)
+        comparisons.append(dict(name=tag, inputs=[str(s) for s in sources],
+                                variants={name: dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                                          for name, data in variants.items()}))
+        (out / (tag + '.ll.gz')).write_bytes(gzip.compress(canonical, mtime=0))
+
+profile_dir = Path('test/layout/profile')
+for target in ('linux', 'macos'):
+    env = dict(base, LANGOS=target, LANG_LAYOUT_PROFILE='native-word-slots-v1')
+    for fixture in ('pair', 'renamed', 'scalar'):
+        sources = [profile_dir / (fixture + '.lang')]
+        native = emit('native-' + target + '-' + fixture, sources, env)
+        legacy = emit('control-' + target + '-' + fixture, sources, dict(base, LANGOS=target))
+        require('unchanged-' + target + '-' + fixture, native == legacy)
+    emit('legacy-interface-' + target, [profile_dir / 'legacy_interface.lang'], dict(base, LANGOS=target))
+    for fixture, refused in [('empty', b'Empty'), ('wide', b'Wide'), ('array_literal', b'array literal'), ('bytes', b'Bytes'), ('nested', b'Nested'), ('spoof', b'Pair'),
+                             ('box', b'__lang_generic_'), ('choice', b'Choice'), ('array', b'fixed array'),
+                             ('foreign', b'Pair'), ('export', b'Pair'), ('callback', b'Pair'),
+                             ('foreign_global', b'Pair'), ('import', b'Bytes')]:
+        source = profile_dir / (fixture + '.lang')
+        r = check('refuse-' + target + '-' + fixture,
+                  [compiler, source, '-o', out / (target + '-' + fixture + '.ll')], env,
+                  expected=1, diagnostic=b'native-word-slots-v1 refused ' + refused)
+        require('located-' + target + '-' + fixture, b'.lang:' in r.stderr and b': error:' in r.stderr)
+        if fixture in ('foreign', 'export', 'callback', 'foreign_global'):
+            require('boundary-' + target + '-' + fixture, b'cross-profile aggregate interface' in r.stderr)
+
+for opt in ('-O0', '-O2'):
+    for fixture in ('pair', 'renamed'):
+        module = out / ('native-' + base['LANGOS'] + '-' + fixture + '.ll')
+        exe = out / (fixture + opt)
+        check('link-' + fixture + opt, ['clang', opt, module, '-o', exe])
+        check('run-' + fixture + opt, [exe], expected=42)
+
+for backend, target in [('llvm', 'wasm'), ('llvm', 'unknown'), ('wasm', 'wasm'),
+                         ('x86', 'linux'), ('c', 'linux')]:
+    env = dict(base, LANGBE=backend, LANGOS=target, LANG_LAYOUT_PROFILE='native-word-slots-v1')
+    check('target-' + backend + '-' + target,
+          [compiler, profile_dir / 'scalar.lang', '-o', out / (backend + '-' + target + '.output')],
+          env, expected=1, diagnostic=b'native-word-slots-v1 refused output target: ' + target.encode())
+check('unknown-profile', [compiler, profile_dir / 'scalar.lang', '-o', out / 'unknown.ll'],
+      dict(base, LANG_LAYOUT_PROFILE='unknown'), expected=1, diagnostic=b'unknown layout profile: unknown')
+
+# The outer program has no aggregate. Only a cache miss compiles the reader's
+# legacy runtime records, which must refuse under the changed profile. Test
+# both ordinary workers and persistent copied-AST specializations.
+for fixture in ('warm', 'warm_cached'):
+    source = profile_dir / (fixture + '.lang')
+    env = dict(base, LANG_CACHE=str(out / (fixture + '-cache')))
+    first = emit(fixture + '-cold', [source], env)
+    second = emit(fixture + '-warm', [source], env)
+    require(fixture + '-legacy-equal', first == second)
+    suffix = '*.ast' if fixture == 'warm_cached' else '*.identity'
+    identities = list(Path(env['LANG_CACHE']).rglob(suffix))
+    require(fixture + '-identity-exists', bool(identities))
+    check(fixture + '-profile-change', [compiler, source, '-o', out / (fixture + '-native.ll')],
+          dict(env, LANG_LAYOUT_PROFILE='native-word-slots-v1'), expected=1,
+          diagnostic=b'native-word-slots-v1 refused ReaderScratchPage')
+    recovered = emit(fixture + '-legacy-recovery', [source], env)
+    require(fixture + '-recovery-equal', recovered == first)
+
+receipt()
+print(f'PASS {len(rows)} layout audit checks; {len(comparisons)} complete-byte comparisons; '
+      'Darwin emission checked, Darwin host execution remains required', flush=True)

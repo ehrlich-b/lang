@@ -1,0 +1,2 @@
+extern func scalar(value i64) i64;
+func main() i64 { return 42; }

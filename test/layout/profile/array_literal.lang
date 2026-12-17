@@ -1,0 +1,1 @@
+func main() i64 { return [17, 25][0]; }

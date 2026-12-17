@@ -1,0 +1,2 @@
+struct Pair { a i64; b i64; }
+pub func legacy(p *Pair) i64 { return p.a + p.b; }

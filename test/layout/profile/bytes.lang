@@ -1,0 +1,2 @@
+struct Bytes { a u8; b u8; }
+func main() i64 { return 42; }

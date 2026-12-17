@@ -1,0 +1,3 @@
+struct Pair { a i64; b i64; }
+pub func exported(p Pair) i64 { return p.a; }
+func main() i64 { return 42; }
