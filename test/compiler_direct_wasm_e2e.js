@@ -429,17 +429,17 @@ func main() i64 {
     'id="preset"', 'id="download-reader"', 'id="download-ast"', 'id="download-program"',
     'id="save-workspace"', 'id="open-workspace"',
     'lang-reader-workspace', 'lang.lab.active', 'const readerSource = reader.value', 'readerName(readerSource)',
-    'focusDiagnostic(message, sourceLabel)', "target.closest('details').open = true", "phase = 'AST compile'",
+    'focusDiagnostic(message, sourceLabel, quiet)', "target.closest('details').open = true", "phase = 'AST compile'",
     'cachedReaderSource !== readerSource', 'startReader(readerProgram, customSource.value, window.readerDeadlineMs, structuredDiagnostics',
-    'editor.js?v=workbench10', 'formatLangAst(ast)', 'value:number',
-    "'program.ast': formattedAst", 'installCodeEditor(reader, queueSave)',
+    'editor.js?v=workbench11', 'formatLangAst(ast)', 'value:number',
+    "'program.ast': formattedAst", 'installCodeEditor(editor, queueSave)',
   ]) {
     if (!labHtml.includes(marker)) throw new Error(`lab workbench marker missing: ${marker}`);
   }
   const labSource = labHtml.match(/<textarea[^>]*\bid="reader"[^>]*>([\s\S]*?)<\/textarea>/);
   if (!labSource) throw new Error('could not find the reader source in web/lab.html');
   const starterLines = labSource[1].trimEnd().split('\n').length;
-  if (starterLines > 15) {
+  if (starterLines > 16) {
     throw new Error(`lab starter no longer fits without scrolling: ${starterLines} lines`);
   }
   const read = await compileReaderSource(labSource[1], 'read', 'answer 42');

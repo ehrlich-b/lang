@@ -3,76 +3,89 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lang — browser compiler</title>
+<title>Make a language: the lang lab</title>
+<meta name="description" content="Write the code that reads your own language, write a program in it, and run it, all in the browser.">
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#c9d1d9; --dim:#8b949e; --green:#7ee787; --blue:#79c0ff; --warn:#ffa657; }
+  :root { --bg:#0d1117; --panel:#151b23; --raise:#1d2530; --border:#323b47; --text:#e2e8ef; --dim:#a3adb9; --green:#7ee787; --blue:#79c0ff; --warn:#ffb169; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --code:15px; color-scheme:dark; }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
-  main { max-width:1120px; margin:auto; padding:1.5rem 1rem; }
+  [hidden] { display:none !important; }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
   a { color:var(--blue); }
-  h1 { color:var(--green); margin:.5rem 0 0; font-size:1.8rem; }
-  p { color:var(--dim); margin:.3rem 0 1.2rem; }
-  .lab { display:grid; grid-template-columns:1.35fr .65fr; border:1px solid var(--border); border-radius:7px; overflow:hidden; background:var(--panel); }
-  .pane { min-width:0; }
-  .pane + .pane { border-left:1px solid var(--border); }
-  .head { height:42px; display:flex; align-items:center; justify-content:space-between; padding:0 .8rem; border-bottom:1px solid var(--border); color:var(--dim); }
-  .tools, .downloads { display:flex; align-items:center; gap:.55rem; }
-  select { max-width:170px; border:1px solid var(--border); border-radius:4px; padding:.2rem .35rem; background:var(--bg); color:var(--text); font:12px inherit; }
-  textarea, pre { width:100%; height:350px; margin:0; padding:.8rem; border:0; background:var(--panel); color:var(--text); font:13px/1.45 inherit; resize:none; overflow:auto; tab-size:4; }
-  #reader { height:314px; }
-  #custom-source { height:82px; border-bottom:1px solid var(--border); }
-  #output { height:226px; white-space:pre-wrap; }
-  details.runtime { border-top:1px solid var(--border); color:var(--dim); }
-  details.runtime summary { height:36px; padding:.45rem .8rem; cursor:pointer; font-size:.85rem; }
-  #runtime { height:150px; border-top:1px solid var(--border); }
-  #reader-diagnostics { border-top:1px solid var(--border); }
-  #reader-diagnostics summary { padding:.45rem .8rem; cursor:pointer; color:var(--blue); font-size:.85rem; }
-  #reader-diagnostics p { padding:0 .8rem; margin:0; font-size:.75rem; }
-  #reader-stderr { height:auto; max-height:calc(11.6em + .8rem); overflow:auto; font-size:12px; line-height:1.45; }
-  textarea:focus { outline:1px solid var(--blue); outline-offset:-1px; }
-  pre { white-space:pre; }
-  button { border:0; border-radius:5px; padding:.3rem .8rem; color:#04260f; background:var(--green); font:inherit; font-weight:bold; cursor:pointer; }
-  button:disabled { opacity:.5; cursor:wait; }
-  .download { font-size:.78rem; text-decoration:none; }
-  #jump-error { font-size:.78rem; padding:.15rem .4rem; }
-  .file-action { color:var(--blue); cursor:pointer; text-decoration:underline; }
-  .ok { color:var(--green); } .bad { color:var(--warn); }
-  .note { font-size:.85rem; margin-top:.8rem; }
-  @media (max-width:760px) { .head { height:auto; min-height:42px; flex-wrap:wrap; gap:.4rem; padding:.4rem .8rem; } .lab { grid-template-columns:1fr; } .pane + .pane { border-left:0; border-top:1px solid var(--border); } #reader { height:264px; } }
+  button, select { font:inherit; color:inherit; }
+  :focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+  .top { display:flex; align-items:center; gap:1.6rem; padding:0 1.5rem; min-height:56px; border-bottom:1px solid var(--border); }
+  .top .brand { color:var(--green); font:700 1.3rem var(--mono); text-decoration:none; }
+  .top a:not(.brand) { color:var(--dim); text-decoration:none; padding:.6rem 0; } .top a:hover { color:var(--text); } .top a[aria-current] { color:var(--text); font-weight:600; }
+  main { flex:1; display:flex; flex-direction:column; width:100%; max-width:1900px; margin:0 auto; padding:1.1rem 1.5rem 1.2rem; min-height:0; }
+  .intro { display:flex; flex-wrap:wrap; align-items:baseline; gap:.2rem 1.2rem; } h1 { margin:0; font-size:1.6rem; line-height:1.25; } .intro p { margin:0; color:var(--dim); }
+  .bar { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem .9rem; margin:.9rem 0; }
+  .bar label { color:var(--dim); } .bar select { min-height:42px; margin-left:.5rem; padding:0 .7rem; border:1px solid var(--border); border-radius:8px; background:var(--raise); color:var(--text); }
+  .soft { min-height:42px; padding:0 .9rem; border:1px solid var(--border); border-radius:8px; background:var(--raise); color:var(--text); cursor:pointer; } .soft:hover { border-color:var(--blue); }
+  .files { margin-left:auto; display:flex; gap:1.1rem; } .files a, .files label { color:var(--blue); cursor:pointer; text-decoration:underline; padding:.5rem 0; }
+  .lab { flex:1; display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr); grid-template-rows:minmax(140px,1fr) minmax(290px,2.1fr); gap:14px; min-height:470px; }
+  .pane { display:flex; flex-direction:column; min-width:0; min-height:0; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--panel); }
+  .language { grid-row:1 / 3; }
+  .head { display:flex; align-items:center; gap:.7rem; min-height:52px; padding:.45rem .9rem; border-bottom:1px solid var(--border); }
+  .head h2 { margin:0; font-size:1.1rem; line-height:1.25; } .head p { margin:0; color:var(--dim); font-size:.9rem; line-height:1.3; }
+  .step { flex:none; display:grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--text); color:var(--bg); font-weight:700; }
+  .editor { position:relative; flex:1; min-height:0; overflow:hidden; }
+  .editor textarea, .editor pre { position:absolute; margin:0; padding:.8rem 1rem .8rem 3.5rem; border:0; font:var(--code)/1.55 var(--mono); white-space:pre; tab-size:4; letter-spacing:0; }
+  .editor textarea { inset:0; width:100%; height:100%; background:transparent; color:transparent; caret-color:var(--text); resize:none; overflow:auto; outline-offset:-2px; }
+  .editor textarea::selection { background:#31588c; color:transparent; } .editor textarea::placeholder { color:var(--dim); }
+  .editor pre { left:0; top:0; min-width:100%; pointer-events:none; } .editor .nums { width:3rem; min-width:0; padding-left:0; padding-right:.2rem; color:#6f7a87; text-align:right; }
+  .c { color:#93a0ad; } .s { color:#a5d6ff; } .n { color:#79c0ff; } .k { color:#ff9d94; } .g { color:#d7b0ff; font-weight:700; } .err { color:inherit; background:#7a2f1a; border-radius:3px; box-shadow:0 2px 0 var(--warn); }
+  .program .editor { --code:18px; }
+  details.runtime { border-top:1px solid var(--border); } details.runtime[open] { flex:0 0 42%; display:flex; flex-direction:column; min-height:0; }
+  summary { padding:.6rem .95rem; cursor:pointer; color:var(--dim); } details.runtime .editor { height:220px; }
+  .result { border-width:2px; border-color:#3d6b48; }
+  .run { display:flex; align-items:center; gap:.9rem; } #compile { min-height:44px; padding:0 1.5rem; border:0; border-radius:8px; background:var(--green); color:#04260f; font-weight:700; font-size:1.05rem; cursor:pointer; } #compile:disabled { opacity:.55; cursor:wait; }
+  kbd { color:var(--dim); font:inherit; font-size:.85rem; } #status { margin-left:auto; color:var(--dim); font-size:.9rem; text-align:right; } #status .ok { color:var(--green); } .bad { color:var(--warn); }
+  .body { flex:1; min-height:0; overflow:auto; padding:.9rem 1.1rem 1rem; }
+  #verdict { margin:0 0 .5rem; font-size:1.1rem; font-weight:600; color:var(--warn); } #stale { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1rem; margin:0 0 .8rem; padding:.55rem .9rem; border-radius:8px; background:#3a2c14; color:#ffd9a8; }
+  #output { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font:1.05rem/1.55 var(--mono); } #output .call { color:var(--dim); font-size:1.15rem; } #output .answer { color:var(--green); font-size:3.2rem; line-height:1.15; font-weight:700; }
+  .result.old { border-color:var(--border); } .result.old #output, .result.old .more { opacity:.5; } .result.wrong { border-color:#8a5a2c; }
+  .small { min-height:38px; padding:0 .8rem; border:1px solid currentColor; border-radius:8px; background:none; color:inherit; cursor:pointer; } #jump-error { margin:.8rem 0 0; color:var(--warn); }
+  .more { margin-top:1rem; } .more details { border-top:1px solid var(--border); } .more summary { padding:.6rem 0; } .more p { margin:0 0 .5rem; color:var(--dim); font-size:.9rem; }
+  .more pre { margin:0 0 .8rem; overflow:auto; white-space:pre; font:14px/1.45 var(--mono); } #ast { max-height:20em; } #reader-stderr { max-height:11.6em; }
+  .body > :first-child { margin-top:0; } .downloads { display:flex; flex-wrap:wrap; gap:.2rem 1.1rem; padding-top:.6rem; border-top:1px solid var(--border); color:var(--dim); }
+  @media (max-width:900px) { .lab { display:flex; flex-direction:column; min-height:0; } .language .editor { flex:none; height:370px; } .program .editor { flex:none; height:110px; } .body { overflow:visible; } .files { margin-left:0; } :root { --code:13.5px; } .program .editor { --code:16px; } main, .top { padding-left:.9rem; padding-right:.9rem; } .bar select { max-width:62vw; } kbd { display:none; } details.runtime[open] { flex:none; } .run { flex-wrap:wrap; gap:.4rem .7rem; } .run h2, #status { white-space:nowrap; } #compile { padding:0 1.2rem; } }
+  @media (min-width:901px) { body { height:100vh; min-height:680px; } }
 </style>
 </head>
-<body><main>
-  <a href="./">&larr; lang</a>
-  <h1>write a language</h1>
-  <p>A compiler compiler turns your grammar and lowering into a compiler. Edit either; everything runs here.</p>
-
-  <div class="lab">
-    <section class="pane">
-      <div class="head"><span>reader.lang</span><span class="tools">
-        <select id="preset" aria-label="Reader workspace">
-          <option value="workspace">my reader</option>
-          <optgroup label="examples">
-            <option value="starter">starter grammar</option>
-            <option value="tiny">tiny</option>
-            <option value="calc">calculator</option>
-            <option value="tree">named capture tree</option>
-            <option value="c">C subset</option>
+<body>
+<header class="top"><a class="brand" href="./">lang</a><a href="readers.html">Reader guide</a><a href="lab.html" aria-current="page">Lab</a></header>
+<main>
+  <div class="intro"><h1>Make a language</h1><p>You write the code that reads it. Change the language or the program, then run.</p></div>
+  <div class="bar">
+    <label>Start from<select id="preset" aria-label="Reader workspace">
+          <option value="workspace">My language</option>
+          <optgroup label="Examples">
+            <option value="starter">Answer, with a grammar</option>
+            <option value="tiny">Answer, by hand</option>
+            <option value="calc">Calculator</option>
+            <option value="tree">Two numbers, showing its parse</option>
+            <option value="c">A small C</option>
             <option value="forth">Forth</option>
-            <option value="minilisp">Minilisp</option>
-            <option value="minipy">Minipy</option>
+            <option value="minilisp">A small Lisp</option>
+            <option value="minipy">A small Python</option>
             <option value="flow">Flow</option>
           </optgroup>
-          <optgroup label="find an error">
-            <option value="c-error">C error</option>
-            <option value="flow-error">Flow error</option>
-            <option value="forth-error">Forth error</option>
-            <option value="minilisp-error">Minilisp error</option>
-            <option value="minipy-error">Minipy error</option>
+          <optgroup label="Programs with a mistake">
+            <option value="c-error">C with a mistake</option>
+            <option value="flow-error">Flow with a mistake</option>
+            <option value="forth-error">Forth with a mistake</option>
+            <option value="minilisp-error">Lisp with a mistake</option>
+            <option value="minipy-error">Python with a mistake</option>
           </optgroup>
-        </select>
-        <button id="compile" disabled>build + run</button>
-      </span></div>
-      <textarea id="reader" aria-label="Reader source" spellcheck="false">include "std/parser_runtime.lang"
+    </select></label>
+    <button id="try" class="soft" hidden></button>
+    <button id="reset-example" class="soft" hidden>Undo my changes</button>
+    <span class="files"><a id="save-workspace" href="#">Save to a file</a><label>Open a file<input id="open-workspace" type="file" accept=".json,application/json" hidden></label></span>
+  </div>
+  <div class="lab">
+    <section class="pane language" aria-labelledby="h-language">
+      <div class="head"><span class="step">1</span><div><h2 id="h-language">The language</h2><p>Reads the text in step 2 and says what it means.</p></div></div>
+      <div class="editor"><textarea id="reader" aria-label="Reader source" spellcheck="false" wrap="off" autocapitalize="off">include "std/parser_runtime.lang"
 include "std/ast.lang"
 #parser{ answer_program = 'answer' value:number }
 reader read(text *u8) *u8 {
@@ -85,38 +98,42 @@ reader read(text *u8) *u8 {
     }
     var value *PNode = pnode_require(tree, "value");
     if value == nil { return nil; }
-    return ast_main_i64(ast_span(ast_number(value.text), value.start, value.end));
-}
-</textarea>
+    var number *u8 = ast_number(value.text);
+    return ast_main_i64(ast_span(number, value.start, value.end));
+}</textarea></div>
       <details class="runtime">
-        <summary id="runtime-label">target runtime (optional)</summary>
-        <textarea id="runtime" aria-label="Target runtime source" spellcheck="false" placeholder="Lang helpers called by the AST your reader emits"></textarea>
+        <summary id="runtime-label">Helper code for programs (optional)</summary>
+        <div class="editor"><textarea id="runtime" aria-label="Target runtime source" spellcheck="false" wrap="off" autocapitalize="off" placeholder="Lang functions that programs in your language can call"></textarea></div>
       </details>
     </section>
-    <section class="pane">
-      <div class="head"><span>source.read</span><span id="status" aria-live="polite">loading…</span></div>
-      <textarea id="custom-source" aria-label="Source in your language" spellcheck="false">answer 42</textarea>
-      <div class="head"><span>result</span><span class="downloads">
-        <button id="cancel-reader" hidden>cancel</button>
-        <button id="cancel-program" hidden>cancel</button>
-        <button id="jump-error" hidden>jump to error</button>
-        <a class="download" id="download-reader" hidden>reader ↓</a>
-        <a class="download" id="download-ast" hidden>AST ↓</a>
-        <a class="download" id="download-program" hidden>program ↓</a>
-      </span></div>
-      <pre id="output">Define a reader, then build + run.</pre>
-      <details id="reader-diagnostics" hidden>
-        <summary id="reader-diagnostics-label">reader diagnostics / tree</summary>
-        <p>Reader stderr · @start:end spans are zero-based bytes, end exclusive.</p>
-        <pre id="reader-stderr" aria-label="Reader diagnostics and parse tree"></pre>
-      </details>
+    <section class="pane program" aria-labelledby="h-program">
+      <div class="head"><span class="step">2</span><div><h2 id="h-program">A program written in it</h2></div></div>
+      <div class="editor"><textarea id="custom-source" aria-label="Source in your language" spellcheck="false" wrap="off" autocapitalize="off">answer 42</textarea></div>
+    </section>
+    <section class="pane result" id="result" aria-labelledby="h-result">
+      <div class="head run"><span class="step">3</span><h2 id="h-result">What it does</h2><button id="compile" disabled>Run</button><kbd id="keys"></kbd>
+        <button id="cancel-reader" class="small" hidden>Stop</button><button id="cancel-program" class="small" hidden>Stop</button><span id="status" aria-live="polite">loading…</span></div>
+      <div class="body">
+        <p id="stale" hidden>You changed something since this ran. <button id="again" class="small">Run again</button></p>
+        <p id="verdict" hidden></p>
+        <pre id="output">Loading the compiler…</pre>
+        <button id="jump-error" class="small" hidden>Show me where</button>
+        <div class="more">
+          <details id="reader-diagnostics" hidden>
+            <summary id="reader-diagnostics-label">What the language printed</summary>
+            <p>Messages from step 1. @start:end are byte positions in the program, counted from 0.</p>
+            <pre id="reader-stderr" aria-label="Reader diagnostics and parse tree"></pre>
+          </details>
+          <details id="ast-details" hidden><summary>What the language told the compiler</summary><pre id="ast" aria-label="Syntax tree"></pre></details>
+          <div class="downloads" id="downloads" hidden>Download <a id="download-reader" hidden>language (wasm)</a> <a id="download-ast" hidden>syntax tree</a> <a id="download-program" hidden>program (wasm)</a></div>
+        </div>
+      </div>
     </section>
   </div>
-  <p class="note">local: reader → AST → wasm · <a id="save-workspace">save workspace</a> · <label class="file-action">open workspace<input id="open-workspace" type="file" accept=".json,application/json" hidden></label></p>
 </main>
-<script src="compiler_host.js?v=workbench10"></script>
-<script src="program_host.js?v=workbench10"></script>
-<script src="editor.js?v=workbench10"></script>
+<script src="compiler_host.js?v=workbench11"></script>
+<script src="program_host.js?v=workbench11"></script>
+<script src="editor.js?v=workbench11"></script>
 <script src="reader_runner.js"></script>
 <script src="program_runner.js"></script>
 <script>
@@ -147,12 +164,12 @@ function cancelRun() {
 }
 cancelReader.onclick = () => {
   cancelRun();
-  output.textContent = 'reader cancelled';
+  clearResult('reader cancelled');
   status.innerHTML = '<span class="bad">reader run failed</span>';
 };
 cancelProgram.onclick = () => {
   cancelRun();
-  output.textContent = 'program cancelled';
+  clearResult('program cancelled');
   status.innerHTML = '<span class="bad">program run failed</span>';
 };
 const jumpError = document.getElementById('jump-error');
@@ -172,33 +189,52 @@ const downloadProgram = document.getElementById('download-program');
 const saveWorkspace = document.getElementById('save-workspace');
 const openWorkspace = document.getElementById('open-workspace');
 const starterReader = reader.value;
+const result = document.getElementById('result');
+const verdict = document.getElementById('verdict');
+const stale = document.getElementById('stale');
+const astDetails = document.getElementById('ast-details');
+const astView = document.getElementById('ast');
+const downloads = document.getElementById('downloads');
+const tryButton = document.getElementById('try');
+const resetExample = document.getElementById('reset-example');
+document.getElementById('keys').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ Return' : 'Ctrl + Enter';
+// What a failed step means to the person who wrote the program.
+const FAILED = {
+  'reader build': "The language in step 1 didn't compile.",
+  'reader run': "The language couldn't read this program.",
+  'AST compile': "The language read this program, but what it made of it didn't compile.",
+  'program run': 'The program started, but something stopped it.',
+};
 
+// Each example comes with one change worth making.
+const rename = { label: "Try it: change the word 'answer' to 'say'", from: "'answer'", to: "'say'", source: 'say 7' };
 const presets = {
-  workspace: { source: 'answer 42' },
-  starter: { source: 'answer 42' },
+  workspace: { source: 'answer 42', try: rename },
+  starter: { source: 'answer 42', try: rename },
   tiny: { reader: 'example/tiny/tiny.lang', source: 'answer 42' },
-  tree: { reader: 'example/tree/tree.lang', source: '10:32' },
-  calc: { reader: 'example/calc/calc.lang', source: 'answer 1 + 2 * 3' },
-  c: { reader: 'example/c/c.lang', source: 'int main() { return 42; }' },
-  forth: { reader: 'example/forth/forth.lang', source: ': main ( -- n ) 42 ;' },
+  tree: { reader: 'example/tree/tree.lang', source: '10:32', try: { label: 'Try 10:7', source: '10:7' } },
+  calc: { reader: 'example/calc/calc.lang', source: 'answer 1 + 2 * 3', try: { label: 'Try (1 + 2) * 3', source: 'answer (1 + 2) * 3' } },
+  c: { reader: 'example/c/c.lang', source: 'int main() { return 42; }', try: { label: 'Try a function', source: 'int square(int n) { return n * n; }\nint main() { return square(9); }' } },
+  forth: { reader: 'example/forth/forth.lang', source: ': main ( -- n ) 42 ;', try: { label: 'Try 6 times 9', source: ': main ( -- n ) 6 9 * ;' } },
   minilisp: {
     reader: 'example/minilisp/minilisp.lang',
-    source: '(defun main () 42)',
+    source: '(defun main () (lisp_to_int (+ 40 2)))',
     runtime: 'example/minilisp/lisp_runtime.lang',
+    try: { label: 'Try 6 times 9', source: '(defun main () (lisp_to_int (* 6 9)))' },
   },
-  minipy: { reader: 'example/minipy/minipy.lang', source: 'def main():\n    return 42\n' },
-  flow: { reader: 'example/flow/flow.lang', source: 'func main() { return 42; }' },
+  minipy: { reader: 'example/minipy/minipy.lang', source: 'def main():\n    return 42\n', try: { label: 'Try a function', source: 'def square(n):\n    return n * n\n\ndef main():\n    return square(9)\n' } },
+  flow: { reader: 'example/flow/flow.lang', source: 'func main() { return 42; }', try: { label: 'Try 6 times 9', source: 'func main() { return 6 * 9; }' } },
 };
 for (const name of ['c', 'flow', 'forth', 'minilisp', 'minipy']) {
-  presets[`${name}-error`] = { ...presets[name], sourcePath: `test/reader_locations/${name}.${name}` };
+  presets[`${name}-error`] = { ...presets[name], try: undefined, sourcePath: `test/reader_locations/${name}.${name}` };
 }
 
 Promise.all([
-  fetch('compiler.wasm?v=workbench13').then(r => {
+  fetch('compiler.wasm?v=workbench14').then(r => {
     if (!r.ok) throw new Error(`compiler: HTTP ${r.status}`);
     return r.arrayBuffer();
   }),
-  fetch('stdlib.json?v=tree-reader-locations').then(r => {
+  fetch('stdlib.json?v=workbench14').then(r => {
     if (!r.ok) throw new Error(`stdlib: HTTP ${r.status}`);
     return r.json();
   }),
@@ -207,11 +243,10 @@ Promise.all([
   stdlibFiles = stdlib;
   const savedPreset = storageGet('lang.lab.active');
   loadPreset(savedPreset && presets[savedPreset] ? savedPreset : 'workspace');
-  button.disabled = false;
-  status.innerHTML = '<span class="ok">ready</span>';
+  return run(true);
 }).catch(error => {
   status.innerHTML = '<span class="bad">load failed</span>';
-  output.textContent = String(error);
+  output.textContent = `The compiler didn't load. Reload the page to try again.\n${String(error).replace(/^Error: /, '')}`;
 });
 
 function storageGet(key) {
@@ -224,7 +259,10 @@ function storageSet(key, value) {
 
 function presetValue(name, field) {
   const saved = storageGet(`lang.lab.${name}.${field}`);
-  if (saved !== null) return saved;
+  return saved !== null ? saved : original(name, field);
+}
+
+function original(name, field) {
   const spec = presets[name];
   if (field === 'reader') return spec.reader ? stdlibFiles[spec.reader] : starterReader;
   if (field === 'source') return spec.sourcePath ? stdlibFiles[spec.sourcePath] : spec.source;
@@ -239,11 +277,33 @@ function saveDraft() {
   storageSet('lang.lab.active', activePreset);
 }
 
+/** Show the answer as it is: waiting, fresh, failed, or older than what is on screen. */
+function showState(state, text = '') {
+  result.classList.toggle('old', state === 'old');
+  result.classList.toggle('wrong', state === 'wrong');
+  stale.hidden = state !== 'old';
+  verdict.hidden = !text;
+  verdict.textContent = text;
+}
+
+/** Offer the example's suggested change until it is made, and a way back from any change. */
+function offerChanges() {
+  const spec = presets[activePreset];
+  const change = spec.try;
+  tryButton.hidden = !change || customSource.value !== original(activePreset, 'source') || (change.from && reader.value.split(change.from).length !== 2);
+  if (!tryButton.hidden) tryButton.textContent = change.label;
+  resetExample.hidden = !stdlibFiles || (activePreset === 'workspace' && reader.value !== starterReader.replace("'answer'", "'say'") && reader.value !== starterReader)
+    || [['reader', reader], ['source', customSource], ['runtime', runtime]].every(([field, editor]) => editor.value === original(activePreset, field));
+}
+
 function queueSave() {
   // Cancel on edits; the later textarea change event only commits focus loss.
   cancelRun();
   jumpError.hidden = true;
   jumpError.onclick = null;
+  if (output.dataset.ran) { showState('old'); status.textContent = 'out of date'; }
+  for (const editor of [reader, customSource, runtime]) paintCode(editor);
+  offerChanges();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveDraft, 150);
 }
@@ -255,30 +315,56 @@ function loadPreset(name) {
   reader.value = presetValue(name, 'reader');
   customSource.value = presetValue(name, 'source');
   runtime.value = presetValue(name, 'runtime');
-  runtimeLabel.textContent = runtime.value.trim()
-    ? 'target runtime (included)'
-    : 'target runtime (optional)';
+  labelRuntime();
   storageSet('lang.lab.active', name);
   showReaderDiagnostics('');
   readerDiagnostics.open = name === 'tree';
+  for (const editor of [reader, customSource, runtime]) { editor.scrollTop = 0; paintCode(editor); }
+  clearResult('Not run yet.');
+  offerChanges();
+}
+
+function labelRuntime() {
+  runtimeLabel.textContent = runtime.value.trim()
+    ? 'Helper code for programs (included)'
+    : 'Helper code for programs (optional)';
+}
+
+function clearResult(text) {
+  delete output.dataset.ran;
+  output.textContent = text;
+  astDetails.hidden = true;
+  showState('waiting');
 }
 
 preset.onchange = () => {
   cancelRun();
   saveDraft();
   loadPreset(preset.value);
+  void run(true);
 };
+tryButton.onclick = () => {
+  const change = presets[activePreset].try;
+  if (change.from) reader.value = reader.value.replace(change.from, change.to);
+  customSource.value = change.source;
+  queueSave();
+  void run(true);
+};
+resetExample.onclick = () => {
+  cancelRun();
+  clearTimeout(saveTimer);
+  for (const field of ['reader', 'source', 'runtime']) try { localStorage.removeItem(`lang.lab.${activePreset}.${field}`); } catch (_) {}
+  loadPreset(activePreset);
+  void run(true);
+};
+document.getElementById('again').onclick = () => button.click();
 reader.addEventListener('input', queueSave);
 customSource.addEventListener('input', queueSave);
-runtime.addEventListener('input', () => {
-  runtimeLabel.textContent = runtime.value.trim()
-    ? 'target runtime (included)'
-    : 'target runtime (optional)';
-  queueSave();
-});
-installCodeEditor(reader, queueSave);
-installCodeEditor(customSource, queueSave);
-installCodeEditor(runtime, queueSave);
+runtime.addEventListener('input', () => { labelRuntime(); queueSave(); });
+for (const editor of [reader, customSource, runtime]) {
+  installCodeEditor(editor, queueSave);
+  installCodeColors(editor, editor !== customSource);
+}
 
 saveWorkspace.onclick = () => {
   if (workspaceDownloadUrl) URL.revokeObjectURL(workspaceDownloadUrl);
@@ -293,7 +379,7 @@ saveWorkspace.onclick = () => {
     new Blob([`${data}\n`], { type: 'application/json' }),
   );
   saveWorkspace.href = workspaceDownloadUrl;
-  saveWorkspace.download = 'reader.lang-workspace.json';
+  saveWorkspace.download = 'my-language.json';
 };
 
 openWorkspace.onchange = async () => {
@@ -313,13 +399,13 @@ openWorkspace.onchange = async () => {
     reader.value = data.reader;
     customSource.value = data.source;
     runtime.value = data.runtime;
-    runtimeLabel.textContent = runtime.value.trim()
-      ? 'target runtime (included)'
-      : 'target runtime (optional)';
+    labelRuntime();
     saveDraft();
     clearDownloads();
     showReaderDiagnostics('');
-    output.textContent = 'Workspace loaded. Build + run when ready.';
+    for (const editor of [reader, customSource, runtime]) paintCode(editor);
+    clearResult('Opened. Press Run when ready.');
+    offerChanges();
     status.innerHTML = '<span class="ok">loaded</span>';
   } catch (error) {
     output.textContent = String(error).replace(/^Error: /, '');
@@ -342,7 +428,7 @@ function readerName(source) {
   return matches[matches.length - 1][1];
 }
 
-function focusDiagnostic(message, sourceLabel) {
+function focusDiagnostic(message, sourceLabel, quiet = false) {
   const match = message.match(
     /(?:^|\n)(reader\.lang|source\.read|runtime\.lang|[A-Za-z_][A-Za-z0-9_]*):(\d+):(\d+):[^\n]*/,
   );
@@ -351,7 +437,7 @@ function focusDiagnostic(message, sourceLabel) {
   const target = match[1] === 'reader.lang'
     ? reader
     : match[1] === 'runtime.lang' ? runtime : customSource;
-  if (target === runtime) target.closest('details').open = true;
+  if (target === runtime && !quiet) target.closest('details').open = true;
   const line = Number(match[2]);
   const column = Number(match[3]);
   const lines = target.value.split('\n');
@@ -385,8 +471,10 @@ function focusDiagnostic(message, sourceLabel) {
     if (end === start) end = start + (target.value.codePointAt(start) > 0xffff ? 2 : 1);
     end = Math.min(end, target.value.length);
   }
-  target.focus();
-  target.setSelectionRange(start, end);
+  paintCode(target, [start, end]);
+  // A run nobody asked for marks the place without moving the keyboard there.
+  if (!quiet) target.focus();
+  if (!quiet) target.setSelectionRange(start, end);
   const style = getComputedStyle(target);
   const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.45;
   target.scrollTop = Math.max(0, (line - 1) * lineHeight - target.clientHeight / 2);
@@ -397,7 +485,7 @@ function showReaderDiagnostics(stderr) {
   readerStderr.textContent = stderr;
   readerDiagnostics.hidden = !stderr;
   const lines = stderr.trimEnd().split('\n').length;
-  readerDiagnosticsLabel.textContent = `reader diagnostics / tree · ${lines} ${lines === 1 ? 'line' : 'lines'}${lines > 8 ? ` · +${lines - 8} more` : ''}`;
+  readerDiagnosticsLabel.textContent = `What the language printed · ${lines} ${lines === 1 ? 'line' : 'lines'}${lines > 8 ? ` · +${lines - 8} more` : ''}`;
 }
 
 function clearDownloads() {
@@ -409,6 +497,7 @@ function clearDownloads() {
   readerDownloadUrl = undefined;
   astDownloadUrl = undefined;
   programDownloadUrl = undefined;
+  downloads.hidden = true;
   downloadReader.hidden = true;
   downloadAst.hidden = true;
   downloadProgram.hidden = true;
@@ -423,6 +512,7 @@ function offerDownload(anchor, bytes, name, type = 'application/wasm') {
   anchor.href = url;
   anchor.download = name;
   anchor.hidden = false;
+  downloads.hidden = false;
   return url;
 }
 
@@ -436,13 +526,16 @@ async function compile(args, files) {
   return result;
 }
 
-button.onclick = async () => {
+button.onclick = () => run();
+
+async function run(quiet = false) {
   if (!compilerBytes || !stdlibFiles) return;
   button.disabled = true;
   const generation = ++runGeneration;
   const checkCurrent = () => { if (generation !== runGeneration) throw new Error('reader cancelled'); };
-  status.textContent = 'building reader…';
-  output.textContent = '';
+  status.textContent = 'building the language…';
+  clearResult('');
+  for (const editor of [reader, customSource, runtime]) paintCode(editor);
   showReaderDiagnostics('');
   clearDownloads();
   const started = performance.now();
@@ -484,7 +577,7 @@ func main() *u8 {
     readerDownloadUrl = offerDownload(downloadReader, readerProgram, `${name}-reader.wasm`);
 
     phase = 'reader run';
-    status.textContent = `${phase}…`;
+    status.textContent = 'running…';
     cancelReader.hidden = false;
     activeReader = startReader(readerProgram, customSource.value, window.readerDeadlineMs, structuredDiagnostics ? {
       key: name, path: 'source.read', sourceId: 1, text: customSource.value,
@@ -504,7 +597,7 @@ func main() *u8 {
     );
 
     phase = 'AST compile';
-    status.textContent = `${phase}…`;
+    status.textContent = 'running…';
     const programArgs = ['program.ast', '--from-ast', '--ast-source', 'source.read'];
     const programFiles = {
       ...stdlibFiles,
@@ -525,7 +618,7 @@ func main() *u8 {
     if (!program) throw new Error('kernel wrote no module');
     programDownloadUrl = offerDownload(downloadProgram, program, `${name}-program.wasm`);
     phase = 'program run';
-    status.textContent = `${phase}…`;
+    status.textContent = 'running…';
     cancelProgram.hidden = false;
     activeProgram = startProgram(program, window.programDeadlineMs, window.programOutputLimitBytes);
     const ran = await activeProgram.promise;
@@ -533,11 +626,15 @@ func main() *u8 {
     cancelProgram.hidden = true;
     checkCurrent();
     const elapsed = Math.round(performance.now() - started);
-    const astPreview = formattedAst.length > 320
-      ? `${formattedAst.slice(0, 320)}…`
-      : formattedAst;
     const printed = ran.stdout + ran.stderr;
-    output.textContent = `${printed ? printed + '\n' : ''}main() → ${ran.value}\n\nAST\n${astPreview}`;
+    const call = document.createElement('span');
+    const answer = document.createElement('span');
+    call.className = 'call'; call.textContent = 'main() → ';
+    answer.className = 'answer'; answer.textContent = String(ran.value);
+    output.replaceChildren(printed ? `${printed}\n` : '', call, answer);
+    output.dataset.ran = 'yes';
+    astView.textContent = formattedAst;
+    astDetails.hidden = false;
     status.innerHTML = `<span class="ok">ran · ${elapsed}ms</span>`;
   } catch (error) {
     if (generation !== runGeneration) {
@@ -550,8 +647,10 @@ func main() *u8 {
     }
     const message = String(error).replace(/^Error: /, '');
     output.textContent = message;
+    output.dataset.ran = 'yes';
+    showState('wrong', FAILED[phase]);
     const sourceLabel = phase === 'reader run' ? name : undefined;
-    if (focusDiagnostic(message, sourceLabel)) {
+    if (focusDiagnostic(message, sourceLabel, quiet)) {
       jumpError.hidden = false;
       jumpError.onclick = () => focusDiagnostic(message, sourceLabel);
     }
@@ -562,7 +661,7 @@ func main() *u8 {
   cancelReader.hidden = true;
   cancelProgram.hidden = true;
   button.disabled = false;
-};
+}
 
 document.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {

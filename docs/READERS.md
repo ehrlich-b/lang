@@ -276,7 +276,7 @@ and non-ASCII text keep their offsets. The helper prints
 nodes without a span retain a plain diagnostic. All five shipped readers share
 this helper. In the browser lab, diagnostics labeled with the active reader's
 name focus the custom source; the editor converts byte columns to UTF-16 before
-selecting a token. Choose a **find an error** workspace to try it.
+selecting a token. Choose one of the **Programs with a mistake** to try it.
 
 A configured block comment must close before EOF. An unfinished comment is a
 lexical error: its byte span runs from the opener through EOF, and its expected

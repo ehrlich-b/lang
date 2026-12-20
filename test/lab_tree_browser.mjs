@@ -60,6 +60,7 @@ try {
   };
   const downloadText = selector => page.locator(selector).evaluate(async anchor => (await fetch(anchor.href)).text());
 
+  const starterText = await page.locator('#reader').inputValue();
   await build(/ran/);
   assert.match(await text('#output'), /main\(\) → 42/);
   assert.equal(await page.locator('#reader-diagnostics').isVisible(), false);
@@ -134,6 +135,80 @@ try {
   assert.equal(await text('#reader-stderr'), '<b>reader note</b>\n');
   assert.equal(await page.locator('#reader-stderr b').count(), 0);
   receipt.checks.push('successful arbitrary reader stderr is retained as plain text');
+
+  // An answer must never look current once anything it came from has changed.
+  const idle = () => page.waitForFunction(() => !document.getElementById('compile').disabled);
+  const isOld = () => page.locator('#stale').isVisible();
+  for (const id of ['reader', 'custom-source', 'runtime']) {
+    await page.selectOption('#preset', 'tiny');
+    await idle();
+    assert.match(await text('#output'), /main\(\) → 42/, 'choosing an example runs it');
+    assert.equal(await isOld(), false);
+    if (id === 'runtime') await page.locator('#runtime-label').click();
+    await page.locator(`#${id}`).press('Control+End');
+    await page.locator(`#${id}`).press('Space');
+    assert.equal(await isOld(), true, `${id} edit left the answer looking current`);
+    assert.equal(await text('#status'), 'out of date');
+    await page.locator('#again').click();
+    await idle();
+    assert.equal(await isOld(), false);
+    assert.match(await text('#status'), /ran/);
+    await page.locator('#reset-example').click();
+    await idle();
+    assert.equal(await page.locator('#reset-example').isVisible(), false);
+  }
+  receipt.checks.push('editing the language, program or helper code marks the answer out of date until it runs again');
+
+  const answers = { workspace: ['42', '7'], starter: ['42', '7'], tree: ['32', '7'], calc: ['7', '9'], c: ['42', '81'], forth: ['42', '54'], minilisp: ['42', '54'], minipy: ['42', '81'], flow: ['42', '54'] };
+  for (const [name, [given, changed]] of Object.entries(answers)) {
+    await page.selectOption('#preset', name);
+    await idle();
+    if (name === 'tree') { await page.locator('#reset-example').click(); await idle(); }
+    if (name === 'workspace') { await page.locator('#reader').fill(starterText); await page.locator('#custom-source').fill('answer 42'); await build(/ran/); }
+    assert.equal(await page.locator('#output .answer').textContent(), given, name);
+    const before = await page.locator('#reader').inputValue();
+    await page.locator('#try').click();
+    await idle();
+    assert.equal(await page.locator('#output .answer').textContent(), changed, name);
+    assert.equal(await page.locator('#try').isVisible(), false);
+    await page.locator('#reset-example').click();
+    await idle();
+    assert.equal(await page.locator('#output .answer').textContent(), given, name);
+    assert.equal(await page.locator('#reader').inputValue(), before);
+  }
+  receipt.checks.push('every example, its suggested change and the way back give the right answer');
+
+  // Work written under "My language" has no original to go back to.
+  await page.selectOption('#preset', 'workspace');
+  await idle();
+  await page.locator('#reader').fill(starterText.replace("'answer'", "'mine'"));
+  assert.equal(await page.locator('#reset-example').isVisible(), false);
+  await page.locator('#reader').fill(starterText);
+
+  // A run nobody asked for marks a mistake but leaves the keyboard alone.
+  await page.locator('#preset').focus();
+  await page.selectOption('#preset', 'c-error');
+  await idle();
+  assert.equal(await page.locator('#custom-source').evaluate(el => el.codeColors.copy.querySelector('.err').textContent), '++');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'preset');
+  assert.equal(await text('#verdict'), "The language couldn't read this program.");
+  // The colored copy must sit exactly on the text being edited, scrolled or not.
+  for (const id of ['reader', 'custom-source']) {
+    for (const [down, across] of [[0, 0], [200, 60], [9000, 0], [1e6, 1e6]]) {
+      const same = await page.locator(`#${id}`).evaluate(async (el, [down, across]) => {
+        el.scrollTop = down; el.scrollLeft = across;
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const { copy, numbers, first, last } = el.codeColors, a = getComputedStyle(el), b = getComputedStyle(copy);
+        const moved = new DOMMatrix(b.transform), height = parseFloat(a.lineHeight), lines = el.value.split('\n');
+        return copy.textContent === `${lines.slice(first, last).join('\n')}\n` && numbers.textContent.split('\n')[0] === String(first + 1)
+          && ['fontFamily', 'fontSize', 'lineHeight', 'paddingTop', 'paddingLeft', 'tabSize', 'whiteSpace', 'letterSpacing'].every(key => a[key] === b[key])
+          && moved.e === -el.scrollLeft && Math.abs(moved.f - (first * height - el.scrollTop)) < 0.1
+          && first * height <= el.scrollTop && last >= Math.min(lines.length, Math.ceil((el.scrollTop + el.clientHeight) / height));
+      }, [down, across]);
+      assert.equal(same, true, `${id} colors drifted from its text`);
+    }
+  }
+  receipt.checks.push('a mistake is marked in place without stealing focus, and colors line up with the text');
 
   await page.selectOption('#preset', 'starter');
   assert.equal(await page.locator('#reader-diagnostics').isVisible(), false);

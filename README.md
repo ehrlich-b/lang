@@ -129,9 +129,11 @@ executable task pack. To diagnose a failure or report a wrong result, use the
 
 Or [write and run a generated reader in the browser](https://lang.ehrlich.dev/lab.html).
 Edit its `#parser{}` grammar and lowering; the reader, AST, compiler, and output
-program all stay in the tab. Choose **named capture tree** to inspect the
+program all stay in the tab. The page runs each example as you choose it, and
+marks the answer out of date as soon as you edit anything it came from. Choose
+**Two numbers, showing its parse** to inspect the
 reader's `pnode_dump` output beside the grammar: node kinds, named captures,
-and byte spans appear in the collapsible **reader diagnostics / tree** panel.
+and byte spans appear under **What the language printed**.
 Edit the grammar and lowering, then build again; editing only the source
 reuses the compiled reader. AST downloads still contain only the lowered AST.
 
@@ -149,8 +151,8 @@ to the shared browser cache when using a preinstalled Chromium build.
 
 To try source diagnostics locally, serve `web/` with
 `python3 -m http.server 8080 --bind 127.0.0.1 --directory web`, open
-`http://127.0.0.1:8080/lab.html`, and choose any of the five **find an error**
-workspaces. **Build + run** selects the offending source token; **jump to error**
+`http://127.0.0.1:8080/lab.html`, and choose any of the five **Programs with a
+mistake**. **Run** selects the offending source token; **Show me where**
 returns to it after you inspect the reader. The examples include comments,
 blank lines, accents and emoji. Locations use 1-based UTF-8 byte columns, which
 the editor converts to its own text offsets.
