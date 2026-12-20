@@ -37,6 +37,19 @@ try {
     executablePath: process.env.CHROMIUM_PATH || undefined,
     args: ['--disable-gpu', '--no-sandbox'],
   });
+  // Selected text must stay readable: the textarea lies over the colored copy of its text.
+  const ink = async page => {
+    const shot = (await page.locator('#custom-source').screenshot()).toString('base64');
+    return page.evaluate(async data => {
+      const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0);
+      const { data: p } = context.getImageData(60, 8, image.width - 80, 28);
+      let bright = 0;
+      for (let i = 0; i < p.length; i += 4) if (Math.min(p[i], p[i + 1], p[i + 2]) > 150) bright++;
+      return bright;
+    }, shot);
+  };
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.setDefaultTimeout(120000);
   const errors = [];
@@ -65,6 +78,11 @@ try {
   assert.match(await text('#output'), /main\(\) → 42/);
   assert.equal(await page.locator('#reader-diagnostics').isVisible(), false);
   receipt.checks.push('starter output stays compact with no diagnostics');
+  const plain = await ink(page);
+  await page.locator('#custom-source').selectText();
+  const selected = await ink(page);
+  assert(plain > 100 && selected > plain / 2, `Selected text is hidden: ${selected} of ${plain} bright pixels are left.`);
+  receipt.checks.push('selected program text stays readable');
 
   await page.selectOption('#preset', 'tree');
   const originalReader = await page.locator('#reader').inputValue();
