@@ -30,6 +30,12 @@ on both the question type and the answer type.
 
 A handler can answer once as its final action. Lang does not copy a
 suspended computation for a second answer. [The quiz](../../test/rattle/accepted/answers.rattle)
-runs twice with different answers instead. The reader checks for missing
-handlers along direct calls from the script. Requests reached through a
-closure can still go unanswered at run time.
+runs twice with different answers instead.
+
+The compiler reports missing handlers along direct calls from the script.
+A call through a variable can choose a different closure each time. When
+that call could leave a request unanswered, Rattle adds an outer handler.
+It runs only if no closer handler answers. The request records its file,
+line, byte column and effect name after evaluating its argument. The
+handler runs immediately, so a nested request cannot change the location
+before the handler reports it.

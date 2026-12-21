@@ -25,3 +25,16 @@ func rt_field(fields *i64, index i64) i64 { return fields[index]; }
 // A closure whose body can suspend exposes its captured cells to the
 // direct caller. A negative slot asks which body to enter.
 func rt_capture(env closure(i64) i64, slot i64) i64 { return env(slot); }
+
+// Dispatch is synchronous. Once the argument is ready, no other request
+// can intervene before the chosen handler starts. Keep the payload intact.
+var rt_request_error *u8 = nil;
+func rt_request(value i64, message *u8) i64 {
+    rt_request_error = message;
+    return value;
+}
+func rt_unhandled() i64 {
+    eprintln(rt_request_error);
+    exit(1);
+    return 1;
+}

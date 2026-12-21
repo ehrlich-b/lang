@@ -202,15 +202,17 @@ func r_binary(n *RNode, out *u8) *u8 {
         var branch *u8 = ast_vec();
         r_into(b, branch, result);
         ast_push(out, ast_if_then(test, ast_block(branch)));
-        return result;
+        return r_span(n, result);
     }
     var right *u8 = r_value(b, out);
+    var value *u8 = nil;
     if streq(r_resolve(a.typ).name, "Str") {
-        var same *u8 = ast_call2("streq", left, right);
-        if streq(n.text, "!=") { return ast_not(same); }
-        return same;
-    }
-    return ast_binop(n.text, left, right);
+        value = ast_call2("streq", left, right);
+        if streq(n.text, "!=") { value = ast_not(value); }
+    } else { value = ast_binop(n.text, left, right); }
+    // Finish this operation before a later operand or argument can shake.
+    // Even arithmetic with constant operands can trap.
+    return r_temp(out, r_span(n, value));
 }
 
 // A native match extracts one payload. Keep the arm's control flow outside
@@ -254,6 +256,30 @@ func r_catch(n *RNode) *u8 {
     r_into(r_part(n, 2), body, nil);
     var ret *u8 = r_fresh();
     return ast_handle(ast_block(body), ast_return_handler(ret, ast_ident(ret)), handlers);
+}
+
+// Match the reader's one-based byte columns and its CR, LF and CRLF rules.
+// Only the diagnostic string needs to travel with the compiled program.
+func r_request_error(n *RNode) *u8 {
+    var line i64 = 1;
+    var start i64 = 0;
+    var i i64 = 0;
+    while i < n.start {
+        if r_scan.input[i] == '\n' || (r_scan.input[i] == '\r' && r_scan.input[i + 1] != '\n') {
+            line = line + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var message *StringBuilder = sb_new();
+    sb_str(message, r_scan.parser_source);
+    sb_str(message, ":");
+    sb_int(message, line);
+    sb_str(message, ":");
+    sb_int(message, n.start - start + 1);
+    sb_str(message, ": expected a catch for ");
+    sb_str(message, n.text);
+    return ast_string(sb_finish(message));
 }
 
 // A destination receives a branch value. With no destination the final
@@ -312,7 +338,7 @@ func r_value(n *RNode, out *u8) *u8 {
         r_into(n, out, result);
         return result;
     }
-    if r_is(n, "binary") { return r_span(n, r_binary(n, out)); }
+    if r_is(n, "binary") { return r_binary(n, out); }
     var a *RNode = r_part(n, 0);
     if r_is(n, "while") {
         var loop *u8 = ast_vec();
@@ -325,9 +351,10 @@ func r_value(n *RNode, out *u8) *u8 {
     var value *u8 = r_value(a, out);
     if r_is(n, "unary") { return r_span(n, ast_unop(n.text, value)); }
     if r_is(n, "shake") {
-        var args *u8 = ast_vec();
-        ast_push(args, value);
-        return r_temp(out, r_span(n, ast_perform(str_concat("rt_effect_", n.text), args)));
+        if map_has(r_dynamic_effects, n.text) {
+            value = ast_call2("rt_request", value, r_request_error(n));
+        }
+        return r_temp(out, r_span(n, ast_perform1(str_concat("rt_effect_", n.text), value)));
     }
     if r_is(n, "let") { ast_push(out, r_local(n, value)); }
     else if r_is(n, "set") {
@@ -345,11 +372,17 @@ func r_lower(program *RNode) *u8 {
     r_decls = ast_vec();
     r_apply_names = map_new();
     var names *u8 = map_keys(r_effects);
+    var fallback *u8 = ast_vec();
     var i i64 = 0;
     while i < vec_len(names) {
+        var name *u8 = vec_get(names, i);
+        var effect_name *u8 = str_concat("rt_effect_", name);
         var params *u8 = ast_vec();
         ast_push(params, ast_type_i64());
-        ast_push(r_decls, ast_effect(str_concat("rt_effect_", vec_get(names, i)), params, ast_type_i64()));
+        ast_push(r_decls, ast_effect(effect_name, params, ast_type_i64()));
+        if map_has(r_dynamic_effects, name) {
+            ast_push(fallback, ast_effect_handler(effect_name, r_fresh(), r_fresh(), ast_call0("rt_unhandled")));
+        }
         i = i + 1;
     }
     i = 0;
@@ -361,7 +394,12 @@ func r_lower(program *RNode) *u8 {
     }
     var main *u8 = ast_vec();
     r_into(program, main, nil);
-    ast_push(main, ast_return(ast_int(0)));
+    if ast_vec_len(fallback) > 0 {
+        // An explicit catch always gets first choice, including after resume.
+        var guarded *u8 = ast_handle(ast_block(main), ast_return_handler(r_fresh(), ast_int(0)), fallback);
+        main = ast_vec();
+        ast_push(main, ast_return(guarded));
+    } else { ast_push(main, ast_return(ast_int(0))); }
     ast_push(r_decls, ast_func("main", ast_vec(), ast_type_i64(), ast_block(main)));
     return ast_program(r_decls);
 }

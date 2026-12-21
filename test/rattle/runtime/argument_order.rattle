@@ -1,0 +1,4 @@
+fn add(a: Int, b: Int) -> Int = a + b
+say catch Stop(n) -> 42 in
+  add(1 % 0, shake Stop(0))
+end

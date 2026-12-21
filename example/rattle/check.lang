@@ -5,6 +5,7 @@ var r_globals *u8 = nil;
 var r_locals *u8 = nil;
 var r_lambdas *u8 = nil;
 var r_effects *u8 = nil;
+var r_dynamic_effects *u8 = nil;
 var r_scope i64 = 0;
 var r_serial i64 = 0;
 var r_printable *u8 = nil;
@@ -461,7 +462,8 @@ func r_mark_suspensions() void {
 
 // Follow direct calls from the script once per effect. A catch protects
 // its body, while its handler can still ask the caller for the same effect.
-// A closure's caller is dynamic, so do not assume it runs where it is made.
+// An indirect call can choose a different closure each time. If it can
+// suspend here, leave a last-resort handler for this effect at run time.
 func r_check_requests(n *RNode, name *u8, visited *u8) void {
     if r_is(n, "fn") || r_is(n, "lambda") { return; }
     if r_is(n, "catch") && streq(n.text, name) {
@@ -470,6 +472,9 @@ func r_check_requests(n *RNode, name *u8, visited *u8) void {
     }
     if r_is(n, "shake") && streq(n.text, name) {
         r_error(n, str_concat("expected a catch for ", name));
+    }
+    if r_is(n, "call") && n.ref == nil && map_has(r_suspends, r_apply_name(vec_len(n.parts) - 1)) {
+        map_set(r_dynamic_effects, name, 1);
     }
     if r_is(n, "call") && n.ref != nil && r_is(n.ref, "fn") && !map_has(visited, n.ref.symbol) {
         map_set(visited, n.ref.symbol, 1);
@@ -488,6 +493,7 @@ func r_check_program(program *RNode) void {
     r_kinds = map_new();
     r_globals = map_new();
     r_effects = map_new();
+    r_dynamic_effects = map_new();
     r_locals = vec_new(8);
     r_lambdas = vec_new(4);
     r_printable = vec_new(8);

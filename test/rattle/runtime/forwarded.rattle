@@ -1,0 +1,9 @@
+fn run(f: fn(Int) -> Int) -> Int = f(5)
+fn request(x: Int) -> Int do
+  if x == 0 then shake Lookup(0) else shake Lookup(x)
+end
+let use = \x -> request(x)
+let pure = \x -> x
+catch Lookup(n) -> resume n in use(0) end
+run(pure)
+run(use)

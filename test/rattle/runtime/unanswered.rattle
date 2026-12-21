@@ -1,0 +1,2 @@
+let ask = \x -> shake Ask(x)
+say ask(42)

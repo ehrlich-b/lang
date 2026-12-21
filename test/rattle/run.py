@@ -3,6 +3,8 @@
 import argparse
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,15 +15,34 @@ def run(command):
                           timeout=30)
 
 
-def check(compiler, source, work):
-    expected = source.with_suffix(".expected").read_bytes()
+def readme_examples(work):
+    doc = Path("example/rattle/README.md").read_text()
+    examples = re.findall(r"^```rattle\n(.*?)^```$", doc, re.M | re.S)
+    if len(examples) != 5 or len(doc.split()) >= 300:
+        raise ValueError("expected five Rattle examples in under 300 words")
+    folder = work / "readme"
+    folder.mkdir()
+    for i, example in enumerate(examples, 1):
+        (folder / f"readme_{i}.rattle").write_text(example)
+    return folder
+
+
+def check_failure(result, source, expected):
+    status = 1
+    wanted = os.fsencode(source) + b":" + expected
+    if source.parent.name == "runtime" and expected == b"SIGFPE\n":
+        status = -signal.SIGFPE
+        wanted = b""
+    if result.returncode != status or result.stdout or result.stderr != wanted:
+        raise ValueError(f"expected status {status} and stderr {wanted!r}, got {result}")
+
+
+def check(compiler, source, expected, work):
     binary = work / source.stem
     if source.parent.name == "rejected":
         # Stop before linking so the only message is the reader diagnostic.
         result = run([compiler, source, "--emit=llvm", "-o", binary.with_suffix(".ll")])
-        wanted = os.fsencode(source) + b":" + expected
-        if result.returncode != 1 or result.stdout or result.stderr != wanted:
-            raise ValueError(f"expected failure {wanted!r}, got {result}")
+        check_failure(result, source, expected)
         return
 
     build = run([compiler, source, "--emit=native", "-o", binary])
@@ -31,6 +52,9 @@ def check(compiler, source, work):
         if stream.read(4) != b"\x7fELF":
             raise ValueError("expected a native Linux executable")
     result = run([binary])
+    if source.parent.name == "runtime":
+        check_failure(result, source, expected)
+        return
     if result.returncode or result.stderr:
         raise ValueError(f"program failed: {result}")
     if result.stdout != expected:
@@ -55,11 +79,18 @@ def main():
                             "--runtime", "example/rattle/runtime.lang", "-o", compiler],
                            env=dict(os.environ, LANGBE="llvm"), check=True)
 
-        passed = {"accepted": 0, "rejected": 0}
+        passed = {}
         failed = 0
         seen = set()
-        for group, minimum in (("accepted", 25), ("rejected", 12)):
-            paths = sorted((args.fixtures / group).glob("*.rattle"))
+        for group, minimum in (("accepted", 25), ("rejected", 12), ("runtime", 4), ("readme", 5)):
+            passed[group] = 0
+            fixtures = args.fixtures / group
+            sources = fixtures
+            if group == "readme":
+                if args.cases and not any(case.startswith("readme_") for case in args.cases):
+                    continue
+                sources = readme_examples(work)
+            paths = sorted(sources.glob("*.rattle"))
             if not args.cases and len(paths) < minimum:
                 parser.error(f"expected at least {minimum} {group} programs")
             for path in paths:
@@ -67,7 +98,8 @@ def main():
                     continue
                 seen.add(path.stem)
                 try:
-                    check(compiler, path, work)
+                    expected = (fixtures / f"{path.stem}.expected").read_bytes()
+                    check(compiler, path, expected, work)
                 except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                     print(f"FAIL {path}\n{error}", file=sys.stderr)
                     failed += 1
@@ -76,7 +108,8 @@ def main():
                     passed[group] += 1
         if set(args.cases) - seen:
             parser.error(f"unknown cases: {sorted(set(args.cases) - seen)}")
-        print(f"{passed['accepted']} native programs, {passed['rejected']} diagnostics, {failed} failed")
+        print(f"{passed['accepted']} native programs, {passed['rejected']} diagnostics, "
+              f"{passed['runtime']} runtime errors, {passed['readme']} README examples, {failed} failed")
         return int(failed != 0)
 
 
