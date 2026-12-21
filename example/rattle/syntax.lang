@@ -80,6 +80,9 @@ func r_next() void {
         }
     }
     r_word = tok_text(r_scan);
+    if r_at("/") && tok_peek_char(r_scan) == '*' {
+        r_error(r_here("token"), "use '#' to start a comment");
+    }
 }
 
 func r_take(word *u8) bool {
@@ -409,6 +412,8 @@ func r_parse(text *u8) *RNode {
     prec_left(r_prec, "* / %");
     r_scan = tok_new_state(text);
     r_scan.comment_line = "#";
+    r_scan.comment_open = nil;
+    r_scan.comment_close = nil;
     r_scan.comment_cr = 1;
     r_scan.split_minus = 1;
     r_break = -1;

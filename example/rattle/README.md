@@ -11,8 +11,9 @@ LANGBE=llvm ./out/lang_next compiler rattle example/rattle/rattle.lang \
 ./out/tickets
 ```
 
-A newline ends a statement. `let` takes its type from the value. Only `set`
-changes it. `say` prints an `Int`, `Bool` or `Str` on its own line.
+A newline ends a statement. `#` starts a line comment.
+`let` takes its type from the value. Only `set` changes the value.
+`say` prints an `Int`, `Bool` or `Str` on its own line.
 ```rattle
 let n = 3  # seconds left
 while n > 0 do

@@ -5,3 +5,5 @@ say greeting
 say "say \"hi\""
 say "a\tb\nc"
 say "🌿"
+say "/* literal */" # /* this is still a line comment
+say 12/3*2
