@@ -1,0 +1,2 @@
+kind Pet = Cat(age: Int)
+let kitty = Cat("three")

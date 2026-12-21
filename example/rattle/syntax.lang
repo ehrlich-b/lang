@@ -1,0 +1,417 @@
+// A name occurrence keeps its original token range even after resolution.
+// Parameters and pattern bindings are nodes too, so diagnostics can point to
+// one particular name. The checker fills in types, references and captures.
+struct RType {
+    name *u8;
+    args *u8;
+    result *RType;
+    link *RType;
+}
+
+struct RNode {
+    tag *u8;
+    text *u8;
+    start i64;
+    end i64;
+    parts *u8;
+    params *u8;
+    typ *RType;
+    ref *RNode;
+    symbol *u8;
+    captures *u8;
+    depth i64;
+    shared i64;
+}
+
+func r_type(name *u8) *RType {
+    var t *RType = alloc(32);
+    t.name = name;
+    if streq(name, "fn") { t.args = vec_new(2); }
+    return t;
+}
+
+func r_node(tag *u8, text *u8, start i64, end i64) *RNode {
+    var n *RNode = alloc(96);
+    n.tag = tag; n.text = text; n.start = start; n.end = end;
+    n.parts = vec_new(2);
+    return n;
+}
+
+func r_part(n *RNode, i i64) *RNode { return vec_get(n.parts, i); }
+func r_is(n *RNode, tag *u8) bool { return streq(n.tag, tag); }
+func r_add(n *RNode, child *RNode) void { vec_push(n.parts, child); }
+
+var r_scan *Tokenizer = nil;
+var r_prec *PrecTable = nil;
+var r_annotations *u8 = nil;
+
+func r_error(n *RNode, message *u8) void {
+    reader_error("rattle-error", message, "rattle", r_scan.input, n.start, n.end);
+    exit(1);
+}
+
+func r_quote(text *u8) *u8 {
+    return str_concat("'", str_concat(text, "'"));
+}
+
+// The scanner skips whitespace and comments. Keep the first line break in a
+// gap as a token. Only a block or an explicit delimiter can consume it.
+var r_break i64 = 0;
+var r_word *u8 = nil;
+
+func r_here(tag *u8) *RNode {
+    if r_break >= 0 { return r_node(tag, "\n", r_break, r_break); }
+    return r_node(tag, r_word, tok_start_offset(r_scan), tok_end_offset(r_scan));
+}
+
+func r_at(word *u8) bool { return streq(r_word, word); }
+
+func r_next() void {
+    if r_break >= 0 {
+        r_break = -1;
+    } else {
+        var i i64 = tok_end_offset(r_scan);
+        tok_next(r_scan);
+        while i < tok_start_offset(r_scan) {
+            if r_scan.input[i] == '\n' || r_scan.input[i] == '\r' {
+                r_break = i; r_word = "\n"; return;
+            }
+            i = i + 1;
+        }
+    }
+    r_word = tok_text(r_scan);
+}
+
+func r_take(word *u8) bool {
+    if !r_at(word) { return false; }
+    r_next();
+    return true;
+}
+
+func r_expect(word *u8) void {
+    if !r_take(word) {
+        r_error(r_here("token"), str_concat("expected ", r_quote(word)));
+    }
+}
+
+func r_before(word *u8) bool {
+    if r_break >= 0 && streq(tok_text(r_scan), word) { r_next(); }
+    return r_take(word);
+}
+
+func r_keyword(s *u8) bool {
+    return streq(s, "fn") || streq(s, "kind") || streq(s, "let") || streq(s, "set") ||
+        streq(s, "do") || streq(s, "end") || streq(s, "say") || streq(s, "while") ||
+        streq(s, "if") || streq(s, "then") || streq(s, "else") || streq(s, "true") ||
+        streq(s, "false") || streq(s, "match") || streq(s, "with") || streq(s, "shake") ||
+        streq(s, "catch") || streq(s, "in") || streq(s, "resume");
+}
+
+func r_name(tag *u8) *RNode {
+    var n *RNode = r_here(tag);
+    if r_break >= 0 || tok_kind(r_scan) != TOK_IDENT || r_keyword(r_word) {
+        r_error(n, "expected a name");
+    }
+    r_next();
+    return n;
+}
+
+func r_annotation() *RType {
+    if r_take("fn") {
+        var t *RType = r_type("fn");
+        r_expect("(");
+        if !r_take(")") {
+            while true {
+                vec_push(t.args, r_annotation());
+                if !r_take(",") { break; }
+            }
+            r_expect(")");
+        }
+        r_expect("->");
+        t.result = r_annotation();
+        return t;
+    }
+    var name *RNode = r_name("type");
+    vec_push(r_annotations, name);
+    return r_type(name.text);
+}
+
+// Functions and fields require annotations. Pattern variables get their
+// types from their constructor, and lambda parameters can be inferred.
+func r_params(mode *u8) *u8 {
+    var params *u8 = vec_new(2);
+    var parens bool = r_take("(");
+    if parens && r_take(")") { return params; }
+    if !parens {
+        if !streq(mode, "lambda") || r_at("->") { return params; }
+    }
+    while true {
+        var p *RNode = r_name("param");
+        if streq(mode, "typed") { r_expect(":"); p.typ = r_annotation(); }
+        else if streq(mode, "lambda") {
+            if r_take(":") { p.typ = r_annotation(); }
+            else { p.typ = r_type("?"); }
+        }
+        vec_push(params, p);
+        if !r_take(",") { break; }
+    }
+    if parens { r_expect(")"); }
+    return params;
+}
+
+func r_match_syntax() *RNode {
+    var n *RNode = r_here("match");
+    r_next();
+    r_add(n, r_expr(1));
+    r_expect("with");
+    r_take("\n");
+    r_take("|");
+    while true {
+        var arm *RNode = r_name("arm");
+        arm.params = r_params("pattern");
+        r_expect("->");
+        r_take("\n");
+        r_add(arm, r_statement());
+        r_add(n, arm);
+        if !r_before("|") { break; }
+        r_take("\n");
+    }
+    r_take("\n");
+    r_expect("end");
+    return n;
+}
+
+func r_catch_syntax() *RNode {
+    r_next();
+    var n *RNode = r_name("catch");
+    r_expect("(");
+    r_add(n, r_name("param"));
+    r_expect(")");
+    r_expect("->");
+    r_add(n, r_sequence("in"));
+    r_expect("in");
+    r_add(n, r_sequence("end"));
+    r_expect("end");
+    return n;
+}
+
+func r_string() *RNode {
+    var n *RNode = r_here("str");
+    var i i64 = 1;
+    while r_word[i] != 0 && r_word[i] != r_word[0] {
+        if r_word[i] == '\n' || r_word[i] == '\r' { break; }
+        if r_word[i] == '\\' {
+            i = i + 1;
+            var c u8 = r_word[i];
+            if c == 0 { break; }
+            if c != 'n' && c != 't' && c != 'r' && c != '\\' && c != r_word[0] {
+                r_error(n, "unknown escape in string");
+            }
+        }
+        i = i + 1;
+    }
+    if r_word[i] != r_word[0] { r_error(n, "expected a closing quote on this line"); }
+    n.text = tok_string_value(r_scan);
+    r_next();
+    return n;
+}
+
+// Compare digits before passing them to the signed 64-bit AST builder.
+// The negative endpoint has one more unit of magnitude than the positive.
+func r_integer(negative bool) *RNode {
+    var n *RNode = r_here("int");
+    while n.text[0] == '0' && n.text[1] != 0 { n.text = n.text + 1; }
+    var limit *u8 = "9223372036854775807";
+    if negative { limit = "9223372036854775808"; }
+    var size i64 = strlen(n.text);
+    var i i64 = 0;
+    if size == 19 {
+        while i < size && n.text[i] == limit[i] { i = i + 1; }
+    }
+    if size > 19 || (size == 19 && n.text[i] > limit[i]) {
+        r_error(n, "this number is outside the range of Int");
+    }
+    r_next();
+    return n;
+}
+
+func r_atom() *RNode {
+    var n *RNode = r_here("expression");
+    if r_break >= 0 { r_error(n, "expected an expression on this line"); }
+    if tok_kind(r_scan) == TOK_NUMBER { return r_integer(false); }
+    if tok_kind(r_scan) == TOK_STRING { return r_string(); }
+    if r_take("true") || r_take("false") { n.tag = "bool"; return n; }
+    if r_take("(") {
+        var inner *RNode = r_expr(1);
+        r_expect(")");
+        return inner;
+    }
+    if r_take("-") || r_take("!") {
+        n.tag = "unary";
+        if streq(n.text, "-") && r_break < 0 && tok_kind(r_scan) == TOK_NUMBER {
+            r_add(n, r_integer(true));
+        } else { r_add(n, r_expr(r_prec.levels + 1)); }
+        return n;
+    }
+    if r_take("if") {
+        n.tag = "if";
+        r_add(n, r_expr(1));
+        r_expect("then");
+        r_take("\n");
+        r_add(n, r_statement());
+        if !r_before("else") { r_error(r_here("token"), "expected 'else'"); }
+        r_take("\n");
+        r_add(n, r_statement());
+        return n;
+    }
+    if r_take("do") {
+        var block *RNode = r_sequence("end");
+        r_expect("end");
+        return block;
+    }
+    if r_at("match") { return r_match_syntax(); }
+    if r_take("\\") {
+        n.tag = "lambda";
+        n.params = r_params("lambda");
+        r_expect("->");
+        r_take("\n");
+        r_add(n, r_expr(1));
+        return n;
+    }
+    if r_at("catch") { return r_catch_syntax(); }
+    if r_take("shake") {
+        var request *RNode = r_name("shake");
+        r_expect("(");
+        r_add(request, r_expr(1));
+        r_expect(")");
+        return request;
+    }
+    if r_take("resume") {
+        n.tag = "resume";
+        r_add(n, r_expr(1));
+        return n;
+    }
+    if tok_kind(r_scan) != TOK_IDENT || r_keyword(r_word) {
+        r_error(n, "expected an expression");
+    }
+    return r_name("name");
+}
+
+func r_expr(min_level i64) *RNode {
+    var left *RNode = r_atom();
+    while r_take("(") {
+        var call *RNode = r_node("call", left.text, left.start, left.end);
+        r_add(call, left);
+        if !r_take(")") {
+            while true {
+                r_add(call, r_expr(1));
+                if !r_take(",") { break; }
+            }
+            r_expect(")");
+        }
+        left = call;
+    }
+    while true {
+        var level i64 = prec_of(r_prec, r_word);
+        if level < min_level { break; }
+        var op *RNode = r_here("binary");
+        r_next();
+        if r_break >= 0 || r_at("") {
+            r_error(r_here("token"), str_concat("expected an expression after ",
+                str_concat(r_quote(op.text), " on this line")));
+        }
+        r_add(op, left);
+        r_add(op, r_expr(level + 1));
+        left = op;
+    }
+    return left;
+}
+
+func r_statement() *RNode {
+    if r_at("set") || r_at("let") {
+        var tag *u8 = r_word;
+        r_next();
+        var name *RNode = r_name(tag);
+        r_expect("=");
+        r_add(name, r_expr(1));
+        return name;
+    }
+    var n *RNode = r_here(r_word);
+    if r_take("say") { r_add(n, r_expr(1)); return n; }
+    if r_take("while") {
+        r_add(n, r_expr(1));
+        r_expect("do");
+        r_add(n, r_sequence("end"));
+        r_expect("end");
+        return n;
+    }
+    return r_expr(1);
+}
+
+func r_declaration() *RNode {
+    if r_take("kind") {
+        var kind *RNode = r_name("kind");
+        r_expect("=");
+        r_take("\n");
+        while true {
+            var variant *RNode = r_name("variant");
+            variant.params = r_params("typed");
+            r_add(kind, variant);
+            if !r_before("|") { break; }
+            r_take("\n");
+        }
+        return kind;
+    }
+    r_expect("fn");
+    var f *RNode = r_name("fn");
+    if !r_at("(") { r_error(r_here("token"), "expected '('"); }
+    f.params = r_params("typed");
+    r_expect("->");
+    f.typ = r_annotation();
+    if r_take("=") {
+        r_add(f, r_expr(1));
+    } else {
+        r_expect("do");
+        r_add(f, r_sequence("end"));
+        r_expect("end");
+    }
+    return f;
+}
+
+func r_sequence(stop *u8) *RNode {
+    r_take("\n");
+    var block *RNode = r_here("block");
+    while !r_at(stop) && !r_at("") {
+        if streq(stop, "") && (r_at("fn") || r_at("kind")) {
+            r_add(block, r_declaration());
+        } else {
+            r_add(block, r_statement());
+        }
+        if !r_at(stop) && !r_at("") && !r_take("\n") {
+            if r_at("=") { r_error(r_here("token"), "use 'set' to change a binding"); }
+            r_error(r_here("token"), "expected a new line after this statement");
+        }
+    }
+    if !streq(stop, "") && vec_len(block.parts) == 0 && r_at(stop) {
+        r_error(r_here("token"), "expected a statement");
+    }
+    return block;
+}
+
+func r_parse(text *u8) *RNode {
+    r_annotations = vec_new(8);
+    r_prec = prec_new();
+    prec_left(r_prec, "||");
+    prec_left(r_prec, "&&");
+    prec_left(r_prec, "== !=");
+    prec_left(r_prec, "< <= > >=");
+    prec_left(r_prec, "+ -");
+    prec_left(r_prec, "* / %");
+    r_scan = tok_new_state(text);
+    r_scan.comment_line = "#";
+    r_scan.comment_cr = 1;
+    r_scan.split_minus = 1;
+    r_break = -1;
+    r_next();
+    return r_sequence("");
+}

@@ -1,0 +1,9 @@
+fn divide(a: Int, b: Int) -> Int do
+  if b == 0 then shake Error("division by zero") else a / b
+end
+say catch Error(reason) ->
+  say reason
+  0
+in
+  divide(1, 0) + 100
+end

@@ -1,0 +1,27 @@
+// Rattle's checked values each travel in a single native word.
+include "std/core.lang"
+
+func rt_say_Int(value i64) void { print_int(value); println(""); }
+func rt_say_Str(value *u8) void { println(value); }
+func rt_say_Bool(value i64) void {
+    if value { println("true"); } else { println("false"); }
+}
+
+// Lang captures by value. Sharing a cell gives every closure and the
+// original scope the same binding, even after the creating function exits.
+func rt_cell(value i64) *i64 {
+    var cell *i64 = alloc(8);
+    *cell = value;
+    return cell;
+}
+func rt_read(cell *i64) i64 { return *cell; }
+func rt_write(cell *i64, value i64) void { *cell = value; }
+
+// Each enum has a tag and one pointer to the constructor's fields. Copy the
+// two words out of the constructor's stack frame before returning.
+func rt_keep(value *u8) *u8 { return memcpy(alloc(16), value, 16); }
+func rt_field(fields *i64, index i64) i64 { return fields[index]; }
+
+// A closure whose body can suspend exposes its captured cells to the
+// direct caller. A negative slot asks which body to enter.
+func rt_capture(env closure(i64) i64, slot i64) i64 { return env(slot); }

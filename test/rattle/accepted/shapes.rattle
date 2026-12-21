@@ -1,0 +1,6 @@
+kind Shape = Circle(r: Int) | Rect(w: Int, h: Int)
+fn area(s: Shape) -> Int = match s with Circle(r) -> 3 * r * r | Rect(w, h) -> w * h end
+let s = Rect(6, 7)
+say area(s)
+set s = Circle(3)
+say area(s)

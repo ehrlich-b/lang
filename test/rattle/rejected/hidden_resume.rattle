@@ -1,0 +1,4 @@
+catch Ask(n) ->
+  let late = \x -> resume x
+  late(2)
+in shake Ask(0) end

@@ -1,0 +1,4 @@
+fn twice(f: fn(Int) -> Int, x: Int) -> Int = f(f(x))
+let double = \x -> 2 * x
+say twice(double, 10) + 2
+say (\a, b -> a * b)(6, 7)

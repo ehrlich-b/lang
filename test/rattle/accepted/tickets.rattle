@@ -1,0 +1,20 @@
+kind Ticket = Adult(n: Int) | Child(n: Int)
+fn price(t: Ticket) -> Int do
+  match t with
+    Adult(n) -> 12 * n
+  | Child(n) -> 5 * n
+  end
+end
+let discount = 3
+let total = \ticket -> price(ticket) - discount
+let visits = 0
+let bill = catch Order(t) -> do
+  set visits = visits + 1
+  resume total(t)
+end in
+  let first = shake Order(Adult(2))
+  let second = shake Order(Child(3))
+  first + second
+end
+say visits
+say bill

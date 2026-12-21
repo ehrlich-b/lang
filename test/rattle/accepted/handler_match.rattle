@@ -1,0 +1,10 @@
+kind Answer = Value(n: Int) | Skip
+let result = catch Ask(q) ->
+  match q with
+    Value(n) -> resume n
+  | Skip -> resume 0
+  end
+in
+  shake Ask(Value(42)) + 1
+end
+say result

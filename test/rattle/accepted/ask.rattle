@@ -1,0 +1,3 @@
+fn ask(question: Str) -> Int = shake Ask(question)
+let answer = catch Ask(q) -> resume 42 in ask("How many?") end
+say answer

@@ -1,0 +1,7 @@
+# A comment can contain "unclosed strings
+let greeting = "Hello #42"# no intervening space
+
+say greeting
+say "say \"hi\""
+say "a\tb\nc"
+say "🌿"

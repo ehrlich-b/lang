@@ -1,0 +1,4 @@
+let k = 4
+let ask = \x -> shake Ask(x * k)
+let indirect = \() -> ask(10) + 1
+say catch Ask(n) -> resume n + 1 in indirect() end

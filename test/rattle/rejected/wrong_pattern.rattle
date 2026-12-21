@@ -1,0 +1,2 @@
+kind Pet = Cat(age: Int)
+say match Cat(4) with Cat() -> 1 end

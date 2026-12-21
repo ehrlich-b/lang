@@ -1,0 +1,2 @@
+fn ask(n: Int) -> Int = shake Ask(n)
+say ask(42)

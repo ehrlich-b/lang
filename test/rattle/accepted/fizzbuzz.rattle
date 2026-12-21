@@ -1,0 +1,7 @@
+let n = 1
+while n <= 16 do
+  if n % 15 == 0 then say "FizzBuzz" else
+  if n % 3 == 0 then say "Fizz" else
+  if n % 5 == 0 then say "Buzz" else say n
+  set n = n + 1
+end

@@ -1,0 +1,10 @@
+fn travel(cost: Int) -> Int do
+  shake Log("checking fare")
+  cost + shake Tip(cost)
+end
+say catch Log(line) ->
+  say line
+  resume 0
+in
+  catch Tip(fare) -> resume fare / 5 in travel(35) end
+end

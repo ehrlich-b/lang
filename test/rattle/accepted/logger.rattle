@@ -1,0 +1,10 @@
+fn double(x: Int) -> Int do
+  shake Log("start")
+  let answer = x * 2
+  shake Log("done")
+  answer
+end
+say catch Log(message) -> do
+  say message
+  resume 0
+end in double(21) end

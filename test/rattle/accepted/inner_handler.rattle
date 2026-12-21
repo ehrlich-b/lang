@@ -1,0 +1,4 @@
+say catch Ask(outer) -> resume outer * 10 in
+  let inner = catch Ask(x) -> resume x + 1 in shake Ask(1) end
+  inner + shake Ask(4)
+end

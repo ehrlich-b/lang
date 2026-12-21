@@ -1,0 +1,4 @@
+catch Ask(n) ->
+  resume 1
+  resume 2
+in shake Ask(0) end

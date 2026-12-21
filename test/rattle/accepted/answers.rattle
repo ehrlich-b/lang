@@ -1,0 +1,3 @@
+fn quiz() -> Int = shake Ask("red") + shake Ask("blue")
+say catch Ask(q) -> if q == "red" then resume 3 else resume 4 in quiz() end
+say catch Ask(q) -> resume 10 in quiz() end

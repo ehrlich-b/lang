@@ -1,0 +1,9 @@
+kind Maybe = Some(n: Int) | None
+kind Pair = Two(a: Maybe, b: Maybe)
+let p = Two(None, Some(42))
+say match p with Two(x, y) ->
+  match x with
+    Some(n) -> n
+  | None -> match y with Some(n) -> n | None -> 0 end
+  end
+end

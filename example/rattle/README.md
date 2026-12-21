@@ -1,0 +1,53 @@
+# Rattle
+
+From the repository root on Linux x86-64 with Clang, Make and Python 3,
+build the compiler and run the ticket office. It prints `2` orders and a total of `33`.
+
+```sh
+make build
+LANGBE=llvm ./out/lang_next compiler rattle example/rattle/rattle.lang \
+  --runtime example/rattle/runtime.lang -o out/rattle
+./out/rattle test/rattle/accepted/tickets.rattle --emit=native -o out/tickets
+./out/tickets
+```
+
+A newline ends a statement. `let` takes its type from the value. Only `set`
+changes it. `say` prints an `Int`, `Bool` or `Str` on its own line.
+```rattle
+let n = 3  # seconds left
+while n > 0 do
+  say n
+  set n = n - 1
+end
+```
+
+Use `=` for one expression or `do … end` for a block. The last expression gives the result.
+```rattle
+fn sign(n: Int) -> Str = if n < 0 then "negative" else "nonnegative"
+say sign(-4)
+```
+
+A `kind` lists the possible shapes of a value. A `match` must cover every case.
+```rattle
+kind Shape = Circle(r: Int) | Rect(w: Int, h: Int)
+let s = Rect(6, 7)
+say match s with Circle(r) -> 3*r*r | Rect(w, h) -> w*h end
+```
+
+A closure remembers the binding. Here `add` sees the new value of `k`.
+```rattle
+let k = 2
+let add = \x -> x + k
+set k = 5
+say add(37)
+```
+
+`shake` pauses the caller. The nearest matching `catch` can finish with
+`resume` to send back an answer, or give a final result and stop the caller.
+```rattle
+fn ask(q: Str) -> Int = shake Ask(q)
+say catch Ask(q) -> resume 42 in ask("How many?") + 1 end
+```
+
+Run `./test/rattle/run.py` to check all the programs. Rattle has no imports,
+floats or garbage collector yet. Each request can resume once. For a replay, call again.

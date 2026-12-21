@@ -1,0 +1,2 @@
+fn a() -> Int = shake Ask("age")
+fn b() -> Int = shake Ask(1)

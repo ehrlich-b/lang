@@ -1,0 +1,3 @@
+kind Shape = Circle(r: Int) | Rect(w: Int, h: Int)
+let s = Circle(2)
+say match s with Circle(r) -> r end

@@ -1,0 +1,4 @@
+fn even(n: Int) -> Bool = if n == 0 then true else odd(n-1)
+fn odd(n: Int) -> Bool = if n == 0 then false else even(n-1)
+say odd(9)
+say even(11)

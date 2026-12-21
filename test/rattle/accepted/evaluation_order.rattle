@@ -1,0 +1,8 @@
+let value = 1
+let next = \ -> do
+  set value = value + 1
+  value
+end
+fn digits(x: Int, y: Int, z: Int) -> Int = 100*x + 10*y + z
+say digits(value, next(), next())
+say value + next()

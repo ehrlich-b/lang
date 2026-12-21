@@ -1,0 +1,2 @@
+kind Weather = Rain | Sun
+say match Rain with Rain -> 0 | Rain -> 1 | Sun -> 2 end

@@ -1,0 +1,4 @@
+let open = catch Allowed(user) -> resume user != "guest" in
+  shake Allowed("guest")
+end
+say open

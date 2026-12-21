@@ -1,0 +1,539 @@
+// Resolve names before generating code. Only the spelling at a declaration
+// enters a scope. Each binding has an independent name in the emitted AST.
+var r_kinds *u8 = nil;
+var r_globals *u8 = nil;
+var r_locals *u8 = nil;
+var r_lambdas *u8 = nil;
+var r_effects *u8 = nil;
+var r_scope i64 = 0;
+var r_serial i64 = 0;
+var r_printable *u8 = nil;
+var r_functions *u8 = nil;
+var r_suspends *u8 = nil;
+
+func r_decimal(i i64) *u8 {
+    var buf *u8 = alloc(24);
+    itoa(i, buf);
+    return buf;
+}
+
+func r_fresh() *u8 {
+    r_serial = r_serial + 1;
+    return str_concat("rt_", r_decimal(r_serial));
+}
+
+// A single type variable can connect distant sites, such as the argument
+// of a shake in one function and the parameter of a catch in another.
+func r_resolve(t *RType) *RType {
+    if t.link != nil { t.link = r_resolve(t.link); return t.link; }
+    return t;
+}
+
+func r_occurs(needle *RType, t *RType) bool {
+    t = r_resolve(t);
+    if t == needle { return true; }
+    if !streq(t.name, "fn") { return false; }
+    var i i64 = 0;
+    while i < vec_len(t.args) {
+        if r_occurs(needle, vec_get(t.args, i)) { return true; }
+        i = i + 1;
+    }
+    return r_occurs(needle, t.result);
+}
+
+func r_require(site *RNode, want *RType, got *RType) void {
+    want = r_resolve(want);
+    got = r_resolve(got);
+    if want == got { return; }
+    if streq(got.name, "?") || streq(want.name, "?") {
+        if streq(want.name, "?") {
+            var tmp *RType = got; got = want; want = tmp;
+        }
+        if r_occurs(got, want) { r_error(site, "a function type cannot contain itself"); }
+        got.link = want;
+        return;
+    }
+    if !streq(want.name, got.name) {
+        r_error(site, str_concat("expected ", str_concat(want.name, str_concat(", got ", got.name))));
+    }
+    if streq(want.name, "fn") {
+        if vec_len(want.args) != vec_len(got.args) {
+            r_error(site, "these functions take different numbers of arguments");
+        }
+        var i i64 = 0;
+        while i < vec_len(want.args) {
+            r_require(site, vec_get(want.args, i), vec_get(got.args, i));
+            i = i + 1;
+        }
+        r_require(site, want.result, got.result);
+    }
+}
+
+func r_scalar(t *RType) bool {
+    var name *u8 = r_resolve(t).name;
+    return streq(name, "Int") || streq(name, "Bool") || streq(name, "Str");
+}
+
+func r_unique(names *u8, n *RNode) void {
+    if map_has(names, n.text) {
+        r_error(n, str_concat("duplicate name ", r_quote(n.text)));
+    }
+    n.symbol = r_fresh();
+    map_set(names, n.text, n);
+}
+
+func r_signature(n *RNode, result *RType) *RType {
+    var t *RType = r_type("fn");
+    t.result = result;
+    var names *u8 = map_new();
+    var i i64 = 0;
+    while i < vec_len(n.params) {
+        var p *RNode = vec_get(n.params, i);
+        if map_has(names, p.text) { r_error(p, str_concat("duplicate name ", r_quote(p.text))); }
+        map_set(names, p.text, 1);
+        if r_is(n, "variant") { p.symbol = r_fresh(); }
+        vec_push(t.args, p.typ);
+        i = i + 1;
+    }
+    return t;
+}
+
+func r_declare(n *RNode) void {
+    if r_is(n, "fn") {
+        r_unique(r_globals, n);
+        n.typ = r_signature(n, n.typ);
+        vec_push(r_functions, n);
+    }
+    if r_is(n, "kind") {
+        n.typ = r_type(n.text);
+        if r_scalar(n.typ) || streq(n.text, "Unit") {
+            r_error(n, "expected a new type name");
+        }
+        r_unique(r_kinds, n);
+        var i i64 = 0;
+        while i < vec_len(n.parts) {
+            var v *RNode = r_part(n, i);
+            r_unique(r_globals, v);
+            v.ref = n;
+            v.typ = r_signature(v, n.typ);
+            i = i + 1;
+        }
+    }
+}
+
+func r_open() i64 {
+    var old i64 = r_scope;
+    r_scope = vec_len(r_locals);
+    return old;
+}
+
+func r_close(old i64) void {
+    while vec_len(r_locals) > r_scope { vec_pop(r_locals); }
+    r_scope = old;
+}
+
+func r_bind(n *RNode) void {
+    var i i64 = r_scope;
+    while i < vec_len(r_locals) {
+        var other *RNode = vec_get(r_locals, i);
+        if streq(n.text, other.text) {
+            r_error(n, str_concat("duplicate name ", r_quote(n.text)));
+        }
+        i = i + 1;
+    }
+    n.symbol = r_fresh();
+    n.depth = vec_len(r_lambdas);
+    vec_push(r_locals, n);
+}
+
+func r_bind_params(n *RNode) void {
+    var i i64 = 0;
+    while i < vec_len(n.params) {
+        r_bind(vec_get(n.params, i));
+        i = i + 1;
+    }
+}
+
+func r_capture(lam *RNode, binding *RNode) void {
+    var i i64 = 0;
+    while i < vec_len(lam.captures) {
+        if vec_get(lam.captures, i) == binding { return; }
+        i = i + 1;
+    }
+    vec_push(lam.captures, binding);
+    binding.shared = 1;
+}
+
+func r_lookup(n *RNode) *RNode {
+    var i i64 = vec_len(r_locals);
+    while i > 0 {
+        i = i - 1;
+        var b *RNode = vec_get(r_locals, i);
+        if streq(n.text, b.text) {
+            // Pass a grandparent's binding through every intervening lambda.
+            var j i64 = b.depth;
+            while j < vec_len(r_lambdas) {
+                r_capture(vec_get(r_lambdas, j), b);
+                j = j + 1;
+            }
+            return b;
+        }
+    }
+    if r_is(n, "set") { r_error(n, str_concat("cannot set unbound name ", r_quote(n.text))); }
+    if !map_has(r_globals, n.text) { r_error(n, str_concat("unknown name ", r_quote(n.text))); }
+    return map_get(r_globals, n.text);
+}
+
+func r_arity(n *RNode, expected i64, actual i64) void {
+    if actual == expected { return; }
+    var msg *StringBuilder = sb_new();
+    sb_str(msg, n.text);
+    sb_str(msg, " expects ");
+    sb_int(msg, expected);
+    sb_str(msg, " argument");
+    if expected != 1 { sb_str(msg, "s"); }
+    sb_str(msg, ", got ");
+    sb_int(msg, actual);
+    r_error(n, sb_finish(msg));
+}
+
+func r_call_type(n *RNode) *RType {
+    var callee *RNode = r_part(n, 0);
+    var t *RType = nil;
+    if r_is(callee, "name") {
+        callee.ref = r_lookup(callee);
+        callee.typ = callee.ref.typ;
+        t = callee.typ;
+        if r_is(callee.ref, "fn") || r_is(callee.ref, "variant") { n.ref = callee.ref; }
+    } else { t = r_check(callee, nil); }
+    t = r_resolve(t);
+    var count i64 = vec_len(n.parts) - 1;
+    if streq(t.name, "?") {
+        var inferred *RType = r_type("fn");
+        inferred.result = r_type("?");
+        while vec_len(inferred.args) < count { vec_push(inferred.args, r_type("?")); }
+        r_require(n, inferred, t);
+        t = inferred;
+    }
+    if !streq(t.name, "fn") { r_error(callee, "expected a function to call"); }
+    r_arity(n, vec_len(t.args), count);
+    var i i64 = 0;
+    while i < count {
+        var arg *RNode = r_part(n, i + 1);
+        r_require(arg, vec_get(t.args, i), r_check(arg, nil));
+        i = i + 1;
+    }
+    return t.result;
+}
+
+func r_match_type(n *RNode, tail *RNode) *RType {
+    var subject *RNode = r_part(n, 0);
+    var value *RType = r_resolve(r_check(subject, nil));
+    if !streq(value.name, "?") && !map_has(r_kinds, value.name) {
+        r_error(subject, "expected a value declared with 'kind'");
+    }
+    var result *RType = r_type("?");
+    var seen *u8 = map_new();
+    var i i64 = 1;
+    while i < vec_len(n.parts) {
+        var arm *RNode = r_part(n, i);
+        var v *RNode = map_get(r_globals, arm.text);
+        if v == nil || !r_is(v, "variant") {
+            r_error(arm, str_concat("unknown case ", r_quote(arm.text)));
+        }
+        r_require(arm, value, v.typ.result);
+        if map_has(seen, arm.text) { r_error(arm, str_concat("duplicate case ", arm.text)); }
+        map_set(seen, arm.text, 1);
+        arm.ref = v;
+        r_arity(arm, vec_len(v.params), vec_len(arm.params));
+        var old i64 = r_open();
+        var j i64 = 0;
+        while j < vec_len(arm.params) {
+            var param *RNode = vec_get(arm.params, j);
+            param.typ = vec_get(v.typ.args, j);
+            r_bind(param);
+            j = j + 1;
+        }
+        var body *RNode = r_part(arm, 0);
+        // Only the selected arm runs. Its last action is the last action
+        // of the match, including when the match finishes a handler.
+        r_require(body, result, r_check(body, tail));
+        r_close(old);
+        i = i + 1;
+    }
+    var kind *RNode = map_get(r_kinds, r_resolve(value).name);
+    i = 0;
+    while i < vec_len(kind.parts) {
+        var variant *RNode = r_part(kind, i);
+        if !map_has(seen, variant.text) {
+            r_error(n, str_concat("match is missing case ", variant.text));
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+func r_effect_type(n *RNode) *RType {
+    var t *RType = map_get(r_effects, n.text);
+    if t == nil {
+        t = r_type("fn");
+        vec_push(t.args, r_type("?"));
+        t.result = r_type("?");
+        map_set(r_effects, n.text, t);
+    }
+    if r_is(n, "catch") { n.symbol = r_fresh(); }
+    return t;
+}
+
+func r_operator(n *RNode) *RType {
+    var a *RNode = r_part(n, 0);
+    var left *RType = r_check(a, nil);
+    var op *u8 = n.text;
+    if r_is(n, "unary") {
+        if streq(op, "!") { r_require(a, r_type("Bool"), left); }
+        else { r_require(a, r_type("Int"), left); }
+        return left;
+    }
+    var b *RNode = r_part(n, 1);
+    var right *RType = r_check(b, nil);
+    if streq(op, "==") || streq(op, "!=") {
+        r_require(b, left, right);
+        vec_push(r_printable, n);
+        return r_type("Bool");
+    }
+    var operand *RType = r_type("Int");
+    if streq(op, "&&") || streq(op, "||") { operand = r_type("Bool"); }
+    r_require(a, operand, left);
+    r_require(b, operand, right);
+    if op[0] == '<' || op[0] == '>' { return r_type("Bool"); }
+    return operand;
+}
+
+// A non-nil tail is the catch whose continuation can be consumed here.
+// Arguments, conditions, loops and nested lambdas always start with nil.
+func r_infer(n *RNode, tail *RNode) *RType {
+    if r_is(n, "int") { return r_type("Int"); }
+    if r_is(n, "str") { return r_type("Str"); }
+    if r_is(n, "bool") { return r_type("Bool"); }
+    if r_is(n, "name") {
+        n.ref = r_lookup(n);
+        if r_is(n.ref, "variant") && vec_len(n.ref.params) == 0 { return n.ref.typ.result; }
+        if r_is(n.ref, "fn") || r_is(n.ref, "variant") {
+            r_error(n, str_concat("expected arguments for ", n.text));
+        }
+        return n.ref.typ;
+    }
+    if r_is(n, "call") { return r_call_type(n); }
+    if r_is(n, "unary") || r_is(n, "binary") { return r_operator(n); }
+    if r_is(n, "block") {
+        var old i64 = r_open();
+        var result *RType = r_type("Unit");
+        var i i64 = 0;
+        while i < vec_len(n.parts) {
+            var stmt *RNode = r_part(n, i);
+            var last *RNode = nil;
+            if i == vec_len(n.parts) - 1 { last = tail; }
+            if !r_is(stmt, "kind") && !r_is(stmt, "fn") { result = r_check(stmt, last); }
+            i = i + 1;
+        }
+        r_close(old);
+        return result;
+    }
+    if r_is(n, "match") { return r_match_type(n, tail); }
+    var a *RNode = r_part(n, 0);
+    if r_is(n, "lambda") {
+        var old i64 = r_open();
+        n.symbol = r_fresh();
+        vec_push(r_functions, n);
+        n.captures = vec_new(2);
+        vec_push(r_lambdas, n);
+        r_bind_params(n);
+        var body *RType = r_check(a, nil);
+        vec_pop(r_lambdas);
+        r_close(old);
+        return r_signature(n, body);
+    }
+    if r_is(n, "if") {
+        r_require(a, r_type("Bool"), r_check(a, nil));
+        var old i64 = r_open();
+        var yes *RType = r_check(r_part(n, 1), tail);
+        r_close(old);
+        old = r_open();
+        var other *RNode = r_part(n, 2);
+        r_require(other, yes, r_check(other, tail));
+        r_close(old);
+        return yes;
+    }
+    if r_is(n, "while") {
+        r_require(a, r_type("Bool"), r_check(a, nil));
+        r_check(r_part(n, 1), nil);
+        return r_type("Unit");
+    }
+    if r_is(n, "let") {
+        n.typ = r_check(a, nil);
+        r_bind(n);
+        return r_type("Unit");
+    }
+    if r_is(n, "set") {
+        n.ref = r_lookup(n);
+        r_require(a, n.ref.typ, r_check(a, nil));
+        return r_type("Unit");
+    }
+    if r_is(n, "say") {
+        r_check(a, nil);
+        vec_push(r_printable, n);
+        return r_type("Unit");
+    }
+    if r_is(n, "shake") {
+        var t *RType = r_effect_type(n);
+        r_require(a, vec_get(t.args, 0), r_check(a, nil));
+        return t.result;
+    }
+    if r_is(n, "catch") {
+        var t *RType = r_effect_type(n);
+        n.typ = r_check(r_part(n, 2), nil);
+        var old i64 = r_open();
+        a.typ = vec_get(t.args, 0);
+        r_bind(a);
+        var clause *RNode = r_part(n, 1);
+        r_require(clause, n.typ, r_check(clause, n));
+        r_close(old);
+        return n.typ;
+    }
+    if r_is(n, "resume") {
+        if tail == nil { r_error(n, "'resume' must finish a catch handler"); }
+        var t *RType = map_get(r_effects, tail.text);
+        r_require(a, t.result, r_check(a, nil));
+        n.ref = tail;
+        return tail.typ;
+    }
+    r_error(n, "expected a Rattle expression");
+    return nil;
+}
+
+func r_check(n *RNode, tail *RNode) *RType {
+    var t *RType = r_infer(n, tail);
+    // Keep the bound value's type on a let, even though the statement
+    // itself does not produce a value.
+    if !r_is(n, "let") { n.typ = t; }
+    return t;
+}
+
+// Indirect calls cannot suspend in Lang. Group closures by arity, since a
+// call through a parameter can select any closure with that many arguments.
+// If one member can shake, its whole group needs a direct call path.
+func r_apply_name(count i64) *u8 { return str_concat("rt_apply_", r_decimal(count)); }
+
+func r_may_suspend(n *RNode) bool {
+    if r_is(n, "lambda") { return false; }  // Creating it never runs its body.
+    if r_is(n, "shake") || r_is(n, "catch") { return true; }
+    if r_is(n, "call") {
+        if n.ref == nil {
+            if map_has(r_suspends, r_apply_name(vec_len(n.parts) - 1)) { return true; }
+        } else if map_has(r_suspends, n.ref.symbol) { return true; }
+    }
+    var i i64 = 0;
+    while i < vec_len(n.parts) {
+        if r_may_suspend(r_part(n, i)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func r_mark_suspensions() void {
+    r_suspends = map_new();
+    if map_size(r_effects) == 0 { return; }
+    var previous i64 = -1;
+    while previous != map_size(r_suspends) {
+        previous = map_size(r_suspends);
+        var i i64 = 0;
+        while i < vec_len(r_functions) {
+            var f *RNode = vec_get(r_functions, i);
+            var key *u8 = f.symbol;
+            if r_is(f, "lambda") { key = r_apply_name(vec_len(f.params)); }
+            if !map_has(r_suspends, key) && r_may_suspend(r_part(f, 0)) {
+                map_set(r_suspends, key, 1);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+// Follow direct calls from the script once per effect. A catch protects
+// its body, while its handler can still ask the caller for the same effect.
+// A closure's caller is dynamic, so do not assume it runs where it is made.
+func r_check_requests(n *RNode, name *u8, visited *u8) void {
+    if r_is(n, "fn") || r_is(n, "lambda") { return; }
+    if r_is(n, "catch") && streq(n.text, name) {
+        r_check_requests(r_part(n, 1), name, visited);
+        return;
+    }
+    if r_is(n, "shake") && streq(n.text, name) {
+        r_error(n, str_concat("expected a catch for ", name));
+    }
+    if r_is(n, "call") && n.ref != nil && r_is(n.ref, "fn") && !map_has(visited, n.ref.symbol) {
+        map_set(visited, n.ref.symbol, 1);
+        r_check_requests(r_part(n.ref, 0), name, visited);
+    }
+    var i i64 = 0;
+    while i < vec_len(n.parts) {
+        r_check_requests(r_part(n, i), name, visited);
+        i = i + 1;
+    }
+}
+
+func r_check_program(program *RNode) void {
+    r_serial = 0;
+    r_scope = 0;
+    r_kinds = map_new();
+    r_globals = map_new();
+    r_effects = map_new();
+    r_locals = vec_new(8);
+    r_lambdas = vec_new(4);
+    r_printable = vec_new(8);
+    r_functions = vec_new(8);
+    var i i64 = 0;
+    while i < vec_len(program.parts) {
+        r_declare(r_part(program, i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(r_annotations) {
+        var name *RNode = vec_get(r_annotations, i);
+        if !r_scalar(r_type(name.text)) && !streq(name.text, "Unit") && !map_has(r_kinds, name.text) {
+            r_error(name, str_concat("unknown type ", r_quote(name.text)));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(program.parts) {
+        var f *RNode = r_part(program, i);
+        if r_is(f, "fn") {
+            var old i64 = r_open();
+            r_bind_params(f);
+            var body *RNode = r_part(f, 0);
+            r_require(body, f.typ.result, r_check(body, nil));
+            r_close(old);
+        }
+        i = i + 1;
+    }
+    r_check(program, nil);
+    r_mark_suspensions();
+    var effects *u8 = map_keys(r_effects);
+    i = 0;
+    while i < vec_len(effects) {
+        r_check_requests(program, vec_get(effects, i), map_new());
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(r_printable) {
+        var n *RNode = vec_get(r_printable, i);
+        var t *RType = r_resolve(r_part(n, 0).typ);
+        if streq(t.name, "?") { t.link = r_type("Int"); }
+        if !r_scalar(t) {
+            if r_is(n, "say") { r_error(n, "'say' expects Int, Bool or Str"); }
+            r_error(n, "equality expects Int, Bool or Str");
+        }
+        i = i + 1;
+    }
+}

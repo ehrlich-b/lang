@@ -1,0 +1,14 @@
+fn ask(x: Int) -> Int = shake Ask(x)
+fn run(f: fn(Int) -> Int) -> Int = f(7)
+let base = 10
+let calls = 0
+let price = \x -> do
+  set calls = calls + 1
+  ask(x + base) + calls
+end
+let pure = \x -> x + base
+say catch Ask(q) -> resume q * 2 in run(price) end
+set base = 13
+say catch Ask(q) -> resume q * 2 in run(price) end
+say run(pure)
+say calls

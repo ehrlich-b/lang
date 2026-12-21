@@ -1,0 +1,18 @@
+fn squares(count: Int) -> Int do
+  let i = 1
+  while i <= count do
+    shake Yield(i * i)
+    set i = i + 1
+  end
+  count
+end
+let sum = 0
+let produced = catch Yield(square) ->
+  say square
+  set sum = sum + square
+  resume 0
+in
+  squares(4)
+end
+say produced
+say sum

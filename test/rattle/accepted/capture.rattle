@@ -1,0 +1,5 @@
+let k = 7
+let add = \x -> x + k
+say add(35)
+set k = 8
+say add(35)

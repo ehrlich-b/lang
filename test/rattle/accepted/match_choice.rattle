@@ -1,0 +1,11 @@
+kind Choice = Accept(value: Int) | Refuse
+fn run(c: Choice) -> Int do
+  catch Lookup(key) ->
+    match c with
+      Refuse -> -1
+    | Accept(value) -> resume value + key
+    end
+  in shake Lookup(2) + 1 end
+end
+say run(Refuse)
+say run(Accept(40))

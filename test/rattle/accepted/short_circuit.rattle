@@ -1,0 +1,10 @@
+let calls = 0
+let test = \x -> do
+  set calls = calls + 1
+  x
+end
+say false && test(true)
+say true || test(false)
+say calls
+say false || test(true)
+say calls

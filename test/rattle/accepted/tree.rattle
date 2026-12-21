@@ -1,0 +1,9 @@
+kind Tree = Leaf(n: Int)
+          | Pair(left: Tree, right: Tree)
+fn sum(t: Tree) -> Int do
+  match t with
+    Leaf(n) -> n
+  | Pair(x, y) -> sum(x) + sum(y)
+  end
+end
+say sum(Pair(Leaf(10), Pair(Leaf(30), Leaf(2))))

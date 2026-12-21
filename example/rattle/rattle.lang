@@ -1,0 +1,13 @@
+// A Rattle file is a script with file-wide function and kind declarations.
+include "std/ast.lang"
+include "std/tok.lang"
+include "std/prec.lang"
+include "example/rattle/syntax.lang"
+include "example/rattle/check.lang"
+include "example/rattle/lower.lang"
+
+reader rattle(text *u8) *u8 {
+    var program *RNode = r_parse(text);
+    r_check_program(program);
+    return r_lower(program);
+}

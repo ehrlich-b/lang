@@ -1,0 +1,10 @@
+let n = 0
+let up = \() -> do
+  set n = n + 1
+  n
+end
+let read = \ -> n
+say up()
+say up()
+say read()
+say n

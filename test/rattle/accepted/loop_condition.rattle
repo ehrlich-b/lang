@@ -1,0 +1,8 @@
+let n = 3
+let more = \() -> do
+  set n = n - 1
+  n >= 0
+end
+while more() do
+  say n
+end

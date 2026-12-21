@@ -1,0 +1,5 @@
+fn pick(x: Str, y: Str, first: Bool) -> Str = if first then x else y
+let word = pick("right", "wrong", true)
+say word
+say word == "right"
+say word != "right"

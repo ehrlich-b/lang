@@ -1,0 +1,13 @@
+fn counter(start: Int) -> fn(Int) -> Int do
+  let n = start
+  \step -> do
+    set n = n + step
+    n
+  end
+end
+let count = counter(0)
+let other = counter(100)
+say count(1)
+say count(2)
+say other(5)
+say count(-2)

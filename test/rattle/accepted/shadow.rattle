@@ -1,0 +1,8 @@
+let x = 2
+let y = do
+  let x = x + 5
+  set x = x * 6
+  x
+end
+say x
+say y

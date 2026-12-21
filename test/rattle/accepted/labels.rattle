@@ -1,0 +1,10 @@
+kind Label = Plain | Named(title: Str, visible: Bool)
+fn describe(x: Label) -> Str do
+  match x with
+    Named(t, show) -> if show then t else "hidden"
+  | Plain -> "plain"
+  end
+end
+say describe(Named("top", true))
+say describe(Named("draft", false))
+say describe(Plain())
