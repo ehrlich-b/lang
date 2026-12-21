@@ -1,0 +1,361 @@
+// A block is checked in three environments. Type formers see only the
+// previous environment. Constructors see the type formers as axioms.
+// Recursors are reconstructed before any rule can participate in conversion.
+struct Family {
+    decl *Decl; prefix i64; indices i64; major i64; motive i64;
+    recursor *Decl; first *Case; last *Case;
+}
+struct Case {
+    ctor *Decl; fields i64; result i64; calls *Call; minor i64; next *Case;
+}
+struct Call {
+    target *Family; field i64; binders i64; indices i64; next *Call;
+}
+struct Block {
+    types **Decl; ctors **Decl; recs **Decl; families **Family;
+    count i64; capacity i64; original i64; nctors i64;
+    names i64; params i64; us i64; level i64; elim i64; recUs i64;
+    recursive i64; impred i64; large i64; common i64; minors i64;
+}
+func readNames(p *Json) i64 {
+    var ns i64 = 0;
+    while p != nil { ns = nameCons(nameId(number(p)),ns); p = p.next; }
+    return reverseNames(ns);
+}
+func readRules(p *Json) *Rule {
+    var first *Rule = nil;
+    var last *Rule = nil;
+    while p != nil {
+        var r *Rule = reserve(32);
+        r.ctor = nameField(p,"ctor"); r.fields = num(p,"nfields"); r.rhs = termField(p,"rhs");
+        if last == nil { first = r; } else { last.next = r; }
+        last = r; p = p.next;
+    }
+    return first;
+}
+func loadBlock(g *Block, v *Json) void {
+    g.original = sizeOfArray(v,"types");
+    g.nctors = sizeOfArray(v,"ctors");
+    g.capacity = sizeOfArray(v,"recs");
+    if !g.original || g.capacity < g.original { fail("recursor count"); }
+    g.types = reserve(8 * g.original);
+    g.ctors = reserve(8 * g.nctors + 8);
+    g.recs = reserve(8 * g.capacity);
+    g.families = reserve(8 * g.capacity);
+    var it *Json = items(v,"types");
+    var i i64 = 0;
+    while it != nil {
+        var t *Decl = declaration(it,IND);
+        g.types[i] = t;
+        t.ctors = readNames(items(it,"ctors"));
+        t.family = readNames(items(it,"all"));
+        t.k = flag(it,"isK");
+        t.rec = flag(it,"isRec");
+        t.eta = flag(it,"hasEta");
+        t.projections = flag(it,"hasProjections");
+        t.large = flag(it,"hasLargeElim");
+        t.impred = flag(it,"isImpredicative");
+        if !i {
+            g.us = t.params; g.impred = t.impred; g.large = t.large;
+        }
+        if t.params != g.us || t.impred != g.impred || t.large != g.large { fail("mutual universes"); }
+        if num(it,"numNested") != g.capacity - g.original { fail("nested count"); }
+        g.names = nameCons(t.name,g.names);
+        it = it.next; i += 1;
+    }
+    g.names = reverseNames(g.names);
+    var ct *Json = items(v,"ctors");
+    var j i64 = 0;
+    i = 0;
+    while i < g.original {
+        var d *Decl = g.types[i];
+        if d.family != g.names { fail("mutual family"); }
+        var ns i64 = d.ctors;
+        var idx i64 = 0;
+        while ns {
+            if ct == nil { fail("constructor count"); }
+            var intro *Decl = declaration(ct,CTOR);
+            if intro.name != a[ns] || nameField(ct,"induct") != d.name { fail("constructor parent"); }
+            if num(ct,"cidx") != idx { fail("constructor index"); }
+            if intro.params != g.us || intro.np != d.np { fail("constructor parameters"); }
+            intro.parent = d.name; intro.fields = num(ct,"numFields");
+            g.ctors[j] = intro;
+            ns = b[ns]; ct = ct.next; idx += 1; j += 1;
+        }
+        i += 1;
+    }
+    if ct != nil { fail("constructor count"); }
+    var rr *Json = items(v,"recs");
+    i = 0;
+    while rr != nil {
+        var rec *Decl = declaration(rr,REC);
+        if readNames(items(rr,"all")) != g.names { fail("recursor family"); }
+        if num(rr,"numMotives") != g.capacity { fail("recursor motive count"); }
+        rec.major = rec.np + g.capacity + num(rr,"numMinors") + rec.ni;
+        rec.k = flag(rr,"k"); rec.rules = readRules(items(rr,"rules"));
+        g.recs[i] = rec;
+        rr = rr.next; i += 1;
+    }
+}
+func getRec(g *Block, n i64) *Decl {
+    var i i64 = 0;
+    while i < g.capacity {
+        var d *Decl = g.recs[i];
+        if d.name == n { return d; }
+        i += 1;
+    }
+    fail("recursor name"); return nil;
+}
+func addFamily(g *Block, d *Decl, prefix i64, ty i64) void {
+    var i i64 = g.count;
+    if i == g.capacity { fail("nested occurrence"); }
+    var f *Family = reserve(64);
+    g.families[i] = f; g.count += 1;
+    f.decl = d; f.prefix = prefix;
+    var name *u8 = path(paths[d.name],"rec");
+    if i >= g.original {
+        var first *Decl = g.types[0];
+        name = path(paths[first.name],str_concat("rec_",decimal(i - g.original + 1)));
+    }
+    var rec *Decl = getRec(g,named(name));
+    f.recursor = rec; rec.parent = d.name;
+    ty = whnf(ty);
+    while tag[ty] == PI {
+        var x i64 = fieldLocal(a[ty]);
+        f.indices = cons(x,f.indices); ty = whnf(inst(b[ty],x));
+    }
+    if tag[ty] != SORT { fail("inductive result sort"); }
+    if i == 0 { g.level = a[ty]; }
+    else if !levelEq(a[ty],g.level) { fail("mutual result universe"); }
+    if length(f.indices) != d.ni { fail("inductive index count"); }
+    f.indices = reverse(f.indices);
+    f.major = fresh(applyAll(prefix,f.indices));
+}
+func useParams(ty i64, ps i64) i64 {
+    while ps {
+        ty = whnf(ty);
+        if tag[ty] != PI || !equal(a[ty],a[a[ps]]) { fail("inductive parameter type"); }
+        ty = inst(b[ty],a[ps]); ps = b[ps];
+    }
+    return ty;
+}
+func formers(g *Block) void {
+    var i i64 = 0;
+    while i < g.original {
+        var d *Decl = g.types[i];
+        focus(d);
+        closed(d.ty,g.us); sortOf(d.ty,1);
+        var ty i64 = d.ty;
+        if !i {
+            var n i64 = d.np;
+            while n {
+                ty = requirePi(ty);
+                var p i64 = fieldLocal(a[ty]);
+                g.params = cons(p,g.params); ty = inst(b[ty],p); n -= 1;
+            }
+            g.params = reverse(g.params);
+        } else {
+            if length(g.params) != d.np { fail("mutual parameter count"); }
+            ty = useParams(ty,g.params);
+        }
+        addFamily(g,d,applyAll(constant(d.name,g.us),g.params),ty);
+        i += 1;
+    }
+    if g.impred && !levelEq(g.level,0) { fail("impredicative universe"); }
+    i = 0;
+    while i < g.original {
+        var former *Decl = g.types[i];
+        former.kind = AXIOM;
+        install(former); i += 1;
+    }
+}
+
+// Check the syntactic occurrences too. Beta or zeta could otherwise erase
+// a non-uniform parameter before positivity sees it.
+func uniform(g *Block, x i64, depth i64) void {
+    if lookup(11,x,depth,0) { return; }
+    var k i64 = tag[x];
+    if (k == APP || k == CONST) && has(g.names,headName(x)) {
+        var xs i64 = args(x);
+        var n i64 = length(g.params);
+        if length(xs) <= n {
+            if length(xs) != n || depth < n || b[head(x)] != g.us { fail("nonuniform inductive parameters"); }
+            while xs {
+                if a[xs] != bv(depth - 1) { fail("nonuniform inductive parameters"); }
+                xs = b[xs]; depth -= 1;
+            }
+            return;
+        }
+    }
+    if k == PROJ { uniform(g,c[x],depth); }
+    if k >= APP && k <= LET {
+        uniform(g,a[x],depth); uniform(g,b[x],depth + (k == LAM || k == PI));
+        if k == LET { uniform(g,c[x],depth + 1); }
+    }
+    remember(11,x,depth,0,1);
+}
+func occurs(g *Block, x i64) i64 {
+    var k i64 = tag[x];
+    if k == CONST { return has(g.names,a[x]); }
+    if k == PROJ { return occurs(g,c[x]); }
+    if k < APP || k > LET { return 0; }
+    var hit i64 = lookup(12,x,0,0);
+    if hit { return hit - 1; }
+    var r i64 = occurs(g,a[x]) || occurs(g,b[x]) || (k == LET && occurs(g,c[x]));
+    remember(12,x,0,0,r + 1);
+    return r;
+}
+func noRecursiveIndex(g *Block, xs i64) void {
+    while xs {
+        if occurs(g,a[xs]) { fail("recursive index"); }
+        xs = b[xs];
+    }
+}
+
+// Specialize previously checked containers at their fixed parameters.
+// This grows the queue of families, e.g. Syntax -> Array Syntax -> List Syntax.
+// A negative occurrence hidden inside a container is exposed when its own
+// constructors go through the very same field check.
+func specialize(g *Block, prefix i64) *Family {
+    var i i64 = 0;
+    while i < g.count {
+        var f *Family = g.families[i];
+        if f.prefix == prefix { return f; }
+        i += 1;
+    }
+    if has(g.names,headName(prefix)) { fail("nonuniform inductive parameters"); }
+    var d *Decl = get(headName(prefix));
+    if d.kind != IND || (d.impred && !g.impred) || (!d.large && g.large) || d.k {
+        fail("nested inductive constraints");
+    }
+    var last i64 = 0;
+    if g.params { last = a[reverse(g.params)]; }
+    if newest[prefix] > last { fail("nested local dependency"); }
+    var ns i64 = d.family;
+    var result *Family = nil;
+    while ns {
+        var old *Decl = get(a[ns]);
+        var us i64 = b[head(prefix)];
+        var ps i64 = args(prefix);
+        var pre i64 = applyAll(constant(old.name,us),ps);
+        addFamily(g,old,pre,stepType(subst(old.ty,old.params,us),ps));
+        if pre == prefix { result = g.families[g.count - 1]; }
+        ns = b[ns];
+    }
+    if result == nil { fail("nested family"); }
+    return result;
+}
+func positiveField(g *Block, x i64) *Call {
+    var ty i64 = a[x];
+    if !occurs(g,ty) { return nil; }
+    g.recursive = 1;
+    var binders i64 = 0;
+    ty = whnf(ty);
+    while tag[ty] == PI {
+        if occurs(g,a[ty]) { fail("strict positivity"); }
+        var arg i64 = fieldLocal(a[ty]);
+        binders = cons(arg,binders);
+        ty = whnf(inst(b[ty],arg));
+    }
+    if !occurs(g,ty) { return nil; }
+    var n i64 = headName(ty);
+    var d *Decl = env[n];
+    if d == nil || (d.kind != IND && !has(g.names,n)) { fail("strict positivity"); }
+    var xs i64 = args(ty);
+    if length(xs) != d.np + d.ni { fail("recursive arity"); }
+    var call *Call = reserve(40);
+    call.indices = skip(xs,d.np);
+    noRecursiveIndex(g,call.indices);
+    call.target = specialize(g,applyAll(head(ty),take(xs,d.np)));
+    call.field = x; call.binders = reverse(binders);
+    return call;
+}
+func checkIntro(g *Block, f *Family, ctor *Decl, nested i64) void {
+    focus(ctor);
+    var ty i64 = ctor.ty;
+    if nested {
+        ty = stepType(subst(ty,ctor.params,b[head(f.prefix)]),args(f.prefix));
+    } else {
+        closed(ty,g.us); uniform(g,ty,0);
+        sortOf(ty,1);
+        ty = useParams(ty,g.params);
+    }
+    var cd *Case = reserve(48);
+    cd.ctor = ctor;
+    if f.first == nil { f.first = cd; } else { f.last.next = cd; }
+    f.last = cd;
+    var last *Call = nil;
+    while tag[ty] == PI {
+        var x i64 = fieldLocal(a[ty]);
+        var call *Call = positiveField(g,x);
+        if call != nil {
+            if last == nil { cd.calls = call; } else { last.next = call; }
+            last = call;
+        }
+        if !g.impred && !leq(sortOf(a[ty],0),g.level) { fail("constructor field universe"); }
+        cd.fields = cons(x,cd.fields);
+        ty = inst(b[ty],x);
+    }
+    if length(cd.fields) != ctor.fields { fail("constructor field count"); }
+    cd.fields = reverse(cd.fields);
+    var d *Decl = f.decl;
+    var xs i64 = args(ty);
+    if length(xs) != d.np + d.ni || applyAll(head(ty),take(xs,d.np)) != f.prefix {
+        fail("constructor result");
+    }
+    cd.result = skip(xs,d.np);
+    noRecursiveIndex(g,cd.result);
+}
+func constructors(g *Block) void {
+    var i i64 = 0;
+    var j i64 = 0;
+    while i < g.count {
+        var f *Family = g.families[i];
+        var ind *Decl = f.decl;
+        var ns i64 = ind.ctors;
+        while ns {
+            var intro *Decl = nil;
+            if i < g.original { intro = g.ctors[j]; j += 1; }
+            else { intro = get(a[ns]); }
+            checkIntro(g,f,intro,i >= g.original);
+            ns = b[ns];
+        }
+        i += 1;
+    }
+    if g.count != g.capacity { fail("nested count"); }
+    i = 0;
+    while i < g.original {
+        var d *Decl = g.types[i];
+        focus(d);
+        if g.recursive != d.rec { fail("recursion flag"); }
+        if d.projections && (length(d.ctors) != 1 || d.ni || g.impred) { fail("projection eligibility"); }
+        if d.eta && (!d.projections || d.rec) { fail("structure eta eligibility"); }
+        if d.k && (g.count != 1 || !levelEq(g.level,0) || g.nctors != 1 || g.recursive) {
+            fail("K eligibility");
+        }
+        if d.k {
+            var ctor *Decl = g.ctors[0];
+            if ctor.fields { fail("K constructor fields"); }
+        }
+        if g.large && (g.impred || (!positive(g.level) &&
+            (g.count != 1 || (d.ctors && !d.eta && !d.k)))) { fail("large elimination"); }
+        d.kind = IND;
+        i += 1;
+    }
+    i = 0;
+    while i < g.nctors { install(g.ctors[i]); i += 1; }
+    stamp += 1;
+}
+
+func fieldLocal(ty i64) i64 {
+    // These wrappers are erased from the binders of generated declarations.
+    while tag[ty] == APP {
+        var name *u8 = paths[headName(ty)];
+        if !streq(name,"outParam") && !streq(name,"semiOutParam") &&
+           !streq(name,"optParam") && !streq(name,"autoParam") { break; }
+        var raw i64 = a[args(ty)];
+        if !equal(ty,raw) { fail("type annotation"); }
+        ty = raw;
+    }
+    return fresh(ty);
+}

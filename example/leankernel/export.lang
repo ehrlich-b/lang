@@ -1,0 +1,218 @@
+// Names are interned paths. Escape separators and tag numeric components
+// so the string "Nat.add", Nat.add and a numeric suffix never alias.
+var paths **u8;
+var names *u8;
+var nameCount i64 = 1;
+var levels *i64;
+var levelCount i64 = 1;
+var exprs *i64;
+var exprCount i64 = 0;
+var checked i64;
+var records i64;
+
+func path(prefix *u8, part *u8) *u8 {
+    if !*prefix { return part; }
+    return str_concat(prefix,str_concat(".",part));
+}
+func decimal(n i64) *u8 {
+    var s *u8 = reserve(24);
+    itoa(n,s);
+    return s;
+}
+func component(s *u8) *u8 {
+    var r *u8 = reserve(2 * strlen(s) + 2);
+    var w *u8 = r;
+    if !*s { *w = 92; }
+    while *s {
+        if *s == 46 || *s == 92 || *s == 35 { *w = 92; w += 1; }
+        *w = *s; w += 1; s += 1;
+    }
+    return r;
+}
+func nameId(n i64) i64 {
+    if n <= 0 || n >= nameCount { fail("unknown name"); }
+    return n;
+}
+func nameField(obj *Json, k *u8) i64 { return nameId(num(obj,k)); }
+func named(s *u8) i64 { return map_get(names,s); }
+func readName(obj *Json, i i64) void {
+    if i != nameCount || i >= 2097152 { fail("name index"); }
+    var p *Json = field(obj,"str");
+    var part *u8 = nil;
+    if p != nil { part = component(stringOf(need(p,"str"))); }
+    else { p = need(obj,"num"); part = str_concat("#",decimal(num(p,"i"))); }
+    var pre i64 = num(p,"pre");
+    if pre >= i { fail("name prefix"); }
+    var key *u8 = path(paths[pre],part);
+    if named(key) { fail("duplicate name"); }
+    paths[i] = key; map_set(names,key,i); nameCount += 1;
+}
+func level(i i64) i64 {
+    if i >= levelCount { fail("level index"); }
+    return levels[i];
+}
+func expr(i i64) i64 {
+    if i >= exprCount { fail("expression index"); }
+    return exprs[i];
+}
+func termField(obj *Json, k *u8) i64 { return expr(num(obj,k)); }
+func readLevel(obj *Json, i i64) void {
+    if i != levelCount || i >= 1048576 { fail("level order"); }
+    if field(obj,"param") != nil { levels[i] = param(nameField(obj,"param")); }
+    else if field(obj,"succ") != nil { levels[i] = succ(level(num(obj,"succ"))); }
+    else {
+        var k i64 = MAXL;
+        var p *Json = field(obj,"max");
+        if p == nil { p = need(obj,"imax"); k = IMAX; }
+        if p.val != 2 { fail("universe arity"); }
+        var x *Json = arrayOf(p);
+        // Preserve even dead arguments for the scope check.
+        levels[i] = node(k,level(number(x)),level(number(x.next)),0);
+    }
+    levelCount += 1;
+}
+func readExpr(obj *Json) i64 {
+    if field(obj,"bvar") != nil { return bv(num(obj,"bvar")); }
+    if field(obj,"sort") != nil { return sort(level(num(obj,"sort"))); }
+    var p *Json = field(obj,"app");
+    if p != nil { return app(termField(p,"fn"),termField(p,"arg")); }
+    p = field(obj,"const");
+    if p != nil {
+        var us i64 = 0;
+        var it *Json = items(p,"us");
+        while it != nil { us = cons(level(number(it)),us); it = it.next; }
+        return constant(nameField(p,"name"),reverse(us));
+    }
+    p = field(obj,"proj");
+    if p != nil { return proj(nameField(p,"typeName"),num(p,"idx"),termField(p,"struct")); }
+    p = field(obj,"natVal");
+    if p != nil { return parseNat(stringOf(p)); }
+    p = field(obj,"byteArrayVal");
+    if p != nil { return parseBytes(stringOf(p)); }
+    p = field(obj,"strVal");
+    if p != nil { return node(STR,str_dup(stringOf(p)),0,0); }
+    p = field(obj,"mdata");
+    if p != nil { return termField(p,"expr"); }
+    var k i64 = PI;
+    p = field(obj,"forallE");
+    if p == nil { p = field(obj,"lam"); k = LAM; }
+    if p == nil { p = need(obj,"letE"); k = LET; }
+    var ty i64 = termField(p,"type");
+    var body i64 = termField(p,"body");
+    if num(p,"name") >= nameCount { fail("binder name"); }
+    if k == LET { return node(LET,ty,termField(p,"value"),body); }
+    return node(k,ty,body,0);
+}
+
+var AXIOM i64 = 1;
+var DEF i64 = 2;
+var THM i64 = 3;
+var OPAQUE i64 = 4;
+var QUOT i64 = 5;
+var IND i64 = 6;
+var CTOR i64 = 7;
+var REC i64 = 8;
+struct Rule {
+    ctor i64; fields i64; rhs i64; next *Rule;
+}
+struct Decl {
+    name i64; kind i64; params i64; ty i64; value i64; height i64;
+    np i64; ni i64; fields i64; parent i64; ctors i64; rec i64;
+    eta i64; projections i64; k i64; major i64; rules *Rule;
+    builtin i64; family i64; large i64; impred i64;
+}
+var env **Decl;
+var natName i64;
+var strName i64;
+var zeroName i64;
+var succName i64;
+var trueName i64;
+var falseName i64;
+var qmk i64;
+var qlift i64;
+var qind i64;
+
+func initExport() void {
+    initTerms();
+    paths = reserve(2097152 * 8); paths[0] = "";
+    names = map_new(); env = reserve(2097152 * 8);
+    levels = reserve(1048576 * 8); exprs = reserve(maxTerms * 8);
+}
+func focus(d *Decl) void {
+    checking = paths[d.name];
+    if trace { eprint_i64(lineNo); eprint(" "); eprintln(checking); }
+}
+func get(n i64) *Decl {
+    var d *Decl = env[n];
+    if d == nil { eprint("constant "); eprintln(paths[n]); fail("undeclared constant"); }
+    return d;
+}
+func install(d *Decl) void {
+    if env[d.name] != nil { fail("duplicate declaration"); }
+    env[d.name] = d; checked += 1;
+}
+func declaration(v *Json, kind i64) *Decl {
+    var d *Decl = reserve(168);
+    d.name = nameField(v,"name"); d.kind = kind;
+    focus(d);
+    if env[d.name] != nil { fail("duplicate declaration"); }
+    d.ty = termField(v,"type");
+    var us i64 = 0;
+    var it *Json = items(v,"levelParams");
+    while it != nil {
+        var u i64 = param(nameId(number(it)));
+        if has(us,u) { fail("duplicate universe parameter"); }
+        us = cons(u,us); it = it.next;
+    }
+    d.params = reverse(us);
+    if kind == DEF {
+        if !streq(stringOf(need(v,"safety")),"safe") { fail("unsafe definition"); }
+        var hints *Json = need(v,"hints");
+        if hints.kind == 1 { d.height = num(hints,"regular") + 2; }
+        else if streq(stringOf(hints),"abbrev") { d.height = 4294967299; }
+        else if streq(stringOf(hints),"opaque") { d.height = 1; }
+        else { fail("reducibility hint"); }
+    } else if kind != THM && kind != QUOT && flag(v,"isUnsafe") { fail("unsafe declaration"); }
+    if kind >= DEF && kind <= OPAQUE { d.value = termField(v,"value"); }
+    if kind >= IND { d.np = num(v,"numParams"); }
+    if kind == IND || kind == REC { d.ni = num(v,"numIndices"); }
+    return d;
+}
+
+func record(obj *Json) void {
+    checking = nil;
+    if obj.kind != 1 { fail("export object"); }
+    if lineNo == 1 {
+        var m *Json = need(obj,"meta");
+        var version *u8 = stringOf(need(need(m,"format"),"version"));
+        if !streq(version,"3.2.0") { fail("export format"); }
+        return;
+    }
+    if obj.val == 2 {
+        if field(obj,"in") != nil { readName(obj,num(obj,"in")); }
+        else if field(obj,"il") != nil { readLevel(obj,num(obj,"il")); }
+        else {
+            if num(obj,"ie") != exprCount || exprCount >= maxTerms { fail("expression order"); }
+            var x i64 = readExpr(obj);
+            exprs[exprCount] = x; exprCount += 1;
+        }
+        return;
+    }
+    if obj.val != 1 { fail("export record"); }
+    var v *Json = obj.child;
+    var k *u8 = v.key;
+    records += 1;
+    if streq(k,"inductive") { checkBlock(v); return; }
+    var kind i64 = 0;
+    if streq(k,"def") { kind = DEF; }
+    else if streq(k,"axiom") { kind = AXIOM; }
+    else if streq(k,"opaque") { kind = OPAQUE; }
+    else if streq(k,"thm") { kind = THM; }
+    else if streq(k,"quot") { kind = QUOT; }
+    else { fail("declaration kind"); }
+    var d *Decl = declaration(v,kind);
+    var mark i64 = top;
+    checkDecl(d,v);
+    releaseTerms(mark);
+    install(d);
+}

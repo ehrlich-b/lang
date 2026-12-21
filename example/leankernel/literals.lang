@@ -1,0 +1,208 @@
+// Naturals are canonical little-endian lists of base 2^30 limbs.
+// A multiply plus carry fits in signed i64. The empty list represents 0.
+var DIGIT i64 = 17;
+var mask i64 = 1073741823;
+func limb(x i64, xs i64) i64 {
+    if !x && !xs { return 0; }
+    return node(DIGIT,x,xs,0);
+}
+func literal(xs i64) i64 { return node(NAT,xs,0,0); }
+func cmpNat(x i64, y i64) i64 {
+    var r i64 = 0;
+    while x != y {
+        if a[x] > a[y] { r = 1; }
+        if a[x] < a[y] { r = -1; }
+        x = b[x]; y = b[y];
+    }
+    return r;
+}
+func addNat(x i64, y i64, carry i64) i64 {
+    if !carry {
+        if !x { return y; }
+        if !y { return x; }
+    }
+    var v i64 = a[x] + a[y] + carry;
+    return limb(v & mask,addNat(b[x],b[y],v >> 30));
+}
+func minus(x i64, y i64, borrow i64) i64 {
+    if !y && !borrow { return x; }
+    var v i64 = a[x] - a[y] - borrow;
+    return limb(v & mask,minus(b[x],b[y],v < 0));
+}
+func scaleNat(x i64, m i64, carry i64) i64 {
+    if !x { return limb(carry,0); }
+    var v i64 = a[x] * m + carry;
+    return limb(v & mask,scaleNat(b[x],m,v >> 30));
+}
+func mulNat(x i64, y i64) i64 {
+    if !x || !y { return 0; }
+    return addNat(scaleNat(x,a[y],0),limb(0,mulNat(x,b[y])),0);
+}
+func bits(x i64) i64 {
+    if !x { return 0; }
+    var n i64 = 0;
+    while b[x] { x = b[x]; n += 30; }
+    var v i64 = a[x];
+    while v { v = v >> 1; n += 1; }
+    return n;
+}
+func shrNat(x i64, n i64) i64 {
+    if !x || !n { return x; }
+    return limb((a[x] >> n) | ((a[b[x]] << (30 - n)) & mask),shrNat(b[x],n));
+}
+func shlNat(x i64, n i64) i64 {
+    if !x { return 0; }
+    if n > 65536 { fail("natural shift limit"); }
+    var r i64 = scaleNat(x,1 << (n % 30),0);
+    while n >= 30 { r = limb(0,r); n -= 30; }
+    return r;
+}
+func divide(x i64, y i64, rem i64) i64 {
+    if !y {
+        if rem { return x; }
+        return 0;
+    }
+    var n i64 = bits(x) - bits(y);
+    var q i64 = 0;
+    if n >= 0 { y = shlNat(y,n); }
+    while n >= 0 {
+        var take i64 = cmpNat(x,y) >= 0;
+        if take { x = minus(x,y,0); }
+        if !rem { q = scaleNat(q,2,take); }
+        y = shrNat(y,1); n -= 1;
+    }
+    if rem { return x; }
+    return q;
+}
+func bitwise(op i64, x i64, y i64) i64 {
+    if !x && !y { return 0; }
+    var v i64 = a[x] & a[y];
+    if op == 9 { v = a[x] | a[y]; }
+    if op == 10 { v = a[x] ^ a[y]; }
+    return limb(v,bitwise(op,b[x],b[y]));
+}
+func parseNat(s *u8) i64 {
+    if !*s || (*s == 48 && s[1]) { fail("Nat literal"); }
+    var r i64 = 0;
+    while *s {
+        if *s < 48 || *s > 57 { fail("Nat literal"); }
+        r = scaleNat(r,10,*s - 48); s += 1;
+    }
+    return literal(r);
+}
+func natOp(s *u8) i64 {
+    if streq(s,"Nat.add") { return 1; }
+    if streq(s,"Nat.sub") { return 2; }
+    if streq(s,"Nat.mul") { return 3; }
+    if streq(s,"Nat.pow") { return 4; }
+    if streq(s,"Nat.div") { return 5; }
+    if streq(s,"Nat.mod") { return 6; }
+    if streq(s,"Nat.gcd") { return 7; }
+    if streq(s,"Nat.land") { return 8; }
+    if streq(s,"Nat.lor") { return 9; }
+    if streq(s,"Nat.xor") { return 10; }
+    if streq(s,"Nat.shiftLeft") { return 11; }
+    if streq(s,"Nat.shiftRight") { return 12; }
+    if streq(s,"Nat.beq") { return 13; }
+    if streq(s,"Nat.ble") { return 14; }
+    return 0;
+}
+func computeNat(op i64, x i64, y i64) i64 {
+    if op == 1 { return literal(addNat(x,y,0)); }
+    if op == 2 {
+        if cmpNat(x,y) < 0 { return literal(0); }
+        return literal(minus(x,y,0));
+    }
+    if op == 3 { return literal(mulNat(x,y)); }
+    if op == 4 {
+        var p i64 = limb(1,0);
+        if y && (!x || p == x) { return literal(x); }
+        if b[y] || a[y] > 65536 { fail("natural exponent limit"); }
+        var n i64 = a[y];
+        while n {
+            if n & 1 { p = mulNat(p,x); }
+            n = n >> 1;
+            if n { x = mulNat(x,x); }
+        }
+        return literal(p);
+    }
+    if op == 5 || op == 6 { return literal(divide(x,y,op == 6)); }
+    if op == 7 {
+        while y {
+            var r i64 = divide(x,y,1);
+            x = y; y = r;
+        }
+        return literal(x);
+    }
+    if op <= 10 { return literal(bitwise(op,x,y)); }
+    if op == 11 {
+        if b[y] && x { fail("natural shift limit"); }
+        return literal(shlNat(x,a[y]));
+    }
+    if op == 12 {
+        if b[y] { return literal(0); }
+        var m i64 = a[y];
+        while x && m >= 30 { x = b[x]; m -= 30; }
+        return literal(shrNat(x,m));
+    }
+    if !trueName || !falseName { fail("missing Bool primitives"); }
+    if x == y || (op == 14 && cmpNat(x,y) < 0) { return constant(trueName,0); }
+    return constant(falseName,0);
+}
+
+// In export 3.2 a String projects to its UTF-8 bytes. ByteArray.data
+// projects again to Array.mk (List.cons (UInt8.ofNat ...) ...).
+var BYTES i64 = 18;
+func nibble(x i64) i64 {
+    if x >= 48 && x <= 57 { return x - 48; }
+    if x >= 97 && x <= 102 { return x - 87; }
+    fail("byte literal"); return 0;
+}
+func parseBytes(s *u8) i64 {
+    var n i64 = strlen(s);
+    if n % 2 { fail("byte literal length"); }
+    var data *u8 = reserve(n / 2 + 1);
+    var i i64 = 0;
+    while i < n {
+        data[i / 2] = nibble(s[i]) * 16 + nibble(s[i + 1]); i += 2;
+    }
+    return node(BYTES,data,n / 2,0);
+}
+func stringBytes(v i64) i64 {
+    var s *u8 = a[v];
+    var n i64 = strlen(s);
+    var data *u8 = reserve(n + 1);
+    var i i64 = 0;
+    var j i64 = 0;
+    while i < n {
+        if s[i] == 192 { i += 2; }
+        else { data[j] = s[i]; i += 1; }
+        j += 1;
+    }
+    return node(BYTES,data,j,0);
+}
+func byteData(v i64) i64 {
+    var u8ty i64 = constant(named("UInt8"),0);
+    var make i64 = constant(named("UInt8.ofNat"),0);
+    var us i64 = cons(0,0);
+    var xs i64 = app(constant(named("List.nil"),us),u8ty);
+    var push i64 = app(constant(named("List.cons"),us),u8ty);
+    var data *u8 = a[v];
+    var i i64 = b[v];
+    while i > 0 {
+        i -= 1;
+        xs = app(app(push,app(make,literal(limb(data[i],0)))),xs);
+    }
+    return app(app(constant(named("Array.mk"),us),u8ty),xs);
+}
+func byteStep(op i64, xs i64) i64 {
+    if length(xs) != op - 14 { return 0; }
+    var buf i64 = whnf(a[xs]);
+    if tag[buf] != BYTES { return 0; }
+    if op == 15 { return literal(limb(b[buf],0)); }
+    var idx i64 = whnf(a[b[xs]]);
+    if tag[idx] != NAT { return 0; }
+    if b[a[idx]] || a[a[idx]] >= b[buf] { return literal(0); }
+    var p *u8 = a[buf];
+    return literal(limb(p[a[a[idx]]],0));
+}

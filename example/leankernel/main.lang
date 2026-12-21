@@ -1,0 +1,35 @@
+include "std/core.lang"
+include "example/leankernel/json.lang"
+include "example/leankernel/terms.lang"
+include "example/leankernel/levels.lang"
+include "example/leankernel/export.lang"
+include "example/leankernel/literals.lang"
+include "example/leankernel/infer.lang"
+include "example/leankernel/reduce.lang"
+include "example/leankernel/equal.lang"
+include "example/leankernel/check.lang"
+include "example/leankernel/inductive.lang"
+include "example/leankernel/recursor.lang"
+func main(argc i64, argv **u8) i64 {
+    if argc != 2 { fail("usage - leankernel FILE.ndjson"); }
+    var input *u8 = fopen(argv[1], "r");
+    if input == nil { fail("open export"); }
+    initExport();
+    trace = getenv("LEAN_TRACE") != nil;
+    arena = reserve(16777216);
+    var line *u8 = nil;
+    var cap i64 = 0;
+    while 1 {
+        var n i64 = getline(&line, &cap, input);
+        if n < 0 { break; }
+        lineNo += 1; cursor = line; used = 0;
+        var obj *Json = parseJson(0);
+        space();
+        if cursor != line + n { fail("trailing data"); }
+        record(obj);
+    }
+    if !feof(input) || ferror(input) { fail("read export"); }
+    if !checked { fail("empty export"); }
+    print("checked "); print_int(checked); print(" declarations in "); print_int(records); println(" records");
+    return 0;
+}

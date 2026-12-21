@@ -1,0 +1,211 @@
+// A single hash-cons table for levels, lists and expressions. 0 is both
+// Level.zero and the empty list. Expression indices are always positive.
+// App, Pi, Lam have two children; a let stores (type,value,body).
+var PARAM i64 = 1;
+var SUCC i64 = 2;
+var MAXL i64 = 3;
+var IMAX i64 = 4;
+var CONS i64 = 5;
+var BVAR i64 = 6;
+var LOCAL i64 = 7;
+var SORT i64 = 8;
+var CONST i64 = 9;
+var NAT i64 = 10;
+var STR i64 = 11;
+var PROJ i64 = 12;
+var APP i64 = 13;
+var LAM i64 = 14;
+var PI i64 = 15;
+var LET i64 = 16;
+
+var tag *i64;
+var a *i64;
+var b *i64;
+var c *i64;
+var loose *i64;
+var newest *i64;
+var poly *i64;
+var links *i64;
+var buckets *i64;
+var top i64 = 1;
+var maxTerms i64 = 16777216;
+var stamp i64 = 1;
+var memo *i64;
+
+func initTerms() void {
+    tag = reserve(maxTerms * 8); a = reserve(maxTerms * 8);
+    b = reserve(maxTerms * 8); c = reserve(maxTerms * 8);
+    loose = reserve(maxTerms * 8); newest = reserve(maxTerms * 8);
+    poly = reserve(maxTerms * 8); links = reserve(maxTerms * 8);
+    buckets = reserve(8388608 * 8);
+    memo = reserve(524288 * 48);
+}
+
+func larger(x i64, y i64) i64 { if x > y { return x; } return y; }
+func hash4(k i64, x i64, y i64, z i64) i64 {
+    var h i64 = k * 734921 + x * 486187739 + y * 16777619 + z * 6700417;
+    return h ^ (h >> 17);
+}
+
+func node(k i64, x i64, y i64, z i64) i64 {
+    var slot i64 = hash4(k,x,y,z) & 8388607;
+    var t i64 = buckets[slot];
+    while t {
+        if tag[t] == k && a[t] == x && b[t] == y && c[t] == z { return t; }
+        t = links[t];
+    }
+    if top == maxTerms { fail("term limit"); }
+    t = top; top += 1;
+    links[t] = buckets[slot]; buckets[slot] = t;
+    tag[t] = k; a[t] = x; b[t] = y; c[t] = z;
+    var l i64 = 0;
+    var f i64 = 0;
+    var p i64 = 0;
+    if k >= APP && k <= LET {
+        f = larger(newest[x], larger(newest[y], newest[z]));
+        p = poly[x] | poly[y] | poly[z];
+        if k == LET { l = larger(larger(loose[x], loose[y]), loose[z] - 1); }
+        else { l = larger(loose[x], loose[y] - (k != APP)); }
+    } else if k == PROJ { l = loose[z]; f = newest[z]; p = poly[z]; }
+    else if k == LOCAL { f = t; }
+    else if k == BVAR { l = x + 1; }
+    else if k == SORT { p = poly[x]; }
+    else if k == CONST { p = poly[y]; }
+    else if k == PARAM { p = 1; }
+    else if k <= CONS { p = poly[x] | poly[y]; }
+    loose[t] = l; newest[t] = f; poly[t] = p;
+    return t;
+}
+
+// Pop temporaries in reverse insertion order. The exported syntax and
+// declaration tables survive, while fresh locals and cached judgments expire.
+func releaseTerms(mark i64) void {
+    while top > mark {
+        top -= 1;
+        buckets[hash4(tag[top],a[top],b[top],c[top]) & 8388607] = links[top];
+    }
+    stamp += 1;
+}
+
+func lookup(k i64, x i64, y i64, z i64) i64 {
+    var r *i64 = memo + (hash4(k,x,y,z) & 524287) * 6;
+    if r[0] == stamp && r[1] == k && r[2] == x && r[3] == y && r[4] == z { return r[5]; }
+    return 0;
+}
+func remember(k i64, x i64, y i64, z i64, v i64) i64 {
+    var r *i64 = memo + (hash4(k,x,y,z) & 524287) * 6;
+    r[0] = stamp; r[1] = k; r[2] = x; r[3] = y; r[4] = z; r[5] = v;
+    return v;
+}
+
+func cons(x i64, xs i64) i64 { return node(CONS,x,xs,0); }
+func length(xs i64) i64 {
+    var n i64 = 0;
+    while xs { n += 1; xs = b[xs]; }
+    return n;
+}
+func reverse(xs i64) i64 {
+    var ys i64 = 0;
+    while xs { ys = cons(a[xs],ys); xs = b[xs]; }
+    return ys;
+}
+func has(xs i64, x i64) i64 {
+    while xs { if a[xs] == x { return 1; } xs = b[xs]; }
+    return 0;
+}
+func at(xs i64, i i64) i64 {
+    while xs && i > 0 { xs = b[xs]; i -= 1; }
+    if !xs || i < 0 { fail("list index"); }
+    return a[xs];
+}
+func sort(u i64) i64 { return node(SORT,u,0,0); }
+func constant(n i64, us i64) i64 { return node(CONST,n,us,0); }
+func app(x i64, y i64) i64 { return node(APP,x,y,0); }
+func pi(x i64, y i64) i64 { return node(PI,x,y,0); }
+func proj(n i64, i i64, x i64) i64 { return node(PROJ,n,i,x); }
+func bv(i i64) i64 { return node(BVAR,i,0,0); }
+func fresh(ty i64) i64 { return node(LOCAL,ty,top,0); }
+
+func applyAll(x i64, xs i64) i64 {
+    while xs { x = app(x,a[xs]); xs = b[xs]; }
+    return x;
+}
+func head(x i64) i64 { while tag[x] == APP { x = a[x]; } return x; }
+func headName(x i64) i64 {
+    x = head(x);
+    if tag[x] == CONST { return a[x]; }
+    return 0;
+}
+func args(x i64) i64 {
+    var xs i64 = 0;
+    while tag[x] == APP { xs = cons(b[x],xs); x = a[x]; }
+    return xs;
+}
+
+// Opening always substitutes a locally closed expression. Closing replaces
+// one free local under exactly as many binders as have been crossed.
+func bind(x i64, v i64, depth i64, closing i64) i64 {
+    if closing {
+        if newest[x] < v { return x; }
+        if x == v { return bv(depth); }
+    } else {
+        if loose[x] <= depth { return x; }
+        if tag[x] == BVAR {
+            if a[x] == depth { return v; }
+            return bv(a[x] - 1);
+        }
+    }
+    var k i64 = tag[x];
+    if k < PROJ { return x; }
+    var r i64 = lookup(1 + closing,x,v,depth);
+    if r { return r; }
+    if k == PROJ { r = proj(a[x],b[x],bind(c[x],v,depth,closing)); }
+    else {
+        var first i64 = bind(a[x],v,depth,closing);
+        var second i64 = bind(b[x],v,depth + (k == PI || k == LAM),closing);
+        var third i64 = 0;
+        if k == LET { third = bind(c[x],v,depth + 1,closing); }
+        r = node(k,first,second,third);
+    }
+    return remember(1 + closing,x,v,depth,r);
+}
+func inst(body i64, v i64) i64 { return bind(body,v,0,0); }
+func abstractOne(body i64, v i64) i64 { return bind(body,v,0,1); }
+func telescope(k i64, xs i64, body i64) i64 {
+    xs = reverse(xs);
+    while xs {
+        var x i64 = a[xs];
+        body = node(k,a[x],abstractOne(body,x),0);
+        xs = b[xs];
+    }
+    return body;
+}
+
+// Universe substitution uses parallel lists of Level.param and Level.
+func subst(x i64, params i64, us i64) i64 {
+    if !poly[x] || params == us { return x; }
+    var k i64 = tag[x];
+    if k == PARAM {
+        while params {
+            if a[params] == x { return a[us]; }
+            params = b[params]; us = b[us];
+        }
+        return x;
+    }
+    var r i64 = lookup(3,x,params,us);
+    if r { return r; }
+    if k == CONST { r = constant(a[x],subst(b[x],params,us)); }
+    else if k == PROJ { r = proj(a[x],b[x],subst(c[x],params,us)); }
+    else { r = node(k,subst(a[x],params,us),subst(b[x],params,us),subst(c[x],params,us)); }
+    return remember(3,x,params,us,r);
+}
+
+// Name IDs need their own list tag. A name can share its integer index
+// with a future term whose cached universe dependencies are not yet known.
+var NAMES i64 = 19;
+func nameCons(n i64, ns i64) i64 { return node(NAMES,n,ns,0); }
+func reverseNames(ns i64) i64 {
+    var ys i64 = 0;
+    while ns { ys = nameCons(a[ns],ys); ns = b[ns]; }
+    return ys;
+}

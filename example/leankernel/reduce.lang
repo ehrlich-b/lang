@@ -1,0 +1,154 @@
+func skip(xs i64, n i64) i64 {
+    while n > 0 && xs { n -= 1; xs = b[xs]; }
+    return xs;
+}
+func take(xs i64, n i64) i64 {
+    var r i64 = 0;
+    while n > 0 && xs { r = cons(a[xs],r); n -= 1; xs = b[xs]; }
+    return reverse(r);
+}
+func etaCtor(ind *Decl, x i64, ty i64) i64 {
+    var ctor *Decl = get(a[ind.ctors]);
+    var r i64 = constant(ctor.name,b[head(ty)]);
+    r = applyAll(r,take(args(ty),ind.np));
+    var i i64 = 0;
+    while i < ctor.fields { r = app(r,proj(ind.name,i,x)); i += 1; }
+    return r;
+}
+func majorCtor(d *Decl, x i64) i64 {
+    var ind *Decl = get(d.parent);
+    if d.k {
+        var ty i64 = whnf(knownType(x));
+        if headName(ty) == ind.name {
+            var candidate i64 = etaCtor(ind,x,ty);
+            if equal(ty,knownType(candidate)) { return candidate; }
+        }
+    }
+    var v i64 = whnf(x);
+    if tag[v] == NAT {
+        if !a[v] { return constant(zeroName,0); }
+        return app(constant(succName,0),literal(minus(a[v],limb(1,0),0)));
+    }
+    var h *Decl = env[headName(v)];
+    if h != nil && h.kind == CTOR { return v; }
+    if ind.eta {
+        var t i64 = whnf(knownType(x));
+        if headName(t) == ind.name { return etaCtor(ind,x,t); }
+    }
+    return 0;
+}
+func iota(d *Decl, us i64, xs i64) i64 {
+    if d.rules == nil { return 0; }
+    var rest i64 = skip(xs,d.major);
+    if !rest { return 0; }
+    var v i64 = majorCtor(d,a[rest]);
+    if !v { return 0; }
+    var n i64 = headName(v);
+    var rule *Rule = d.rules;
+    while rule != nil {
+        if rule.ctor == n {
+            var r i64 = subst(rule.rhs,d.params,us);
+            r = applyAll(r,take(xs,d.major - d.ni));
+            var fields i64 = args(v);
+            var count i64 = length(fields);
+            if count < rule.fields { fail("constructor arity"); }
+            r = applyAll(r,skip(fields,count - rule.fields));
+            return applyAll(r,b[rest]);
+        }
+        rule = rule.next;
+    }
+    return 0;
+}
+func quotientStep(n i64, xs i64) i64 {
+    if n == qlift || n == qind {
+        var rest i64 = skip(xs,4 + (n == qlift));
+        if rest {
+            var q i64 = whnf(a[rest]);
+            if headName(q) == qmk && length(args(q)) == 3 {
+                return applyAll(app(at(xs,3),b[q]),b[rest]);
+            }
+        }
+    }
+    return 0;
+}
+func project(t i64) i64 {
+    var v i64 = whnf(c[t]);
+    if tag[v] == STR {
+        if b[t] != 0 { return 0; }
+        return stringBytes(v);
+    }
+    if tag[v] == BYTES { return byteData(v); }
+    var d *Decl = env[headName(v)];
+    if d != nil && d.kind == CTOR && d.parent == a[t] {
+        return at(args(v),d.np + b[t]);
+    }
+    return 0;
+}
+func openArgs(xs i64) i64 {
+    while xs { if newest[a[xs]] { return 1; } xs = b[xs]; }
+    return 0;
+}
+func primitiveStep(d *Decl, xs i64) i64 {
+    if d.name == zeroName && !xs { return literal(0); }
+    if !xs { return 0; }
+    if d.name == succName && !b[xs] {
+        var v i64 = whnf(a[xs]);
+        if tag[v] == NAT { return literal(addNat(a[v],0,1)); }
+    }
+    if d.builtin >= 15 { return byteStep(d.builtin,xs); }
+    if d.builtin && b[xs] && !b[b[xs]] {
+        var l i64 = whnf(a[xs]);
+        if tag[l] == NAT {
+            var r i64 = whnf(a[b[xs]]);
+            if tag[r] == NAT { return computeNat(d.builtin,a[l],a[r]); }
+        }
+    }
+    return 0;
+}
+
+// A spine machine. In lazy mode leave a definition at the head so
+// conversion can first compare its arguments or unfold the taller side.
+func reduce(t i64, delta i64) i64 {
+    var x i64 = t;
+    var xs i64 = 0;
+    while 1 {
+        var k i64 = tag[x];
+        if k == APP { xs = cons(b[x],xs); x = a[x]; }
+        else if k == LET { x = inst(c[x],b[x]); }
+        else if k == LAM && xs { x = inst(b[x],a[xs]); xs = b[xs]; }
+        else if k == PROJ {
+            var v i64 = project(x);
+            if !v { break; }
+            x = v;
+        } else if k == CONST {
+            var d *Decl = get(a[x]);
+            var r i64 = 0;
+            if d.kind == REC { r = iota(d,b[x],xs); }
+            else if d.kind == QUOT { r = quotientStep(d.name,xs); }
+            else if d.builtin || d.name == succName || d.name == zeroName {
+                if delta || !openArgs(xs) { r = primitiveStep(d,xs); }
+            }
+            if r { x = r; xs = 0; }
+            else if delta && d.kind == DEF { x = subst(d.value,d.params,b[x]); }
+            else { break; }
+        } else { break; }
+    }
+    return applyAll(x,xs);
+}
+func normalizeHead(x i64, delta i64) i64 {
+    if tag[x] != APP && tag[x] != CONST && tag[x] != LET && tag[x] != PROJ { return x; }
+    var r i64 = lookup(8 + delta,x,0,0);
+    if r { return r; }
+    return remember(8 + delta,x,0,0,reduce(x,delta));
+}
+func whnf(x i64) i64 { return normalizeHead(x,1); }
+func hint(x i64) i64 {
+    var d *Decl = env[headName(x)];
+    if d != nil { return d.height; }
+    return 0;
+}
+func unfold(x i64) i64 {
+    var h i64 = head(x);
+    var d *Decl = get(a[h]);
+    return applyAll(subst(d.value,d.params,b[h]),args(x));
+}

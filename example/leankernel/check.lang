@@ -1,0 +1,165 @@
+func checkEqPrimitive() void {
+    var eq *Decl = get(named("Eq"));
+    var refl *Decl = get(named("Eq.refl"));
+    if eq.kind != IND || length(eq.params) != 1 || eq.np != 2 || !eq.k ||
+        eq.ctors != nameCons(refl.name,0) { fail("quotient equality primitive"); }
+    var alpha i64 = fresh(sort(a[eq.params]));
+    var x i64 = fresh(alpha);
+    var ty i64 = telescope(PI,cons(alpha,0),pi(alpha,pi(alpha,sort(0))));
+    var result i64 = app(app(app(constant(eq.name,eq.params),alpha),x),x);
+    if eq.ty != ty || refl.ty != telescope(PI,cons(alpha,cons(x,0)),result) {
+        fail("quotient equality signature");
+    }
+}
+func checkQuot(d *Decl, v *Json) void {
+    var kind *u8 = stringOf(need(v,"kind"));
+    var intro i64 = streq(kind,"ctor");
+    var lift i64 = streq(kind,"lift");
+    var ind i64 = streq(kind,"ind");
+    if (intro && !streq(checking,"Quot.mk")) || (lift && !streq(checking,"Quot.lift")) ||
+        (ind && !streq(checking,"Quot.ind")) ||
+        (!intro && !lift && !ind && (!streq(kind,"type") || !streq(checking,"Quot"))) {
+        fail("quotient kind");
+    }
+    if length(d.params) != 1 + lift { fail("quotient universes"); }
+    var u i64 = a[d.params];
+    var alpha i64 = fresh(sort(u));
+    var rel i64 = fresh(pi(alpha,pi(alpha,sort(0))));
+    var prefix i64 = cons(alpha,cons(rel,0));
+    var expected i64 = sort(maxLevel(succ(0),u));
+    if intro || lift || ind {
+        var qt *Decl = get(named("Quot"));
+        if qt.kind != QUOT { fail("quotient dependency"); }
+        var us i64 = cons(u,0);
+        var q i64 = applyAll(constant(qt.name,us),prefix);
+        if intro { qmk = d.name; expected = pi(alpha,q); }
+        else {
+            if !qmk { fail("quotient constructor"); }
+            var x i64 = fresh(alpha);
+            var y i64 = fresh(alpha);
+            if ind {
+                qind = d.name;
+                var pred i64 = fresh(pi(q,sort(0)));
+                var z i64 = fresh(q);
+                var mk i64 = applyAll(constant(qmk,us),prefix);
+                var minor i64 = telescope(PI,cons(x,0),app(pred,app(mk,x)));
+                var goal i64 = telescope(PI,cons(z,0),app(pred,z));
+                expected = telescope(PI,cons(pred,0),pi(minor,goal));
+            } else {
+                qlift = d.name;
+                var w i64 = a[b[d.params]];
+                var beta i64 = fresh(sort(w));
+                var f i64 = fresh(pi(alpha,beta));
+                var eq i64 = app(constant(named("Eq"),cons(w,0)),beta);
+                var respects i64 = pi(app(app(rel,x),y),app(app(eq,app(f,x)),app(f,y)));
+                respects = telescope(PI,cons(x,cons(y,0)),respects);
+                expected = telescope(PI,cons(beta,cons(f,0)),pi(respects,pi(q,beta)));
+            }
+        }
+    } else { checkEqPrimitive(); }
+    expected = telescope(PI,prefix,expected);
+    if !equal(d.ty,expected) { mismatch("quotient signature",d.ty,expected); }
+}
+func checkBuiltin(d *Decl) void {
+    var op i64 = natOp(checking);
+    if streq(checking,"ByteArray.size") { op = 15; }
+    if streq(checking,"ByteArray.getAsNat!") { op = 16; }
+    if streq(checking,"Nat.pred") {
+        var ty i64 = constant(natName,0);
+        if d.kind != DEF || d.params || !natName || d.ty != pi(ty,ty) { fail("predecessor signature"); }
+        var x i64 = fresh(ty);
+        law(app(d.value,literal(0)),literal(0));
+        law(app(d.value,app(constant(succName,0),x)),x);
+    }
+    if !op { return; }
+    if d.kind != DEF || d.params || !natName { fail("primitive definition"); }
+    var nat i64 = constant(natName,0);
+    var result i64 = nat;
+    if op == 13 || op == 14 { result = constant(named("Bool"),0); }
+    var expected i64 = pi(nat,pi(nat,result));
+    if op == 15 { expected = pi(constant(named("ByteArray"),0),nat); }
+    if op == 16 { expected = pi(constant(named("ByteArray"),0),pi(nat,nat)); }
+    if d.ty != expected { fail("primitive signature"); }
+    equations(op,d.value,nat);
+    d.builtin = op;
+}
+func checkDecl(d *Decl, v *Json) void {
+    closed(d.ty,d.params);
+    var universe i64 = sortOf(d.ty,1);
+    if d.kind == THM && !levelEq(universe,0) { fail("theorem must be a proposition"); }
+    if d.value {
+        closed(d.value,d.params);
+        var actual i64 = infer(d.value);
+        if !equal(actual,d.ty) {
+            if d.kind == THM { mismatch("theorem proof",actual,d.ty); }
+            if d.kind == OPAQUE { mismatch("opaque value",actual,d.ty); }
+            mismatch("definition body",actual,d.ty);
+        }
+    }
+    if d.kind == QUOT { checkQuot(d,v); }
+    checkBuiltin(d);
+}
+
+func binary(f i64, x i64, y i64) i64 { return app(app(f,x),y); }
+func law(lhs i64, rhs i64) void {
+    if !equal(lhs,rhs) { mismatch("primitive equation",lhs,rhs); }
+}
+
+// Inspect the checked body before enabling native reduction. Open arguments
+// distinguish a recurrence from a function that agrees on small numerals.
+func equations(op i64, f i64, nat i64) void {
+    var x i64 = fresh(nat);
+    var y i64 = fresh(nat);
+    var z i64 = literal(0);
+    var one i64 = literal(limb(1,0));
+    var two i64 = literal(limb(2,0));
+    var s i64 = constant(succName,0);
+    var sx i64 = app(s,x);
+    var sy i64 = app(s,y);
+    var step i64 = binary(f,x,sy);
+    var prev i64 = binary(f,x,y);
+    var mul i64 = constant(named("Nat.mul"),0);
+    if op <= 4 || op == 11 || op == 12 {
+        var base i64 = x;
+        if op == 3 { base = z; }
+        if op == 4 { base = one; }
+        law(binary(f,x,z),base);
+        if op == 1 { law(step,app(s,prev)); }
+        if op == 2 { law(step,app(constant(named("Nat.pred"),0),prev)); }
+        if op == 3 { law(step,binary(constant(named("Nat.add"),0),prev,x)); }
+        if op == 4 { law(step,binary(mul,prev,x)); }
+        if op == 11 { law(step,binary(f,binary(mul,two,x),y)); }
+        if op == 12 { law(step,binary(constant(named("Nat.div"),0),prev,two)); }
+    } else if op == 13 || op == 14 {
+        var yes i64 = constant(trueName,0);
+        var no i64 = constant(falseName,0);
+        law(binary(f,z,z),yes);
+        law(binary(f,sx,z),no);
+        if op == 13 { law(binary(f,z,sy),no); }
+        else { law(binary(f,z,sy),yes); }
+        law(binary(f,sx,sy),prev);
+    } else if op >= 8 && op <= 10 {
+        if tag[f] != APP || a[f] != constant(named("Nat.bitwise"),0) { fail("bitwise definition"); }
+        var i i64 = 0;
+        while i < 4 {
+            var l i64 = constant(falseName,0);
+            var r i64 = constant(falseName,0);
+            if i & 1 { l = constant(trueName,0); }
+            if i & 2 { r = constant(trueName,0); }
+            var out i64 = constant(falseName,0);
+            if bitwise(op,limb(i & 1,0),limb(i >> 1,0)) { out = constant(trueName,0); }
+            law(binary(b[f],l,r),out);
+            i += 1;
+        }
+    } else if op == 5 {
+        law(binary(f,x,z),z);
+        law(binary(f,literal(limb(5,0)),two),two);
+    } else if op == 6 {
+        law(binary(f,z,x),z);
+        law(binary(f,sx,z),sx);
+        law(binary(f,literal(limb(5,0)),two),one);
+    } else if op == 7 {
+        law(binary(f,z,x),x);
+        law(binary(f,literal(limb(6,0)),literal(limb(4,0))),two);
+    }
+}

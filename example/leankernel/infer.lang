@@ -1,0 +1,140 @@
+// Scope validation is independent of conversion. It visits even a
+// discarded let value and an imax branch that normalizes to zero.
+func scope(x i64, params i64) void {
+    if !poly[x] || lookup(5,x,params,0) { return; }
+    var k i64 = tag[x];
+    if k == PARAM {
+        if !has(params,x) { fail("unbound universe parameter"); }
+    } else if k == CONST { scope(b[x],params); }
+    else if k == PROJ { scope(c[x],params); }
+    else {
+        scope(a[x],params); scope(b[x],params); scope(c[x],params);
+    }
+    remember(5,x,params,0,1);
+}
+func closed(x i64, params i64) void {
+    if loose[x] { fail("loose de Bruijn index"); }
+    scope(x,params);
+}
+func requirePi(ty i64) i64 {
+    var t i64 = whnf(ty);
+    if tag[t] != PI { fail("expected function"); }
+    return t;
+}
+func stepType(ty i64, xs i64) i64 {
+    while xs {
+        ty = inst(b[requirePi(ty)],a[xs]); xs = b[xs];
+    }
+    return ty;
+}
+func projType(x i64, verify i64) i64 {
+    var t i64 = whnf(typeOf(c[x],verify));
+    if headName(t) != a[x] { fail("projection structure"); }
+    var ind *Decl = get(a[x]);
+    if ind.kind != IND || !ind.projections { fail("projections disabled"); }
+    var ctor *Decl = get(a[ind.ctors]);
+    if b[x] >= ctor.fields { fail("projection index"); }
+    var xs i64 = args(t);
+    if length(xs) != ind.np { fail("projection parameters"); }
+    var ty i64 = stepType(subst(ctor.ty,ctor.params,b[head(t)]),xs);
+    var i i64 = 0;
+    while i < b[x] {
+        ty = inst(b[requirePi(ty)],proj(a[x],i,c[x]));
+        i += 1;
+    }
+    return a[requirePi(ty)];
+}
+func sortOf(ty i64, verify i64) i64 {
+    var s i64 = whnf(typeOf(ty,verify));
+    if tag[s] != SORT { fail("expected sort"); }
+    return a[s];
+}
+func inferCore(x i64, verify i64) i64 {
+    var k i64 = tag[x];
+    if k == LOCAL { return a[x]; }
+    if k == SORT { return sort(succ(a[x])); }
+    if k == CONST {
+        var d *Decl = get(a[x]);
+        if length(b[x]) != length(d.params) { fail("universe arity"); }
+        return subst(d.ty,d.params,b[x]);
+    }
+    if k == NAT {
+        if !natName { fail("undeclared Nat literal type"); }
+        return constant(natName,0);
+    }
+    if k == BYTES {
+        var bytes *Decl = get(named("ByteArray"));
+        if bytes.kind != IND { fail("ByteArray type"); }
+        return constant(bytes.name,0);
+    }
+    if k == STR {
+        if !strName { fail("undeclared String literal type"); }
+        return constant(strName,0);
+    }
+    if k == PROJ { return projType(x,verify); }
+    if k == APP {
+        var f i64 = requirePi(typeOf(a[x],verify));
+        if verify {
+            var actual i64 = infer(b[x]);
+            if !equal(actual,a[f]) { mismatch("application argument",actual,a[f]); }
+        }
+        return inst(b[f],b[x]);
+    }
+    if k == PI || k == LAM {
+        var dom i64 = 0;
+        if verify || k == PI { dom = sortOf(a[x],verify); }
+        var local i64 = fresh(a[x]);
+        var body i64 = inst(b[x],local);
+        if k == PI { return sort(imax(dom,sortOf(body,verify))); }
+        return pi(a[x],abstractOne(typeOf(body,verify),local));
+    }
+    if k == LET {
+        if verify {
+            sortOf(a[x],1);
+            if !equal(infer(b[x]),a[x]) { fail("let value"); }
+        }
+        return typeOf(inst(c[x],b[x]),verify);
+    }
+    fail("loose de Bruijn index");
+    return 0;
+}
+
+// Conversion only inspects types of already checked subterms. Its fast
+// path must never populate the cache used for validating incoming syntax.
+func typeOf(x i64, verify i64) i64 {
+    var r i64 = lookup(6 + verify,x,0,0);
+    if r { return r; }
+    return remember(6 + verify,x,0,0,inferCore(x,verify));
+}
+func infer(x i64) i64 { return typeOf(x,1); }
+func knownType(x i64) i64 { return typeOf(x,0); }
+
+func show(x i64, depth i64) void {
+    if depth < 0 { eprint("..."); return; }
+    var k i64 = tag[x];
+    if k == CONST || k == PARAM { eprint(paths[a[x]]); }
+    else if k == LOCAL { eprint("$"); eprint_i64(x); }
+    else if k == BVAR { eprint("#"); eprint_i64(a[x]); }
+    else if k == NAT { eprint_i64(a[a[x]]); if b[a[x]] { eprint("…"); } }
+    else if k == BYTES { eprint("<bytes>"); }
+    else if k == STR { eprint("<string>"); }
+    else if !x { eprint("0"); }
+    else if k == SORT || k == SUCC {
+        if k == SORT { eprint("Sort "); } else { eprint("+"); }
+        show(a[x],depth - 1);
+    } else if k == PROJ {
+        show(c[x],depth - 1); eprint("."); eprint_i64(b[x]);
+    } else {
+        eprint("(");
+        if k == PI { eprint("∀ "); }
+        if k == LAM { eprint("λ "); }
+        if k == IMAX { eprint("imax "); }
+        if k == MAXL { eprint("max "); }
+        show(a[x],depth - 1); eprint(" "); show(b[x],depth - 1);
+        eprint(")");
+    }
+}
+func mismatch(rule *u8, got i64, expected i64) void {
+    eprint("got "); show(got,7); eprint("\nexpected "); show(expected,7); eprint("\n");
+    fail(rule);
+}

@@ -1,0 +1,112 @@
+func sameArgs(x i64, y i64) i64 {
+    var xs i64 = args(x);
+    var ys i64 = args(y);
+    if length(xs) != length(ys) || !equal(head(x),head(y)) { return 0; }
+    while xs {
+        if !equal(a[xs],a[ys]) { return 0; }
+        xs = b[xs]; ys = b[ys];
+    }
+    return 1;
+}
+func functionEta(lam i64, f i64) i64 {
+    var ty i64 = whnf(knownType(f));
+    if tag[ty] != PI || !equal(a[lam],a[ty]) { return 0; }
+    var x i64 = fresh(a[lam]);
+    return equal(inst(b[lam],x),app(f,x));
+}
+func structEta(x i64, y i64) i64 {
+    var ctor *Decl = env[headName(x)];
+    if ctor == nil || ctor.kind != CTOR { return 0; }
+    var d *Decl = get(ctor.parent);
+    if !d.eta { return 0; }
+    var ty i64 = whnf(knownType(x));
+    if headName(ty) != d.name || !equal(ty,knownType(y)) { return 0; }
+    var i i64 = ctor.fields;
+    while i > 0 {
+        i -= 1;
+        if !equal(b[x],proj(d.name,i,y)) { return 0; }
+        x = a[x];
+    }
+    return 1;
+}
+func isProofType(ty i64) i64 {
+    if tag[ty] == SORT { return 0; }
+    var s i64 = whnf(knownType(ty));
+    return tag[s] == SORT && levelEq(a[s],0);
+}
+// A function into a unit-like type is itself unit-like. For dependent
+// records test each field in the context of the preceding fresh fields.
+func unitLike(ty i64) i64 {
+    var hit i64 = lookup(13,ty,0,0);
+    if hit { return hit - 1; }
+    var t i64 = whnf(ty);
+    while tag[t] == PI { t = whnf(inst(b[t],fresh(a[t]))); }
+    var ind *Decl = env[headName(t)];
+    var ok i64 = 0;
+    if ind != nil && ind.kind == IND && ind.eta {
+        var intro *Decl = get(a[ind.ctors]);
+        var rest i64 = subst(intro.ty,intro.params,b[head(t)]);
+        rest = stepType(rest,args(t));
+        ok = 1;
+        while tag[rest] == PI {
+            var dom i64 = a[rest];
+            if !isProofType(dom) && !unitLike(dom) { ok = 0; break; }
+            rest = whnf(inst(b[rest],fresh(dom)));
+        }
+    }
+    remember(13,ty,0,0,ok + 1);
+    return ok;
+}
+func irrelevance(x i64, y i64) i64 {
+    var ty i64 = knownType(x);
+    if isProofType(ty) || unitLike(ty) { return equal(ty,knownType(y)); }
+    return 0;
+}
+func convert(x i64, y i64) i64 {
+    var k i64 = tag[x];
+    if k == tag[y] {
+        if k == SORT { return levelEq(a[x],a[y]); }
+        if k == PI || k == LAM {
+            if !equal(a[x],a[y]) { return 0; }
+            var v i64 = fresh(a[x]);
+            return equal(inst(b[x],v),inst(b[y],v));
+        }
+        if k == NAT { return 0; }
+        if k == STR { return streq(a[x],a[y]); }
+        if k == BYTES { return str_eq_n(a[x],b[x],a[y],b[y]); }
+        if k == CONST && a[x] == a[y] && levelsEq(b[x],b[y]) { return 1; }
+        if k == PROJ && a[x] == a[y] && b[x] == b[y] && equal(c[x],c[y]) { return 1; }
+        if k == APP && tag[head(x)] == CONST && head(x) == head(y) && sameArgs(x,y) { return 1; }
+    }
+    var l i64 = normalizeHead(x,0);
+    var r i64 = normalizeHead(y,0);
+    if l != x || r != y { return equal(l,r); }
+    if k == NAT {
+        var forceR i64 = whnf(y);
+        if forceR != y { return equal(x,forceR); }
+    }
+    if tag[y] == NAT {
+        var forceL i64 = whnf(x);
+        if forceL != x { return equal(forceL,y); }
+    }
+    if irrelevance(x,y) { return 1; }
+    var hx i64 = hint(x);
+    var hy i64 = hint(y);
+    if hx || hy {
+        if hx >= hy { l = unfold(x); }
+        if hy >= hx { r = unfold(y); }
+        return equal(l,r);
+    }
+    if k == APP && tag[y] == APP && sameArgs(x,y) { return 1; }
+    if k == LAM { return functionEta(x,y); }
+    if tag[y] == LAM { return functionEta(y,x); }
+    return structEta(x,y) || structEta(y,x);
+}
+func equal(x i64, y i64) i64 {
+    if x == y { return 1; }
+    var hit i64 = lookup(10,x,y,0);
+    if hit { return hit - 1; }
+    var r i64 = convert(x,y);
+    remember(10,x,y,0,r + 1);
+    return r;
+}

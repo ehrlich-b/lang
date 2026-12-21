@@ -1,0 +1,73 @@
+func param(n i64) i64 { return node(PARAM,n,0,0); }
+func succ(x i64) i64 { return node(SUCC,x,0,0); }
+func maxLevel(x i64, y i64) i64 {
+    if !x || x == y { return y; }
+    if !y { return x; }
+    if x > y { return node(MAXL,y,x,0); }
+    return node(MAXL,x,y,0);
+}
+func positive(u i64) i64 {
+    if tag[u] == SUCC { return 1; }
+    if tag[u] == MAXL { return positive(a[u]) || positive(b[u]); }
+    if tag[u] == IMAX { return positive(b[u]); }
+    return 0;
+}
+func imax(x i64, y i64) i64 {
+    if !y || !x || x == y { return y; }
+    if positive(y) { return maxLevel(x,y); }
+    if tag[y] == IMAX { return imax(maxLevel(x,a[y]),b[y]); }
+    if tag[y] == MAXL { return maxLevel(imax(x,a[y]),imax(x,b[y])); }
+    return node(IMAX,x,y,0);
+}
+func normal(u i64) i64 {
+    if !u || tag[u] == PARAM { return u; }
+    var r i64 = lookup(4,u,0,0);
+    if r { return r - 1; }
+    var x i64 = normal(a[u]);
+    if tag[u] == SUCC { r = succ(x); }
+    else if tag[u] == MAXL { r = maxLevel(x,normal(b[u])); }
+    else { r = imax(x,normal(b[u])); }
+    remember(4,u,0,0,r + 1);
+    return r;
+}
+
+// On normal levels the only undecided imax test is on a parameter.
+// Split it consistently on both sides before distributing <= over max.
+func undecided(u i64) i64 {
+    if tag[u] == IMAX { return b[u]; }
+    if tag[u] == SUCC { return undecided(a[u]); }
+    if tag[u] == MAXL {
+        var p i64 = undecided(a[u]);
+        if p { return p; }
+        return undecided(b[u]);
+    }
+    return 0;
+}
+func below(x i64, y i64, offset i64) i64 {
+    while tag[x] == SUCC { x = a[x]; offset -= 1; }
+    while tag[y] == SUCC { y = a[y]; offset += 1; }
+    if x == y || (!x && offset >= 0) { return offset >= 0; }
+    if tag[x] == MAXL { return below(a[x],y,offset) && below(b[x],y,offset); }
+    if tag[y] == MAXL { return below(x,a[y],offset) || below(x,b[y],offset); }
+    return 0;
+}
+func leq(x i64, y i64) i64 {
+    if x == y || !x { return 1; }
+    x = normal(x); y = normal(y);
+    if x == y || !x { return 1; }
+    var p i64 = undecided(x);
+    if !p { p = undecided(y); }
+    if !p { return below(x,y,0); }
+    var ps i64 = cons(p,0);
+    var zero i64 = cons(0,0);
+    var plus i64 = cons(succ(p),0);
+    return leq(subst(x,ps,zero),subst(y,ps,zero)) && leq(subst(x,ps,plus),subst(y,ps,plus));
+}
+func levelEq(x i64, y i64) i64 { return x == y || (leq(x,y) && leq(y,x)); }
+func levelsEq(xs i64, ys i64) i64 {
+    while xs && ys {
+        if !levelEq(a[xs],a[ys]) { return 0; }
+        xs = b[xs]; ys = b[ys];
+    }
+    return xs == ys;
+}

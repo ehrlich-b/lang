@@ -1,0 +1,150 @@
+// One shared telescope of parameters, motives and minor premises.
+// Each recursive field contributes a hypothesis to its minor premise
+// and a recursive call to the corresponding reduction rule.
+func recursiveArg(g *Block, call *Call, k i64) i64 {
+    var target *Family = call.target;
+    var fnTerm i64 = target.motive;
+    if k == LAM {
+        var rec *Decl = target.recursor;
+        fnTerm = applyAll(constant(rec.name,rec.params),g.common);
+    }
+    var y i64 = applyAll(call.field,call.binders);
+    return telescope(k,call.binders,app(applyAll(fnTerm,call.indices),y));
+}
+func makeMinor(g *Block, f *Family, cd *Case) i64 {
+    var ctor *Decl = cd.ctor;
+    var intro i64 = constant(ctor.name,b[head(f.prefix)]);
+    intro = applyAll(applyAll(intro,args(f.prefix)),cd.fields);
+    var ty i64 = app(applyAll(f.motive,cd.result),intro);
+    var ihs i64 = 0;
+    var call *Call = cd.calls;
+    while call != nil {
+        ihs = cons(fresh(recursiveArg(g,call,PI)),ihs);
+        call = call.next;
+    }
+    return fresh(telescope(PI,cd.fields,telescope(PI,reverse(ihs),ty)));
+}
+func makeRule(g *Block, cd *Case) i64 {
+    var rhs i64 = applyAll(cd.minor,cd.fields);
+    var call *Call = cd.calls;
+    while call != nil {
+        rhs = app(rhs,recursiveArg(g,call,LAM));
+        call = call.next;
+    }
+    return telescope(LAM,g.common,telescope(LAM,cd.fields,rhs));
+}
+func motives(g *Block) void {
+    var main *Family = g.families[0];
+    var rec *Decl = main.recursor;
+    g.recUs = rec.params;
+    if g.large {
+        if !rec.params || b[rec.params] != g.us { fail("eliminator universe"); }
+        g.elim = a[rec.params];
+    } else if g.recUs != g.us { fail("eliminator universe"); }
+    var i i64 = 0;
+    var common i64 = reverse(g.params);
+    while i < g.count {
+        var f *Family = g.families[i];
+        var ty i64 = telescope(PI,cons(f.major,0),sort(g.elim));
+        f.motive = fresh(telescope(PI,f.indices,ty));
+        common = cons(f.motive,common);
+        i += 1;
+    }
+    i = 0;
+    while i < g.count {
+        var fam *Family = g.families[i];
+        var cd *Case = fam.first;
+        while cd != nil {
+            cd.minor = makeMinor(g,fam,cd);
+            common = cons(cd.minor,common);
+            g.minors += 1;
+            cd = cd.next;
+        }
+        i += 1;
+    }
+    g.common = reverse(common);
+}
+func verifyRec(g *Block, f *Family) void {
+    var d *Decl = f.recursor;
+    var parent *Decl = f.decl;
+    var main *Decl = g.types[0];
+    focus(d);
+    if d.k != main.k { fail("recursor K flag"); }
+    if d.params != g.recUs { fail("recursor universes"); }
+    if d.ni != parent.ni || d.np != main.np { fail("recursor parameters"); }
+    if d.major != length(g.common) + d.ni { fail("recursor minor count"); }
+    var target i64 = app(applyAll(f.motive,f.indices),f.major);
+    var ty i64 = telescope(PI,cons(f.major,0),target);
+    ty = telescope(PI,g.common,telescope(PI,f.indices,ty));
+    // Exact hash-cons identity ignores binder spelling and presentation
+    // hints, but accepts no arbitrary conversion in the trusted rules.
+    if ty != d.ty { mismatch("recursor type",d.ty,ty); }
+    var rule *Rule = d.rules;
+    if g.large {
+        var cd *Case = f.first;
+        while cd != nil {
+            if rule == nil { fail("recursor rule count"); }
+            var ctor *Decl = cd.ctor;
+            if rule.ctor != ctor.name { fail("recursor rule constructor"); }
+            if rule.fields != ctor.fields { fail("recursor rule fields"); }
+            var rhs i64 = makeRule(g,cd);
+            if rule.rhs != rhs { mismatch("recursor rule",rule.rhs,rhs); }
+            rule = rule.next; cd = cd.next;
+        }
+    }
+    if rule != nil { fail("recursor rule count"); }
+}
+func primitiveInd(d *Decl) void {
+    var name *u8 = paths[d.name];
+    if streq(name,"String") {
+        if d.ty != sort(succ(0)) || !d.eta || a[d.ctors] != named("String.ofByteArray") {
+            fail("String primitive");
+        }
+        var mk *Decl = get(a[d.ctors]);
+        if d.params || mk.fields != 2 || tag[mk.ty] != PI ||
+           a[mk.ty] != constant(named("ByteArray"),0) { fail("String byte projection"); }
+        strName = d.name;
+    }
+    if streq(name,"ByteArray") {
+        if d.ty != sort(succ(0)) || d.params || !d.eta || a[d.ctors] != named("ByteArray.mk") {
+            fail("ByteArray primitive");
+        }
+        var pack *Decl = get(a[d.ctors]);
+        var data i64 = app(constant(named("Array"),cons(0,0)),constant(named("UInt8"),0));
+        if pack.ty != pi(data,constant(d.name,0)) { fail("ByteArray data projection"); }
+    }
+    if !streq(name,"Nat") && !streq(name,"Bool") { return; }
+    if d.ty != sort(succ(0)) || d.params || length(d.ctors) != 2 || !d.large {
+        fail("primitive inductive");
+    }
+    var ty i64 = constant(d.name,0);
+    var one *Decl = get(a[d.ctors]);
+    var two *Decl = get(a[b[d.ctors]]);
+    if one.ty != ty { fail("primitive constructor"); }
+    if streq(name,"Nat") {
+        if one.name != named("Nat.zero") || two.name != named("Nat.succ") || two.ty != pi(ty,ty) {
+            fail("Nat constructors");
+        }
+        natName = d.name; zeroName = one.name; succName = two.name;
+    } else {
+        if one.name != named("Bool.false") || two.name != named("Bool.true") || two.ty != ty {
+            fail("Bool constructors");
+        }
+        falseName = one.name; trueName = two.name;
+    }
+}
+func checkBlock(v *Json) void {
+    var g *Block = reserve(160);
+    loadBlock(g,v);
+    var mark i64 = top;
+    formers(g);
+    constructors(g);
+    motives(g);
+    var i i64 = 0;
+    while i < g.count { verifyRec(g,g.families[i]); i += 1; }
+    i = 0;
+    while i < g.capacity { install(g.recs[i]); i += 1; }
+    i = 0;
+    while i < g.original { primitiveInd(g.types[i]); i += 1; }
+    releaseTerms(mark);
+}

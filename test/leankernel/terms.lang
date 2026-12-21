@@ -1,0 +1,35 @@
+include "std/core.lang"
+include "example/leankernel/json.lang"
+include "example/leankernel/terms.lang"
+include "example/leankernel/levels.lang"
+
+func main() i64 {
+    initTerms();
+    var u i64 = param(1);
+    var v i64 = param(2);
+    var w i64 = param(3);
+    if !levelEq(imax(succ(0),u),u) { fail("imax split"); }
+    if leq(maxLevel(u,v),imax(u,v)) { fail("imax zero branch"); }
+    if !leq(imax(u,v),maxLevel(u,v)) { fail("imax upper bound"); }
+    if !levelEq(imax(u,imax(v,w)),imax(maxLevel(u,v),w)) { fail("nested imax"); }
+    if !levelEq(succ(maxLevel(u,v)),maxLevel(succ(v),succ(u))) { fail("successor distribution"); }
+    if leq(succ(u),maxLevel(u,succ(v))) { fail("independent level parameters"); }
+    if !leq(succ(0),maxLevel(u,succ(v))) { fail("successor lower bound"); }
+    var ps i64 = cons(u,cons(v,0));
+    var us i64 = cons(v,cons(u,0));
+    var polyTy i64 = pi(sort(u),sort(imax(u,v)));
+    if subst(polyTy,ps,us) != pi(sort(v),sort(imax(v,u))) { fail("parallel substitution"); }
+
+    var mark i64 = top;
+    var x i64 = fresh(sort(u));
+    var fnTy i64 = pi(x,pi(bv(0),x));
+    var body i64 = abstractOne(fnTy,x);
+    if body != pi(bv(0),pi(bv(0),bv(2))) { fail("binder depth"); }
+    if inst(body,x) != fnTy { fail("open after close"); }
+    if inst(pi(bv(1),bv(2)),x) != pi(bv(0),bv(1)) { fail("index decrement"); }
+    remember(15,x,0,0,1);
+    releaseTerms(mark);
+    if lookup(15,fresh(sort(v)),0,0) { fail("cached local escaped"); }
+    println("level order, substitution and cache checks passed");
+    return 0;
+}
