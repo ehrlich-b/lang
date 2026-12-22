@@ -54,8 +54,13 @@ class BuildOutputTests(unittest.TestCase):
     def test_unknown_operator(self):
         compiler = os.environ.get("C_LANG", "out/lang_next")
         reader = self.directory / "unknown_op"
+        # Keep the reader name "c" so the host accepts C source diagnostics.
+        definitions, marker, _ = (HERE / "translation_unit.lang").read_text().partition("reader c(")
+        self.assertTrue(marker)
+        probe = self.directory / "probe.lang"
+        probe.write_text(definitions + (HERE / "test_unknown_op.lang").read_text())
         subprocess.run(
-            [compiler, "compiler", "unknown_op", HERE / "test_unknown_op.lang", "-o", reader],
+            [compiler, "compiler", "c", probe, "-o", reader],
             cwd=ROOT, env=dict(os.environ, LANGBE="llvm"), check=True, timeout=120,
         )
         self.source.write_text("**")
