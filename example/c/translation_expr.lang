@@ -308,7 +308,7 @@ func cx_word(code *u8) *u8 {
     return ast_bor(ast_int(0), code);
 }
 
-func cx_op_name(op *u8) *u8 {
+func cx_op_name(op *u8, at *PNode) *u8 {
     if streq(op, "+") { return "add_wrap"; }
     if streq(op, "-") { return "sub_wrap"; }
     if streq(op, "*") { return "mul_wrap"; }
@@ -324,7 +324,9 @@ func cx_op_name(op *u8) *u8 {
     if streq(op, "<") { return "lt"; }
     if streq(op, "<=") { return "le"; }
     if streq(op, ">") { return "gt"; }
-    return "ge";
+    if streq(op, ">=") { return "ge"; }
+    cx_error(at, str_concat("unknown C operator ", op));
+    return nil;
 }
 
 func cx_comparison(op *u8) bool {
@@ -405,7 +407,7 @@ func cx_binary(op *u8, l *CxExpr, r *CxExpr, at *PNode) *CxExpr {
     }
     if l.typ.kind == CX_PTR || r.typ.kind == CX_PTR {
         if cmp {
-            return cx_expr(cx_int(), cx_numeric(cx_op_name(op), "i64", "u64", left, right));
+            return cx_expr(cx_int(), cx_numeric(cx_op_name(op, at), "i64", "u64", left, right));
         }
         if l.typ.kind != CX_PTR || r.typ.kind != CX_INT || l.typ.elem.size == 0 ||
            !(streq(op, "+") || streq(op, "-")) {
@@ -419,7 +421,7 @@ func cx_binary(op *u8, l *CxExpr, r *CxExpr, at *PNode) *CxExpr {
     var result *CxType = typ;
     var code *u8 = typ.code;
     if cmp { result = cx_int(); code = "i64"; }
-    var e *CxExpr = cx_expr(result, cx_numeric(cx_op_name(op), code, typ.code, left, right));
+    var e *CxExpr = cx_expr(result, cx_numeric(cx_op_name(op, at), code, typ.code, left, right));
     if l.constant != 0 && r.constant != 0 {
         e.constant = 1;
         e.value = cx_integer_value(result, cx_fold(op, typ, l.value, r.value, at));

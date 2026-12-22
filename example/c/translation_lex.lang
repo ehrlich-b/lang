@@ -4,6 +4,7 @@ var TOK_C_TYPENAME i64 = 101;
 var TOK_C_KEYWORD i64 = 102;
 var TOK_C_WCHAR i64 = 103;
 var TOK_C_WSTRING i64 = 104;
+var TOK_C_XOR_ASSIGN i64 = 105;
 var TOK_C_XOR i64 = 25;
 var cx_source *u8 = nil;
 
@@ -92,6 +93,8 @@ func cx_tokens(text *u8) *u8 {
         } else if cx_match_at(text, length, start, "<<=") || cx_match_at(text, length, start, ">>=") {
             end = start + 3;
         } else if (byte == 38 || byte == 94 || byte == 124) && *(text + start + 1) == 61 {
+            // <c_xor> matches by kind, so only a bare caret may keep that kind.
+            if kind == TOK_C_XOR { kind = TOK_C_XOR_ASSIGN; }
             end = start + 2;
         }
         if kind == TOK_IDENT && cx_keyword(text + start, end - start) { kind = TOK_C_KEYWORD; }

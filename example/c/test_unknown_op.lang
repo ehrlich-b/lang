@@ -1,0 +1,11 @@
+// Exercise the lowering guard with a spelling outside the C grammar.
+include "example/c/translation_unit.lang"
+
+reader unknown_op(text *u8) *u8 {
+    cx_source = text;
+    var op *PNode = pnode_atom(0, text);
+    op.start = 0;
+    op.end = strlen(text);
+    cx_op_name(op.text, op);
+    return ast_program(ast_vec());
+}

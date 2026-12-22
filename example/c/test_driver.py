@@ -1,4 +1,4 @@
-"""Regression tests for the standalone C reader's output handling."""
+"""Regression tests for the standalone C reader's driver and operators."""
 
 import os
 from pathlib import Path
@@ -27,6 +27,44 @@ class BuildOutputTests(unittest.TestCase):
             [sys.executable, "-B", HERE / "driver.py", "build", source, "-o", output],
             cwd=ROOT, capture_output=True, timeout=40,
         )
+
+    def test_xor_assignment(self):
+        cases = {t: f"{t} a = 5; a ^= 3;" for t in (
+            "int", "long", "long long", "int8_t", "uint8_t", "int16_t",
+            "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+        )}
+        cases["array"] = "int v[] = {5}; int i = 0; v[i++] ^= 3; int a = v[0] * i;"
+        cases["pointer"] = "int a = 5; int *p = &a; *p ^= 3;"
+        cases["binary"] = "int a = 5; a = a ^ 3; a += (a >= 7);"
+        reference = self.directory / "reference"
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                self.source.write_text(
+                    '#include <stdio.h>\n#include <stdint.h>\n'
+                    'int main(void) { ' + body +
+                    ' printf("%lld\\n", (long long)a); return 0; }\n'
+                )
+                subprocess.run(["gcc", self.source, "-o", reference], check=True, timeout=10)
+                expected = subprocess.check_output([reference], timeout=3)
+                self.assertEqual(expected, b"6\n")
+                result = self.build(self.source, self.output)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(subprocess.check_output([self.output], timeout=3), expected)
+
+    def test_unknown_operator(self):
+        compiler = os.environ.get("C_LANG", "out/lang_next")
+        reader = self.directory / "unknown_op"
+        subprocess.run(
+            [compiler, "compiler", "unknown_op", HERE / "test_unknown_op.lang", "-o", reader],
+            cwd=ROOT, env=dict(os.environ, LANGBE="llvm"), check=True, timeout=120,
+        )
+        self.source.write_text("**")
+        result = subprocess.run(
+            [reader, self.source, "--emit=llvm", "-o", self.output],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"unknown C operator **", result.stderr)
 
     def test_replaces_output_links_without_writing_through(self):
         for link in (self.output.symlink_to, lambda path: os.link(path, self.output)):
