@@ -9,10 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-
-def run(command):
-    return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=30)
+from limits import cap, compiler as build_compiler, run
 
 
 def readme_examples(work):
@@ -67,24 +64,21 @@ def main():
     parser.add_argument("--fixtures", type=Path, default=Path("test/rattle"))
     parser.add_argument("cases", nargs="*", help="only run these fixture names")
     args = parser.parse_args()
+    cap()
     with tempfile.TemporaryDirectory(prefix="rattle-") as folder:
         work = Path(folder)
-        compiler = args.compiler
-        if compiler is None:
-            compiler = work / "rattle"
-            kernel = os.environ.get("COMPILER", "./out/lang_next")
-            if "COMPILER" not in os.environ:
-                subprocess.run(["make", "build"], check=True)
-            subprocess.run([kernel, "compiler", "rattle", "example/rattle/rattle.lang",
-                            "--runtime", "example/rattle/runtime.lang", "-o", compiler],
-                           env=dict(os.environ, LANGBE="llvm"), check=True)
-
+        compiler = build_compiler(args.compiler, work)
         passed = {}
         failed = 0
         seen = set()
-        for group, minimum in (("accepted", 25), ("rejected", 12), ("runtime", 4), ("readme", 5)):
-            passed[group] = 0
-            fixtures = args.fixtures / group
+        groups = {"accepted": 33, "rejected": 26, "runtime": 4, "readme": 5}
+        suites = [(args.fixtures, group, n) for group, n in groups.items()]
+        if args.fixtures == Path("test/rattle"):
+            for group, minimum in (("accepted", 1), ("rejected", 2), ("runtime", 1)):
+                suites.append((args.fixtures / "v1", group, minimum))
+        for root, group, minimum in suites:
+            passed.setdefault(group, 0)
+            fixtures = root / group
             sources = fixtures
             if group == "readme":
                 if args.cases and not any(case.startswith("readme_") for case in args.cases):
@@ -100,6 +94,12 @@ def main():
                 try:
                     expected = (fixtures / f"{path.stem}.expected").read_bytes()
                     check(compiler, path, expected, work)
+                    # A header must preserve the output of the complete
+                    # unversioned positive corpus, including the README.
+                    if root == Path("test/rattle") and group in ("accepted", "readme"):
+                        explicit = work / path.name
+                        explicit.write_bytes(b"rattle 1\n" + path.read_bytes())
+                        check(compiler, explicit, expected, work)
                 except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                     print(f"FAIL {path}\n{error}", file=sys.stderr)
                     failed += 1

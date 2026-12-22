@@ -3,14 +3,13 @@
 var r_kinds *u8 = nil;
 var r_globals *u8 = nil;
 var r_locals *u8 = nil;
+var r_visible *u8 = nil;
 var r_lambdas *u8 = nil;
 var r_effects *u8 = nil;
-var r_dynamic_effects *u8 = nil;
+var r_requests *u8 = nil;
 var r_scope i64 = 0;
 var r_serial i64 = 0;
 var r_printable *u8 = nil;
-var r_functions *u8 = nil;
-var r_suspends *u8 = nil;
 
 func r_decimal(i i64) *u8 {
     var buf *u8 = alloc(24);
@@ -30,10 +29,14 @@ func r_resolve(t *RType) *RType {
     return t;
 }
 
+// Inferred types form a graph: the same subtree can occur as both
+// argument and result at every level. Walk each node once per query.
+var r_visit i64 = 0;
 func r_occurs(needle *RType, t *RType) bool {
     t = r_resolve(t);
     if t == needle { return true; }
-    if !streq(t.name, "fn") { return false; }
+    if !streq(t.name, "fn") || t.visited == r_visit { return false; }
+    t.visited = r_visit;
     var i i64 = 0;
     while i < vec_len(t.args) {
         if r_occurs(needle, vec_get(t.args, i)) { return true; }
@@ -50,6 +53,7 @@ func r_require(site *RNode, want *RType, got *RType) void {
         if streq(want.name, "?") {
             var tmp *RType = got; got = want; want = tmp;
         }
+        r_visit = r_visit + 1;
         if r_occurs(got, want) { r_error(site, "a function type cannot contain itself"); }
         got.link = want;
         return;
@@ -67,6 +71,7 @@ func r_require(site *RNode, want *RType, got *RType) void {
             i = i + 1;
         }
         r_require(site, want.result, got.result);
+        got.link = want;
     }
 }
 
@@ -103,7 +108,6 @@ func r_declare(n *RNode) void {
     if r_is(n, "fn") {
         r_unique(r_globals, n);
         n.typ = r_signature(n, n.typ);
-        vec_push(r_functions, n);
     }
     if r_is(n, "kind") {
         n.typ = r_type(n.text);
@@ -129,19 +133,19 @@ func r_open() i64 {
 }
 
 func r_close(old i64) void {
-    while vec_len(r_locals) > r_scope { vec_pop(r_locals); }
+    while vec_len(r_locals) > r_scope {
+        var binding *RNode = vec_pop(r_locals);
+        map_set(r_visible, binding.text, binding.previous);
+    }
     r_scope = old;
 }
 
 func r_bind(n *RNode) void {
-    var i i64 = r_scope;
-    while i < vec_len(r_locals) {
-        var other *RNode = vec_get(r_locals, i);
-        if streq(n.text, other.text) {
-            r_error(n, str_concat("duplicate name ", r_quote(n.text)));
-        }
-        i = i + 1;
-    }
+    // Map each spelling to a one-based stack slot. A shadow remembers
+    // which slot to restore when its scope closes.
+    n.previous = map_get(r_visible, n.text);
+    if n.previous > r_scope { r_error(n, str_concat("duplicate name ", r_quote(n.text))); }
+    map_set(r_visible, n.text, vec_len(r_locals) + 1);
     n.symbol = r_fresh();
     n.depth = vec_len(r_lambdas);
     vec_push(r_locals, n);
@@ -155,6 +159,13 @@ func r_bind_params(n *RNode) void {
     }
 }
 
+// A loop iteration, protected body and handler also become functions.
+// Record their lexical dependencies just like a user lambda's.
+func r_begin_capture(n *RNode) void {
+    n.captures = vec_new(2);
+    vec_push(r_lambdas, n);
+}
+
 func r_capture(lam *RNode, binding *RNode) void {
     var i i64 = 0;
     while i < vec_len(lam.captures) {
@@ -166,19 +177,16 @@ func r_capture(lam *RNode, binding *RNode) void {
 }
 
 func r_lookup(n *RNode) *RNode {
-    var i i64 = vec_len(r_locals);
-    while i > 0 {
-        i = i - 1;
-        var b *RNode = vec_get(r_locals, i);
-        if streq(n.text, b.text) {
-            // Pass a grandparent's binding through every intervening lambda.
-            var j i64 = b.depth;
-            while j < vec_len(r_lambdas) {
-                r_capture(vec_get(r_lambdas, j), b);
-                j = j + 1;
-            }
-            return b;
+    var slot i64 = map_get(r_visible, n.text);
+    if slot != 0 {
+        var b *RNode = vec_get(r_locals, slot - 1);
+        // Pass a grandparent's binding through every intervening lambda.
+        var j i64 = b.depth;
+        while j < vec_len(r_lambdas) {
+            r_capture(vec_get(r_lambdas, j), b);
+            j = j + 1;
         }
+        return b;
     }
     if r_is(n, "set") { r_error(n, str_concat("cannot set unbound name ", r_quote(n.text))); }
     if !map_has(r_globals, n.text) { r_error(n, str_concat("unknown name ", r_quote(n.text))); }
@@ -282,7 +290,7 @@ func r_effect_type(n *RNode) *RType {
         t.result = r_type("?");
         map_set(r_effects, n.text, t);
     }
-    if r_is(n, "catch") { n.symbol = r_fresh(); }
+    if r_is(n, "shake") { map_set(r_requests, n.text, 1); }
     return t;
 }
 
@@ -345,9 +353,7 @@ func r_infer(n *RNode, tail *RNode) *RType {
     if r_is(n, "lambda") {
         var old i64 = r_open();
         n.symbol = r_fresh();
-        vec_push(r_functions, n);
-        n.captures = vec_new(2);
-        vec_push(r_lambdas, n);
+        r_begin_capture(n);
         r_bind_params(n);
         var body *RType = r_check(a, nil);
         vec_pop(r_lambdas);
@@ -366,8 +372,10 @@ func r_infer(n *RNode, tail *RNode) *RType {
         return yes;
     }
     if r_is(n, "while") {
+        r_begin_capture(n);
         r_require(a, r_type("Bool"), r_check(a, nil));
         r_check(r_part(n, 1), nil);
+        vec_pop(r_lambdas);
         return r_type("Unit");
     }
     if r_is(n, "let") {
@@ -392,12 +400,17 @@ func r_infer(n *RNode, tail *RNode) *RType {
     }
     if r_is(n, "catch") {
         var t *RType = r_effect_type(n);
-        n.typ = r_check(r_part(n, 2), nil);
+        var body *RNode = r_part(n, 2);
+        r_begin_capture(body);
+        n.typ = r_check(body, nil);
+        vec_pop(r_lambdas);
         var old i64 = r_open();
+        var clause *RNode = r_part(n, 1);
+        r_begin_capture(clause);
         a.typ = vec_get(t.args, 0);
         r_bind(a);
-        var clause *RNode = r_part(n, 1);
         r_require(clause, n.typ, r_check(clause, n));
+        vec_pop(r_lambdas);
         r_close(old);
         return n.typ;
     }
@@ -405,7 +418,6 @@ func r_infer(n *RNode, tail *RNode) *RType {
         if tail == nil { r_error(n, "'resume' must finish a catch handler"); }
         var t *RType = map_get(r_effects, tail.text);
         r_require(a, t.result, r_check(a, nil));
-        n.ref = tail;
         return tail.typ;
     }
     r_error(n, "expected a Rattle expression");
@@ -420,50 +432,9 @@ func r_check(n *RNode, tail *RNode) *RType {
     return t;
 }
 
-// Indirect calls cannot suspend in Lang. Group closures by arity, since a
-// call through a parameter can select any closure with that many arguments.
-// If one member can shake, its whole group needs a direct call path.
-func r_apply_name(count i64) *u8 { return str_concat("rt_apply_", r_decimal(count)); }
-
-func r_may_suspend(n *RNode) bool {
-    if r_is(n, "lambda") { return false; }  // Creating it never runs its body.
-    if r_is(n, "shake") || r_is(n, "catch") { return true; }
-    if r_is(n, "call") {
-        if n.ref == nil {
-            if map_has(r_suspends, r_apply_name(vec_len(n.parts) - 1)) { return true; }
-        } else if map_has(r_suspends, n.ref.symbol) { return true; }
-    }
-    var i i64 = 0;
-    while i < vec_len(n.parts) {
-        if r_may_suspend(r_part(n, i)) { return true; }
-        i = i + 1;
-    }
-    return false;
-}
-
-func r_mark_suspensions() void {
-    r_suspends = map_new();
-    if map_size(r_effects) == 0 { return; }
-    var previous i64 = -1;
-    while previous != map_size(r_suspends) {
-        previous = map_size(r_suspends);
-        var i i64 = 0;
-        while i < vec_len(r_functions) {
-            var f *RNode = vec_get(r_functions, i);
-            var key *u8 = f.symbol;
-            if r_is(f, "lambda") { key = r_apply_name(vec_len(f.params)); }
-            if !map_has(r_suspends, key) && r_may_suspend(r_part(f, 0)) {
-                map_set(r_suspends, key, 1);
-            }
-            i = i + 1;
-        }
-    }
-}
-
-// Follow direct calls from the script once per effect. A catch protects
-// its body, while its handler can still ask the caller for the same effect.
-// An indirect call can choose a different closure each time. If it can
-// suspend here, leave a last-resort handler for this effect at run time.
+// Follow direct calls from the script once per request. A catch protects
+// its body. The clause runs outside that catch. Calls through values are
+// checked dynamically by the same lookup that dispatches a shake.
 func r_check_requests(n *RNode, name *u8, visited *u8) void {
     if r_is(n, "fn") || r_is(n, "lambda") { return; }
     if r_is(n, "catch") && streq(n.text, name) {
@@ -472,9 +443,6 @@ func r_check_requests(n *RNode, name *u8, visited *u8) void {
     }
     if r_is(n, "shake") && streq(n.text, name) {
         r_error(n, str_concat("expected a catch for ", name));
-    }
-    if r_is(n, "call") && n.ref == nil && map_has(r_suspends, r_apply_name(vec_len(n.parts) - 1)) {
-        map_set(r_dynamic_effects, name, 1);
     }
     if r_is(n, "call") && n.ref != nil && r_is(n.ref, "fn") && !map_has(visited, n.ref.symbol) {
         map_set(visited, n.ref.symbol, 1);
@@ -493,11 +461,11 @@ func r_check_program(program *RNode) void {
     r_kinds = map_new();
     r_globals = map_new();
     r_effects = map_new();
-    r_dynamic_effects = map_new();
+    r_requests = map_new();
     r_locals = vec_new(8);
+    r_visible = map_new();
     r_lambdas = vec_new(4);
     r_printable = vec_new(8);
-    r_functions = vec_new(8);
     var i i64 = 0;
     while i < vec_len(program.parts) {
         r_declare(r_part(program, i));
@@ -524,8 +492,7 @@ func r_check_program(program *RNode) void {
         i = i + 1;
     }
     r_check(program, nil);
-    r_mark_suspensions();
-    var effects *u8 = map_keys(r_effects);
+    var effects *u8 = map_keys(r_requests);
     i = 0;
     while i < vec_len(effects) {
         r_check_requests(program, vec_get(effects, i), map_new());

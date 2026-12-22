@@ -1,4 +1,5 @@
-// A Rattle file is a script with file-wide function and kind declarations.
+// Select the language before parsing declarations or imposing typing rules.
+// Keep the original buffer and offsets, including the optional header.
 include "std/ast.lang"
 include "std/tok.lang"
 include "std/prec.lang"
@@ -6,8 +7,48 @@ include "example/rattle/syntax.lang"
 include "example/rattle/check.lang"
 include "example/rattle/lower.lang"
 
-reader rattle(text *u8) *u8 {
-    var program *RNode = r_parse(text);
+func r_version() i64 {
+    // "rattle" is still an ordinary name, including in rattle(...).
+    var input *u8 = r_scan.input;
+    var i i64 = 0;
+    while input[i] == ' ' || input[i] == '\t' { i = i + 1; }
+    var word *u8 = "rattle";
+    while *word != 0 {
+        if input[i] != *word { return 1; }
+        i = i + 1; word = word + 1;
+    }
+    if input[i] != ' ' && input[i] != '\t' { return 1; }
+    while input[i] == ' ' || input[i] == '\t' { i = i + 1; }
+    var start i64 = i;
+    if input[i] == 0 || input[i] == '\n' || input[i] == '\r' || input[i] == '#' || input[i] == '(' {
+        return 1;
+    }
+    while input[i] != 0 && !tok_is_space(input[i]) && input[i] != '#' { i = i + 1; }
+    if i - start > 64 {
+        r_error(r_node("version", "", start, i), "unsupported Rattle version (supported versions: 1)");
+    }
+    var version *u8 = str_dup_n(input + start, i - start);
+    if !streq(version, "1") {
+        r_error(r_node("version", version, start, i),
+            str_concat("unsupported Rattle version ", str_concat(version, " (supported versions: 1)")));
+    }
+    while input[i] == ' ' || input[i] == '\t' { i = i + 1; }
+    if input[i] != 0 && input[i] != '\n' && input[i] != '\r' && input[i] != '#' {
+        r_error(r_node("version", version, i, i), "expected a new line after the Rattle version");
+    }
+    r_scan.pos = i;
+    return 1;
+}
+
+func r_v1() *u8 {
+    var program *RNode = r_parse();
     r_check_program(program);
     return r_lower(program);
+}
+
+reader rattle(text *u8) *u8 {
+    r_scan = tok_new_state(text);
+    var version i64 = r_version();
+    if version == 1 { return r_v1(); }
+    return nil;
 }

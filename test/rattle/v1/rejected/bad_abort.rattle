@@ -1,0 +1,1 @@
+catch A(x) -> false in 1 end

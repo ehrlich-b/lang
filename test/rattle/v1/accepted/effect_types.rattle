@@ -1,0 +1,6 @@
+kind Answer = Yes | No
+let answer = catch Check(x) -> resume Yes in
+  shake Check("hello")
+end
+say match answer with Yes -> true | No -> false end
+say catch Prompt(p) -> resume "yes" in shake Prompt(42) end

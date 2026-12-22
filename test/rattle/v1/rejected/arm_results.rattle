@@ -1,0 +1,2 @@
+kind Side = L | R
+say match R with L -> true | R -> 0 end

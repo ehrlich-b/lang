@@ -1,0 +1,2 @@
+kind K = C(x: Int, y: Int)
+say match C(1, 2) with C(a, a) -> a end

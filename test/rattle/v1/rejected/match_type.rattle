@@ -1,0 +1,1 @@
+say match 1 with A -> 1 end

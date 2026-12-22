@@ -1,0 +1,3 @@
+let id = \x -> x
+say id(1)
+say id(true)

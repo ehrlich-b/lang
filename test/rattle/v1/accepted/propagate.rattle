@@ -1,0 +1,17 @@
+rattle 1
+fn visit(f: fn(Int) -> Int) -> Int do
+  while true do
+    say 1 + f(5)
+  end
+  0
+end
+let calls = 0
+say catch A(x) ->
+  set calls = calls + 1
+  x
+in
+  catch B(y) -> resume shake A(y+1) in
+    visit(\n -> shake B(n))
+  end
+end
+say calls

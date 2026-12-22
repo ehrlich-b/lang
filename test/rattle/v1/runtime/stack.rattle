@@ -1,0 +1,2 @@
+fn loop(n: Int) -> Int = 1 + loop(n+1)
+say loop(0)

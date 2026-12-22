@@ -1,0 +1,2 @@
+kind T = A
+say A == A

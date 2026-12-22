@@ -1,0 +1,2 @@
+fn run(f: fn(Int) -> Int) -> Int = f(1)
+say run(\ -> 2)

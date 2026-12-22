@@ -1,0 +1,16 @@
+rattle 1
+kind D =
+  A() |
+  B(v: Int)
+fn choose(d: D, f: fn(Int, Int) -> Int) -> Int do
+  match d with
+  | A -> 0
+  | B(v) ->
+    f(v, -1)
+  end
+end
+let product = \(x: Int, y) ->
+  x * y
+say choose(B(5), product)
+say choose(A, product)
+say !(1 == 2) && 1 <= 2 || 1 >= 3

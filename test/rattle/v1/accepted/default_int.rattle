@@ -1,0 +1,1 @@
+say catch Missing(x) -> resume x in 7 end

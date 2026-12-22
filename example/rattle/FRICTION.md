@@ -1,41 +1,56 @@
 # How Rattle uses Lang
 
-Rattle checks types before building the shared syntax tree. Each checked
-value fits in one 64-bit word. This lets a function pass an integer, a
-Boolean, a string address, a closure or a tagged value through the same
-effect interface. The compiler checks that every use of an effect agrees
-on both the question type and the answer type.
+[The checker](check.lang) resolves names and unifies types before
+[lowering](lower.lang) builds the shared AST. Each Rattle value fits in one
+64-bit word. This lets a function pass an integer, Boolean, string address,
+closure or tagged value through the same call interface. The type checker
+enforces the actual signature at every direct and indirect call.
 
-- **Several fields in one case.** A Lang enum variant has one payload.
-  A Rattle constructor puts its fields in an array and stores the address
-  in that payload. Even an empty case has a nonzero address. The constructor
-  copies the two-word enum to the heap so it can outlive the call.
-- **Resuming from a match.** Lang can suspend in the branches of an
-  `if` statement. A native `match` expression cannot suspend inside an
-  arm. Rattle evaluates the subject once and uses `ast_match` to extract
-  the fields or return zero on a mismatch. It then runs the selected arm
-  in its own branch. The final action can resume the active handler there.
-  See [a handler with two cases](../../test/rattle/accepted/handler_match.rattle).
-- **Shared bindings.** Lang lambdas copy their captures. Rattle puts each
-  captured binding in a shared cell so `set` is visible in sibling closures
-  and in the original scope. Cells, closures and constructed values live
-  until the program exits. Repeated allocation can exhaust memory.
-- **A closure that shakes.** Lang needs a direct call path to a function
-  that can suspend. Rattle follows calls until it knows which functions
-  and closure argument counts can reach an effect. Ordinary closures use
-  native calls. For an affected argument count, the native closure gives
-  the caller its captured cells and the identity of its body. The caller
-  then enters that body by name. [This example](../../test/rattle/accepted/suspended_closure.rattle)
-  passes both kinds of closure to the same function.
+## Kinds and mutable bindings
 
-A handler can answer once as its final action. Lang does not copy a
-suspended computation for a second answer. [The quiz](../../test/rattle/accepted/answers.rattle)
-runs twice with different answers instead.
+A Lang enum variant has one payload. A Rattle constructor stores its fields
+in an array and puts that address in the payload. Even a nullary variant
+has a nonzero address. The constructor copies its two-word enum to the heap
+so it can outlive the call.
 
-The compiler reports missing handlers along direct calls from the script.
-A call through a variable can choose a different closure each time. When
-that call could leave a request unanswered, Rattle adds an outer handler.
-It runs only if no closer handler answers. The request records its file,
-line, byte column and effect name after evaluating its argument. The
-handler runs immediately, so a nested request cannot change the location
-before the handler reports it.
+A match evaluates its subject once. Each tag test extracts the payload or
+zero on mismatch. Independent tests keep large matches shallow. Exactly one
+arm runs, and its final action can [resume a handler](../../test/rattle/accepted/handler_match.rattle).
+
+An escaping lambda needs the same mutable binding as its siblings. A lifted
+function takes an environment containing its entry point and one word per
+captured cell. Even a grandparent's cell travels through the intermediate
+environments. A [loop step](../../test/rattle/v1/accepted/cells.rattle)
+gets fresh locals on each call. Returning from it releases the native stack
+storage used by that iteration, including temporaries at `-O0`.
+
+## Why a final resume can use an ordinary return
+
+The [one-shot rule](SPEC.md#effects) means there is no work to do after
+resuming and no way to store a continuation. A shake can keep its caller's
+frames alive, call the handler and take its return value as the answer.
+This also works through a [higher-order call](../../test/rattle/accepted/suspended_closure.rattle).
+The native runtime uses the following protocol.
+
+1. A catch links a stack record containing its name, handler and previous
+   record. Its protected body runs in a separate function. This keeps core
+   tree depth independent of the number of nested catches.
+2. A shake evaluates its payload and looks up the nearest matching record.
+   During the handler call, lookup starts at the selected record's parent.
+   The caller restores its previous search path on return.
+3. A tail resume returns the answer. Falling off the end of a handler marks
+   its own catch record as the target of an early exit and returns the
+   replacement result. Immediately after a call that can transmit that
+   result, generated code checks for a pending exit. It propagates the
+   result before starting the next operand. Only the target activation
+   consumes the exit, even for [nested requests](../../test/rattle/v1/accepted/propagate.rattle).
+
+The runtime is single-threaded. Handler records stay on live stacks and
+their environments and loop-step environments are freed by their owners.
+Captured cells, user closures and constructed values can survive until exit.
+Repeated allocation can exhaust memory.
+
+The compiler rejects unanswered requests along direct calls from the script.
+For a dynamically selected closure, lookup failure reports the original shake
+location. A line-start index maps source byte offsets to diagnostics without
+rescanning the file for every lifted function.

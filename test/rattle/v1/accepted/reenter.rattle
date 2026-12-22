@@ -1,0 +1,6 @@
+rattle 1
+say catch Q(x) -> resume x + 10 in
+  catch Q(x) -> resume shake Q(x + 1) in
+    shake Q(2) + shake Q(4)
+  end
+end

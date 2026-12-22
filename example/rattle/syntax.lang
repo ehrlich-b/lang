@@ -6,6 +6,7 @@ struct RType {
     args *u8;
     result *RType;
     link *RType;
+    visited i64;
 }
 
 struct RNode {
@@ -21,17 +22,19 @@ struct RNode {
     captures *u8;
     depth i64;
     shared i64;
+    height i64;
+    previous i64;
 }
 
 func r_type(name *u8) *RType {
-    var t *RType = alloc(32);
+    var t *RType = alloc(40);
     t.name = name;
     if streq(name, "fn") { t.args = vec_new(2); }
     return t;
 }
 
 func r_node(tag *u8, text *u8, start i64, end i64) *RNode {
-    var n *RNode = alloc(96);
+    var n *RNode = alloc(112);
     n.tag = tag; n.text = text; n.start = start; n.end = end;
     n.parts = vec_new(2);
     return n;
@@ -39,7 +42,20 @@ func r_node(tag *u8, text *u8, start i64, end i64) *RNode {
 
 func r_part(n *RNode, i i64) *RNode { return vec_get(n.parts, i); }
 func r_is(n *RNode, tag *u8) bool { return streq(n.tag, tag); }
-func r_add(n *RNode, child *RNode) void { vec_push(n.parts, child); }
+// Iterative parsing of infix and call chains can still produce deep trees.
+func r_add(n *RNode, child *RNode) void {
+    if child.height >= 2048 { r_error(n, "expression tree too deep"); }
+    if n.height <= child.height { n.height = child.height + 1; }
+    vec_push(n.parts, child);
+}
+
+var r_nesting i64 = 0;
+var r_tokens i64 = 0;
+func r_enter() void {
+    if r_nesting >= 3072 { r_error(r_here("token"), "syntax nested too deeply"); }
+    r_nesting = r_nesting + 1;
+}
+func r_leave() void { r_nesting = r_nesting - 1; }
 
 var r_scan *Tokenizer = nil;
 var r_prec *PrecTable = nil;
@@ -80,6 +96,11 @@ func r_next() void {
         }
     }
     r_word = tok_text(r_scan);
+    r_tokens = r_tokens + 1;
+    if r_tokens > 120000 && !r_at("") { r_error(r_here("token"), "too many tokens"); }
+    if tok_kind(r_scan) == TOK_IDENT && tok_text_len(r_scan) > 1024 {
+        r_error(r_here("token"), "name longer than 1024 bytes");
+    }
     if r_at("/") && tok_peek_char(r_scan) == '*' {
         r_error(r_here("token"), "use '#' to start a comment");
     }
@@ -121,6 +142,7 @@ func r_name(tag *u8) *RNode {
 
 func r_annotation() *RType {
     if r_take("fn") {
+        r_enter();
         var t *RType = r_type("fn");
         r_expect("(");
         if !r_take(")") {
@@ -132,6 +154,7 @@ func r_annotation() *RType {
         }
         r_expect("->");
         t.result = r_annotation();
+        r_leave();
         return t;
     }
     var name *RNode = r_name("type");
@@ -301,6 +324,7 @@ func r_atom() *RNode {
 }
 
 func r_expr(min_level i64) *RNode {
+    r_enter();
     var left *RNode = r_atom();
     while r_take("(") {
         var call *RNode = r_node("call", left.text, left.start, left.end);
@@ -327,6 +351,7 @@ func r_expr(min_level i64) *RNode {
         r_add(op, r_expr(level + 1));
         left = op;
     }
+    r_leave();
     return left;
 }
 
@@ -342,9 +367,11 @@ func r_statement() *RNode {
     var n *RNode = r_here(r_word);
     if r_take("say") { r_add(n, r_expr(1)); return n; }
     if r_take("while") {
+        r_enter();
         r_add(n, r_expr(1));
         r_expect("do");
         r_add(n, r_sequence("end"));
+        r_leave();
         r_expect("end");
         return n;
     }
@@ -401,7 +428,9 @@ func r_sequence(stop *u8) *RNode {
     return block;
 }
 
-func r_parse(text *u8) *RNode {
+func r_parse() *RNode {
+    r_nesting = 0;
+    r_tokens = 0;
     r_annotations = vec_new(8);
     r_prec = prec_new();
     prec_left(r_prec, "||");
@@ -410,7 +439,6 @@ func r_parse(text *u8) *RNode {
     prec_left(r_prec, "< <= > >=");
     prec_left(r_prec, "+ -");
     prec_left(r_prec, "* / %");
-    r_scan = tok_new_state(text);
     r_scan.comment_line = "#";
     r_scan.comment_open = nil;
     r_scan.comment_close = nil;

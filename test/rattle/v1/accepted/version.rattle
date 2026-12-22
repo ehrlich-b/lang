@@ -1,0 +1,3 @@
+rattle 1 # file header
+let rattle = 41
+say rattle + 1

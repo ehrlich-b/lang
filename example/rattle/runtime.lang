@@ -7,7 +7,7 @@ func rt_say_Bool(value i64) void {
     if value { println("true"); } else { println("false"); }
 }
 
-// Lang captures by value. Sharing a cell gives every closure and the
+// Sharing a cell gives every closure and the
 // original scope the same binding, even after the creating function exits.
 func rt_cell(value i64) *i64 {
     var cell *i64 = alloc(8);
@@ -22,19 +22,102 @@ func rt_write(cell *i64, value i64) void { *cell = value; }
 func rt_keep(value *u8) *u8 { return memcpy(alloc(16), value, 16); }
 func rt_field(fields *i64, index i64) i64 { return fields[index]; }
 
-// A closure whose body can suspend exposes its captured cells to the
-// direct caller. A negative slot asks which body to enter.
-func rt_capture(env closure(i64) i64, slot i64) i64 { return env(slot); }
+// Avoid LLVM signed division overflow, including for remainder. Negation
+// wraps, as do addition, subtraction and multiplication.
+func rt_div(a i64, b i64) i64 {
+    if b == -1 { return 0 - a; }
+    return a / b;
+}
+func rt_mod(a i64, b i64) i64 {
+    if b == -1 { return 0; }
+    return a % b;
+}
 
-// Dispatch is synchronous. Once the argument is ready, no other request
-// can intervene before the chosen handler starts. Keep the payload intact.
-var rt_request_error *u8 = nil;
-func rt_request(value i64, message *u8) i64 {
-    rt_request_error = message;
+// Linux x86-64, with the usual 8 MiB stack or larger. Keep headroom for
+// one more frame, the diagnostic and libc. No bookkeeping on early exits.
+var rt_base i64 = 0;
+func rt_start() void {
+    var anchor i64 = 0;
+    rt_base = &anchor;
+}
+func rt_guard(message *u8) void {
+    var anchor i64 = 0;
+    var here i64 = &anchor;
+    if rt_base - here >= 4194304 {
+        eprintln(message);
+        exit(1);
+    }
+}
+
+// An environment contains its entry point followed by shared cells.
+// Loop steps and handlers cannot escape, so their owners can free them.
+func rt_environment(code i64, count i64) *i64 {
+    var env *i64 = alloc(8 + 8 * count);
+    env[0] = code;
+    return env;
+}
+func rt_capture(env *i64, index i64, cell i64) void { env[index] = cell; }
+
+// A pending abort travels back through ordinary calls to exactly the
+// activation that handled the request, even for recursive catches.
+struct RtHandler {
+    previous *RtHandler;
+    name *u8;
+    clause *i64;
+}
+var rt_current *RtHandler = nil;
+var rt_target *RtHandler = nil;
+func rt_aborting() bool { return rt_target != nil; }
+func rt_stop(owner *RtHandler, value i64) i64 {
+    rt_target = owner;
     return value;
 }
-func rt_unhandled() i64 {
-    eprintln(rt_request_error);
+
+func rt_catch(name *u8, clause *i64, body *i64) i64 {
+    var h RtHandler;
+    h.previous = rt_current;
+    h.name = name;
+    h.clause = clause;
+    rt_current = &h;
+    var enter fn(*i64) i64 = cast(fn(*i64) i64, body[0]);
+    var result i64 = enter(body);
+    rt_current = h.previous;
+    if rt_target == &h { rt_target = nil; }
+    free(clause);
+    free(body);
+    return result;
+}
+
+func rt_shake(name *u8, payload i64, message *u8) i64 {
+    var saved *RtHandler = rt_current;
+    var h *RtHandler = saved;
+    while h != nil {
+        if streq(h.name, name) {
+            // The handler runs outside its own prompt. A tail resume is
+            // just a return to this still-live call. No stack is copied.
+            rt_current = h.previous;
+            var env *i64 = h.clause;
+            var reply fn(*i64, *RtHandler, i64) i64 = cast(fn(*i64, *RtHandler, i64) i64, env[0]);
+            var value i64 = reply(env, h, payload);
+            rt_current = saved;
+            return value;
+        }
+        h = h.previous;
+    }
+    eprintln(message);
     exit(1);
-    return 1;
+    return 0;
+}
+
+// The step owns all per-iteration locals, including compiler temporaries.
+// Keep the driver itself free of loop-local stack allocations.
+func rt_while(env *i64) i64 {
+    var step fn(*i64) i64 = cast(fn(*i64) i64, env[0]);
+    var again i64 = 1;
+    while again != 0 {
+        again = step(env);
+        if rt_aborting() { free(env); return again; }
+    }
+    free(env);
+    return 0;
 }

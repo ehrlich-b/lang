@@ -1,0 +1,2 @@
+fn f() -> Int = 0
+let g = f

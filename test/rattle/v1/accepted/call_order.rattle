@@ -1,0 +1,7 @@
+let f = \x -> x + 10
+let replace = \ -> do
+  set f = \x -> x + 20
+  1
+end
+say f(replace())
+say f(1)

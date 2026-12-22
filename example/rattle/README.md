@@ -51,5 +51,5 @@ fn ask(q: Str) -> Int = shake Ask(q)
 say catch Ask(q) -> resume 42 in ask("How many?") + 1 end
 ```
 
-Run `./test/rattle/run.py` to check these examples and the test programs.
-Rattle has no imports, floats or garbage collector yet.
+Check the samples with `./test/rattle/run.py`. The [Rattle 1 reference](SPEC.md)
+covers the optional `rattle 1` header and limits. There are no imports, floats or garbage collector.

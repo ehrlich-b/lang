@@ -1,0 +1,4 @@
+rattle(3)
+fn rattle(n: Int) -> Unit do say n end
+let _t2 = 'Rattle\'s'
+say _t2

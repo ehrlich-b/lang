@@ -1,7 +1,15 @@
 // Lower checked trees to the shared AST. Expressions append their work to
 // the surrounding block in source order and return a stable value.
 var r_decls *u8 = nil;
-var r_apply_names *u8 = nil;
+var r_branches i64 = 0;
+var r_lines *u8 = nil;
+
+// Preserve headroom for the core nodes surrounding each branch. Lifted
+// bodies start a fresh tree, even inside deeply nested catches.
+func r_branch(n *RNode) void {
+    if r_branches >= 120 { r_error(n, "branches nested too deeply"); }
+    r_branches = r_branches + 1;
+}
 
 func r_span(n *RNode, node *u8) *u8 { return ast_span(node, n.start, n.end); }
 
@@ -16,8 +24,7 @@ func r_local(n *RNode, value *u8) *u8 {
     return r_span(n, ast_var(n.symbol, ast_type_i64(), value));
 }
 
-func r_formals(n *RNode, out *u8) *u8 {
-    var params *u8 = ast_vec();
+func r_formals(n *RNode, params *u8, out *u8) void {
     var i i64 = 0;
     while i < vec_len(n.params) {
         var p *RNode = vec_get(n.params, i);
@@ -29,12 +36,13 @@ func r_formals(n *RNode, out *u8) *u8 {
         ast_push(params, ast_param(name, ast_type_i64()));
         i = i + 1;
     }
-    return params;
 }
 
 func r_function(n *RNode) void {
     var code *u8 = ast_vec();
-    var params *u8 = r_formals(n, code);
+    r_guard(n, code);
+    var params *u8 = ast_vec();
+    r_formals(n, params, code);
     var result *u8 = r_value(r_part(n, 0), code);
     ast_push(code, ast_return(result));
     ast_push(r_decls, r_span(n, ast_func(n.symbol, params, ast_type_i64(), ast_block(code))));
@@ -53,7 +61,8 @@ func r_kind(n *RNode) void {
     while i < vec_len(n.parts) {
         var v *RNode = r_part(n, i);
         var code *u8 = ast_vec();
-        var params *u8 = r_formals(v, code);
+        var params *u8 = ast_vec();
+        r_formals(v, params, code);
         // Even a nullary constructor has a non-null payload. A failed
         // pattern can then return zero without reserving any Rattle value.
         var size i64 = vec_len(v.params) * 8;
@@ -76,103 +85,47 @@ func r_kind(n *RNode) void {
     }
 }
 
-func r_closure_type(arity i64) *u8 {
-    var args *u8 = ast_vec();
-    while ast_vec_len(args) < arity { ast_push(args, ast_type_i64()); }
-    return ast_type_closure(args, ast_type_i64());
-}
-
-// Keep the native closure type inside a maker and an application function.
-// The caller can then keep the resulting word across a shake.
-func r_lambda(n *RNode) *u8 {
+// All lifted bodies take their environment as the first argument. Only
+// the entry point knows the layout. A call through a value needs just its
+// statically checked arity, regardless of which effects the body uses.
+func r_lift(n *RNode, payload *RNode, out *u8) *u8 {
+    var enclosing i64 = r_branches;
+    r_branches = 0;
+    var entry *u8 = r_fresh();
     var code *u8 = ast_vec();
-    var params *u8 = r_formals(n, code);
-    var result *u8 = r_value(r_part(n, 0), code);
-    ast_push(code, ast_return(result));
-    var arity i64 = vec_len(n.params);
-    var lifted bool = map_has(r_suspends, r_apply_name(arity));
-    var access *u8 = ast_vec();
-    var captures *u8 = ast_vec();
-    var values *u8 = ast_vec();
+    r_guard(n, code);
+    var params *u8 = ast_vec();
+    ast_push(params, ast_param("env", ast_type_i64()));
+    var env *u8 = r_temp(out, ast_call2("rt_environment", ast_addr(ast_ident(entry)), ast_int(vec_len(n.captures))));
     var i i64 = 0;
     while i < vec_len(n.captures) {
         var b *RNode = vec_get(n.captures, i);
-        ast_push(captures, ast_param(b.symbol, ast_type_i64()));
-        ast_push(values, ast_ident(b.symbol));
-        if lifted {
-            ast_push(params, ast_param(b.symbol, ast_type_i64()));
-            ast_push(access, ast_if_then(ast_eq(ast_ident("slot"), ast_int(i)),
-                ast_block1(ast_return(ast_ident(b.symbol)))));
-        }
+        var slot *u8 = ast_int(i + 1);
+        ast_push(out, ast_expr_stmt(ast_call3("rt_capture", env, slot, ast_ident(b.symbol))));
+        ast_push(code, ast_var(b.symbol, ast_type_i64(), ast_call2("rt_field", ast_ident("env"), slot)));
         i = i + 1;
     }
-    if lifted {
-        // The native closure holds the cells and identifies its body by
-        // source offset. Dispatch calls that body by name, so Lang can see
-        // the complete path from shake to catch.
-        ast_push(r_decls, r_span(n, ast_func(n.symbol, params, ast_type_i64(), ast_block(code))));
-        ast_push(access, ast_return(ast_int(n.start)));
-        params = ast_vec();
-        ast_push(params, ast_param("slot", ast_type_i64()));
-        code = access;
-        arity = 1;
-    }
-    var lam *u8 = ast_lambda(params, ast_type_i64(), ast_block(code));
-    var maker *u8 = r_fresh();
-    var body *u8 = ast_vec();
-    ast_push(body, ast_var("closure_value", r_closure_type(arity), lam));
-    ast_push(body, ast_return(ast_ident("closure_value")));
-    ast_push(r_decls, r_span(n, ast_func(maker, captures, ast_type_i64(), ast_block(body))));
-    return ast_call_named(maker, values);
-}
-
-func r_dispatch(arity i64, args *u8) *u8 {
-    var body *u8 = ast_vec();
-    var which *u8 = r_temp(body, ast_call2("rt_capture", ast_ident("callee"), ast_int(-1)));
-    var i i64 = 0;
-    while i < vec_len(r_functions) {
-        var f *RNode = vec_get(r_functions, i);
-        if r_is(f, "lambda") && vec_len(f.params) == arity {
-            var actual *u8 = ast_vec();
-            var j i64 = 0;
-            while j < arity {
-                ast_push(actual, ast_vec_get(args, j));
-                j = j + 1;
-            }
-            j = 0;
-            while j < vec_len(f.captures) {
-                ast_push(actual, ast_call2("rt_capture", ast_ident("callee"), ast_int(j)));
-                j = j + 1;
-            }
-            var call *u8 = ast_call_named(f.symbol, actual);
-            ast_push(body, ast_if_then(ast_eq(which, ast_int(f.start)), ast_block1(ast_return(call))));
-        }
-        i = i + 1;
-    }
-    ast_push(body, ast_expr_stmt(ast_call1("exit", ast_int(1))));
-    ast_push(body, ast_return(ast_int(0)));
-    return ast_block(body);
-}
-
-func r_apply(arity i64) *u8 {
-    var name *u8 = r_apply_name(arity);
-    if map_has(r_apply_names, name) { return name; }
-    map_set(r_apply_names, name, 1);
-    var params *u8 = ast_vec();
-    var args *u8 = ast_vec();
-    var typ *u8 = r_closure_type(arity);
-    if map_has(r_suspends, name) { typ = ast_type_i64(); }
-    ast_push(params, ast_param("callee", typ));
-    while ast_vec_len(args) < arity {
-        var arg *u8 = r_fresh();
-        ast_push(params, ast_param(arg, ast_type_i64()));
-        ast_push(args, ast_ident(arg));
-    }
-    var body *u8 = nil;
-    if map_has(r_suspends, name) { body = r_dispatch(arity, args); }
-    else { body = ast_block1(ast_return(ast_call_named("callee", args))); }
-    ast_push(r_decls, ast_func(name, params, ast_type_i64(), body));
-    return name;
+    var result *u8 = nil;
+    if r_is(n, "lambda") {
+        r_formals(n, params, code);
+        result = r_value(r_part(n, 0), code);
+    } else if r_is(n, "while") {
+        var cond *u8 = r_value(r_part(n, 0), code);
+        ast_push(code, ast_if_then(ast_not(cond), ast_block1(ast_return(ast_int(0)))));
+        r_into(r_part(n, 1), code, nil);
+        result = ast_int(1);
+    } else if payload != nil {
+        ast_push(params, ast_param("owner", ast_type_i64()));
+        ast_push(params, ast_param("payload", ast_type_i64()));
+        ast_push(code, r_local(payload, ast_ident("payload")));
+        // A resume has already returned. Only a clause that falls through
+        // discards the caller's remaining computation.
+        result = ast_call2("rt_stop", ast_ident("owner"), r_value(n, code));
+    } else { result = r_value(n, code); }
+    ast_push(code, ast_return(result));
+    ast_push(r_decls, r_span(n, ast_func(entry, params, ast_type_i64(), ast_block(code))));
+    r_branches = enclosing;
+    return env;
 }
 
 func r_call(n *RNode, out *u8) *u8 {
@@ -180,8 +133,13 @@ func r_call(n *RNode, out *u8) *u8 {
     var name *u8 = nil;
     if n.ref != nil { name = n.ref.symbol; }
     else {
-        name = r_apply(vec_len(n.parts) - 1);
-        ast_push(args, r_value(r_part(n, 0), out));
+        var env *u8 = r_value(r_part(n, 0), out);
+        ast_push(args, env);
+        var types *u8 = ast_vec();
+        while ast_vec_len(types) < vec_len(n.parts) { ast_push(types, ast_type_i64()); }
+        name = r_fresh();
+        ast_push(out, ast_var(name, ast_type_func(types, ast_type_i64()),
+            ast_call2("rt_field", env, ast_int(0))));
     }
     var i i64 = 1;
     while i < vec_len(n.parts) {
@@ -189,6 +147,16 @@ func r_call(n *RNode, out *u8) *u8 {
         i = i + 1;
     }
     return ast_call_named(name, args);
+}
+
+// Propagate an abort before evaluating even the next operand. A normal
+// answer (including zero) has no pending target.
+func r_result(n *RNode, out *u8, call *u8) *u8 {
+    var result *u8 = r_temp(out, r_span(n, call));
+    if map_size(r_requests) != 0 {
+        ast_push(out, ast_if_then(ast_call0("rt_aborting"), ast_block1(ast_return(result))));
+    }
+    return result;
 }
 
 func r_binary(n *RNode, out *u8) *u8 {
@@ -200,7 +168,9 @@ func r_binary(n *RNode, out *u8) *u8 {
         var test *u8 = result;
         if streq(n.text, "||") { test = ast_not(test); }
         var branch *u8 = ast_vec();
+        r_branch(n);
         r_into(b, branch, result);
+        r_branches = r_branches - 1;
         ast_push(out, ast_if_then(test, ast_block(branch)));
         return r_span(n, result);
     }
@@ -209,15 +179,16 @@ func r_binary(n *RNode, out *u8) *u8 {
     if streq(r_resolve(a.typ).name, "Str") {
         value = ast_call2("streq", left, right);
         if streq(n.text, "!=") { value = ast_not(value); }
-    } else { value = ast_binop(n.text, left, right); }
+    } else if streq(n.text, "/") { value = ast_call2("rt_div", left, right); }
+    else if streq(n.text, "%") { value = ast_call2("rt_mod", left, right); }
+    else { value = ast_binop(n.text, left, right); }
     // Finish this operation before a later operand or argument can shake.
     // Even arithmetic with constant operands can trap.
     return r_temp(out, r_span(n, value));
 }
 
-// A native match extracts one payload. Keep the arm's control flow outside
-// that expression: a suspension or tail resume belongs to the surrounding
-// handler, and only the selected branch gets to evaluate it.
+// The subject is stable and exactly one tag matches. Independent tests
+// keep the core tree shallow even for very wide kinds.
 func r_arm(n *RNode, i i64, subject *u8, out *u8, dest *u8) void {
     var arm *RNode = r_part(n, i);
     var variant *RNode = arm.ref;
@@ -227,8 +198,7 @@ func r_arm(n *RNode, i i64, subject *u8, out *u8, dest *u8) void {
     ast_push(cases, ast_match_case(pattern, ast_ident(binding)));
     ast_push(cases, ast_match_case(ast_pattern_wildcard(), ast_int(0)));
     var fields *u8 = r_temp(out, r_span(arm, ast_match(subject, cases)));
-    var yes *u8 = out;
-    if i + 1 < vec_len(n.parts) { yes = ast_vec(); }
+    var yes *u8 = ast_vec();
     var j i64 = 0;
     while j < vec_len(arm.params) {
         var p *RNode = vec_get(arm.params, j);
@@ -236,54 +206,50 @@ func r_arm(n *RNode, i i64, subject *u8, out *u8, dest *u8) void {
         j = j + 1;
     }
     r_into(r_part(arm, 0), yes, dest);
-    // Exhaustiveness means the final pattern must succeed.
-    if i + 1 < vec_len(n.parts) {
-        var no *u8 = ast_vec();
-        r_arm(n, i + 1, subject, no, dest);
-        ast_push(out, ast_if(ast_ne(fields, ast_int(0)), ast_block(yes), ast_block(no)));
-    }
-}
-
-func r_catch(n *RNode) *u8 {
-    var param *RNode = r_part(n, 0);
-    var payload *u8 = r_fresh();
-    var clause *u8 = ast_vec();
-    ast_push(clause, r_local(param, ast_ident(payload)));
-    r_into(r_part(n, 1), clause, nil);
-    var handlers *u8 = ast_vec();
-    ast_push(handlers, ast_effect_handler(str_concat("rt_effect_", n.text), payload, n.symbol, ast_block(clause)));
-    var body *u8 = ast_vec();
-    r_into(r_part(n, 2), body, nil);
-    var ret *u8 = r_fresh();
-    return ast_handle(ast_block(body), ast_return_handler(ret, ast_ident(ret)), handlers);
+    ast_push(out, ast_if_then(ast_ne(fields, ast_int(0)), ast_block(yes)));
 }
 
 // Match the reader's one-based byte columns and its CR, LF and CRLF rules.
 // Only the diagnostic string needs to travel with the compiled program.
-func r_request_error(n *RNode) *u8 {
-    var line i64 = 1;
-    var start i64 = 0;
+func r_index_lines() void {
+    r_lines = vec_new(32);
+    vec_push(r_lines, 0);
     var i i64 = 0;
-    while i < n.start {
+    while i < r_scan.len {
         if r_scan.input[i] == '\n' || (r_scan.input[i] == '\r' && r_scan.input[i + 1] != '\n') {
-            line = line + 1;
-            start = i + 1;
+            vec_push(r_lines, i + 1);
         }
         i = i + 1;
     }
+}
+
+func r_diagnostic(n *RNode, reason *u8) *u8 {
+    if r_lines == nil { r_index_lines(); }
+    var line i64 = 1;
+    var high i64 = vec_len(r_lines);
+    while line < high {
+        var mid i64 = (line + high) / 2;
+        if vec_get(r_lines, mid) <= n.start { line = mid + 1; }
+        else { high = mid; }
+    }
+    var start i64 = vec_get(r_lines, line - 1);
     var message *StringBuilder = sb_new();
     sb_str(message, r_scan.parser_source);
     sb_str(message, ":");
     sb_int(message, line);
     sb_str(message, ":");
     sb_int(message, n.start - start + 1);
-    sb_str(message, ": expected a catch for ");
-    sb_str(message, n.text);
+    sb_str(message, ": ");
+    sb_str(message, reason);
     return ast_string(sb_finish(message));
 }
 
-// A destination receives a branch value. With no destination the final
-// expression itself is the block's result, as required by Lang handlers.
+func r_guard(n *RNode, code *u8) void {
+    ast_push(code, ast_expr_stmt(ast_call1("rt_guard", r_diagnostic(n, "stack limit exceeded"))));
+}
+
+// A destination receives a branch value. With no destination, evaluate
+// for side effects only.
 func r_into(n *RNode, out *u8, dest *u8) void {
     if r_is(n, "block") {
         var i i64 = 0;
@@ -299,25 +265,32 @@ func r_into(n *RNode, out *u8, dest *u8) void {
         var cond *u8 = r_value(r_part(n, 0), out);
         var yes *u8 = ast_vec();
         var no *u8 = ast_vec();
+        r_branch(n);
         r_into(r_part(n, 1), yes, dest);
         r_into(r_part(n, 2), no, dest);
+        r_branches = r_branches - 1;
         ast_push(out, r_span(n, ast_if(cond, ast_block(yes), ast_block(no))));
         return;
     }
     if r_is(n, "match") {
         var subject *u8 = r_value(r_part(n, 0), out);
-        r_arm(n, 1, subject, out, dest);
+        r_branch(n);
+        var i i64 = 1;
+        while i < vec_len(n.parts) {
+            r_arm(n, i, subject, out, dest);
+            i = i + 1;
+        }
+        r_branches = r_branches - 1;
         return;
     }
     if r_is(n, "resume") {
         var reply *u8 = r_value(r_part(n, 0), out);
-        ast_push(out, ast_expr_stmt(r_span(n, ast_resume(ast_ident(n.ref.symbol), reply))));
+        ast_push(out, r_span(n, ast_return(reply)));
         return;
     }
     if r_is(n, "fn") || r_is(n, "kind") { return; }
     var value *u8 = r_value(n, out);
     if dest != nil { ast_push(out, ast_assign(dest, value)); }
-    else { ast_push(out, ast_expr_stmt(value)); }
 }
 
 func r_value(n *RNode, out *u8) *u8 {
@@ -330,9 +303,13 @@ func r_value(n *RNode, out *u8) *u8 {
         else if n.ref.shared { value = ast_call1("rt_read", value); }
         return r_temp(out, r_span(n, value));
     }
-    if r_is(n, "call") { return r_temp(out, r_span(n, r_call(n, out))); }
-    if r_is(n, "lambda") { return r_temp(out, r_span(n, r_lambda(n))); }
-    if r_is(n, "catch") { return r_temp(out, r_span(n, r_catch(n))); }
+    if r_is(n, "call") { return r_result(n, out, r_call(n, out)); }
+    if r_is(n, "lambda") { return r_lift(n, nil, out); }
+    if r_is(n, "catch") {
+        var clause *u8 = r_lift(r_part(n, 1), r_part(n, 0), out);
+        var body *u8 = r_lift(r_part(n, 2), nil, out);
+        return r_result(n, out, ast_call3("rt_catch", ast_string(n.text), clause, body));
+    }
     if r_is(n, "block") || r_is(n, "if") || r_is(n, "match") {
         var result *u8 = r_temp(out, ast_int(0));
         r_into(n, out, result);
@@ -341,20 +318,13 @@ func r_value(n *RNode, out *u8) *u8 {
     if r_is(n, "binary") { return r_binary(n, out); }
     var a *RNode = r_part(n, 0);
     if r_is(n, "while") {
-        var loop *u8 = ast_vec();
-        var cond *u8 = r_value(a, loop);
-        ast_push(loop, ast_if_then(ast_not(cond), ast_block1(ast_break(nil))));
-        r_into(r_part(n, 1), loop, nil);
-        ast_push(out, r_span(n, ast_while(ast_bool(true), ast_block(loop))));
-        return ast_int(0);
+        return r_result(n, out, ast_call1("rt_while", r_lift(n, nil, out)));
     }
     var value *u8 = r_value(a, out);
-    if r_is(n, "unary") { return r_span(n, ast_unop(n.text, value)); }
+    if r_is(n, "unary") { return r_temp(out, r_span(n, ast_unop(n.text, value))); }
     if r_is(n, "shake") {
-        if map_has(r_dynamic_effects, n.text) {
-            value = ast_call2("rt_request", value, r_request_error(n));
-        }
-        return r_temp(out, r_span(n, ast_perform1(str_concat("rt_effect_", n.text), value)));
+        var error *u8 = r_diagnostic(n, str_concat("expected a catch for ", n.text));
+        return r_result(n, out, ast_call3("rt_shake", ast_string(n.text), value, error));
     }
     if r_is(n, "let") { ast_push(out, r_local(n, value)); }
     else if r_is(n, "set") {
@@ -370,22 +340,9 @@ func r_value(n *RNode, out *u8) *u8 {
 
 func r_lower(program *RNode) *u8 {
     r_decls = ast_vec();
-    r_apply_names = map_new();
-    var names *u8 = map_keys(r_effects);
-    var fallback *u8 = ast_vec();
+    r_lines = nil;
+    r_branches = 0;
     var i i64 = 0;
-    while i < vec_len(names) {
-        var name *u8 = vec_get(names, i);
-        var effect_name *u8 = str_concat("rt_effect_", name);
-        var params *u8 = ast_vec();
-        ast_push(params, ast_type_i64());
-        ast_push(r_decls, ast_effect(effect_name, params, ast_type_i64()));
-        if map_has(r_dynamic_effects, name) {
-            ast_push(fallback, ast_effect_handler(effect_name, r_fresh(), r_fresh(), ast_call0("rt_unhandled")));
-        }
-        i = i + 1;
-    }
-    i = 0;
     while i < vec_len(program.parts) {
         var n *RNode = r_part(program, i);
         if r_is(n, "kind") { r_kind(n); }
@@ -393,13 +350,9 @@ func r_lower(program *RNode) *u8 {
         i = i + 1;
     }
     var main *u8 = ast_vec();
+    ast_push(main, ast_expr_stmt(ast_call0("rt_start")));
     r_into(program, main, nil);
-    if ast_vec_len(fallback) > 0 {
-        // An explicit catch always gets first choice, including after resume.
-        var guarded *u8 = ast_handle(ast_block(main), ast_return_handler(r_fresh(), ast_int(0)), fallback);
-        main = ast_vec();
-        ast_push(main, ast_return(guarded));
-    } else { ast_push(main, ast_return(ast_int(0))); }
+    ast_push(main, ast_return(ast_int(0)));
     ast_push(r_decls, ast_func("main", ast_vec(), ast_type_i64(), ast_block(main)));
     return ast_program(r_decls);
 }

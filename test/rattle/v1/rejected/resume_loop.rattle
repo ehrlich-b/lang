@@ -1,0 +1,1 @@
+catch A(x) -> while true do resume 1 end in say 1 end

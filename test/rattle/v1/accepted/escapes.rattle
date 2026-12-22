@@ -1,0 +1,7 @@
+rattle 1
+say 'a\tb'
+say "a\\b"
+say "🌿" == '🌿'
+say "\n" != "\\n"
+say "é" == "é"
+say 'a\rb'

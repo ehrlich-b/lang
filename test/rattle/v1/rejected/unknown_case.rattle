@@ -1,0 +1,2 @@
+kind T = A
+say match A with B -> 2 end
