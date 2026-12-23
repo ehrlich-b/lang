@@ -903,6 +903,16 @@ func rt_select(tr *RN, t *RT, targs *u8, at *RN) *REnv {
     return env;
 }
 
+// std here is a part of the real one, so an impl that it lacks is ours to name.
+func rt_no_impl(at *RN, t *RT, tr *RN) void {
+    t = rt_shallow(t);
+    var text *u8 = str_concat(rt_quoted("type", rt_show(t)), rt_quoted(" has no impl of", tr.name));
+    while t.k == K_REF || t.k == K_ARRAY || t.k == K_SLICE { t = rt_shallow(rt_arg(t, 0)); }
+    var ours bool = tr.src == 1 && (t.k != K_ADT || t.def.src == 1);
+    if at == nil { if ours { rt_refuse(text); } rt_error(text); }
+    if ours { rt_refuse_at(at, text); }
+    rt_error_at(at, text);
+}
 func rt_assoc_now(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {
     if base.k == K_DYN && rt_extends(base.def, tr) {
         var t *RT = rt_dyn_assoc(base, name);
@@ -912,7 +922,7 @@ func rt_assoc_now(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {
     var env *REnv = rt_select(tr, base, targs, at);
     if env == nil {
         if rt_select_count > 1 { return nil; }
-        rt_error_at(at, str_concat(str_concat(rt_quoted("type", rt_show(base)), rt_quoted(" has no impl of", tr.name)), ""));
+        rt_no_impl(at, base, tr);
     }
     var item *RN = rt_find_item(env.impl, N_TYPE, name);
     if item == nil { rt_error_at(at, rt_quoted("missing associated type", name)); }
@@ -1023,7 +1033,7 @@ func rt_solve1(o *ROb, final bool) bool {
     var env *REnv = rt_select(o.trait, t, o.args, o.at);
     if env != nil { return true; }
     if rt_select_count == 0 {
-        rt_error_at(o.at, str_concat(rt_quoted("type", rt_show(t)), rt_quoted(" has no impl of", o.trait.name)));
+        rt_no_impl(o.at, t, o.trait);
     }
     return false;
 }

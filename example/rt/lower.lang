@@ -173,7 +173,7 @@ func rt_method_env(tr *RN, targs *u8, fun *RN, self *RT, call *REnv) *REnv {
     var env *REnv = rt_select(tr, t, targs, nil);
     if env == nil {
         if rt_select_count > 1 { rt_refuse(str_concat(rt_quoted("overlapping impls of", tr.name), rt_quoted(" for", rt_show(t)))); }
-        rt_error(str_concat(rt_quoted("type", rt_show(t)), rt_quoted(" has no impl of", tr.name)));
+        rt_no_impl(nil, t, tr);
     }
     rt_solve(false);
     var own *RN = rt_find_item(env.impl, fun.k, fun.name);

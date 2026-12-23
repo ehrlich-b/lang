@@ -890,6 +890,7 @@ impl __Bounds for RangeFrom<usize> { fn __bounds(&self, len: usize) -> (usize, u
 impl<T, const N: usize> [T; N] {
     pub fn map<U, F: FnMut(T) -> U>(self, f: F) -> [U; N] { let v: Vec<U> = self.into_iter().map(f).collect(); __id(v.ptr) }
 }
+impl<T: Default, const N: usize> Default for [T; N] { fn default() -> [T; N] { __array_from_fn(|_i| T::default()) } }
 pub fn __array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] { let v: Vec<T> = (0..N).map(f).collect(); __id(v.ptr) }
 impl<T> [T] {
     pub fn len(&self) -> usize { __view_len(self) }
