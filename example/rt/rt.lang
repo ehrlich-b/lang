@@ -1,0 +1,55 @@
+// Anthropic's Rattle, the executable subset: .rt source to lang's AST.
+// docs/ANTHROPIC-RATTLE.md says what is in the subset and what waits.
+include "example/rt/lower.lang"
+include "example/rt/prelude.lang"
+
+func rt_parse(text *u8, src i64) *u8 {
+    rp = calloc(1, 40);
+    rp.toks = rt_lex(text, src);
+    var items *u8 = vec_new(64);
+    ritems(items, T_EOF);
+    return items;
+}
+// Traits that say nothing a program can run.
+func rt_mark_traits() void {
+    var names *u8 = vec_new(8);
+    vec_push(names, "Sized"); vec_push(names, "Send"); vec_push(names, "Sync"); vec_push(names, "Unpin"); vec_push(names, "Eq");
+    vec_push(names, "Hash");
+    var i i64 = 0;
+    while i < vec_len(names) { var t *RN = rt_in(rt_std, vec_get(names, i), false); t.n = 1; i = i + 1; }
+}
+
+reader rt(text *u8) *u8 {
+    rt_source = text;
+    rp_macros = map_new();
+    rt_trail = vec_new(64); rt_obs = vec_new(64);
+    rt_impls = vec_new(512); rt_inherent = vec_new(128);
+    rt_init_types();
+    rt_decls = ast_vec(); rt_queue = vec_new(256); rt_insts = map_new(); rt_helpers = map_new(); rt_consts = map_new();
+
+    rt_std = rt_mod("std", nil); rt_std.std = 1; rt_std_node = rt_mod_node(rt_std);
+    var std_items *u8 = rt_parse(rt_prelude(), 1);
+    rt_declare(rt_std, std_items);
+    rt_mark_traits();
+    rp_macros = map_new();
+
+    rt_root = rt_mod("crate", nil); rt_root_node = rt_mod_node(rt_root);
+    var items *u8 = rt_parse(text, 0);
+    var start *u8 = rt_parse("fn __start() -> i64 { ::std::process::Termination::__report(crate::main()) }", 1);
+    rt_declare(rt_root, items);
+    if rt_in(rt_root, "main", true) == nil { rt_refuse("a file without fn main"); }
+    rt_declare(rt_root, start);
+    rt_index_methods();
+    rt_index_items(rt_std, std_items);
+    rt_index_items(rt_root, items);
+
+    var first *RInst = rt_instance(vec_get(start, 0), rt_env(rt_root));
+    var i i64 = 0;
+    while i < vec_len(rt_queue) { rt_compile(vec_get(rt_queue, i)); i = i + 1; }
+
+    var body *u8 = ast_vec();
+    ast_push(body, ast_return(ast_call1("rr_exit", ast_call0(first.name))));
+    var none *u8 = ast_vec();
+    ast_push(rt_decls, ast_func("main", none, ast_type_i64(), ast_block(body)));
+    return ast_program(rt_decls);
+}

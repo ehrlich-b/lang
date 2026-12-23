@@ -1,0 +1,1879 @@
+// Recursive-descent parser. Macros and derives expand here into ordinary nodes.
+include "example/rt/lex.lang"
+
+var N_FN i64 = 1; var N_STRUCT i64 = 2; var N_ENUM i64 = 3; var N_IMPL i64 = 4;
+var N_TRAIT i64 = 5; var N_CONST i64 = 6; var N_TYPE i64 = 7; var N_MOD i64 = 8;
+var N_USE i64 = 9; var N_PARAM i64 = 10; var N_GEN i64 = 11; var N_PRED i64 = 12;
+var N_FIELD i64 = 13; var N_VARIANT i64 = 14; var N_SEG i64 = 15; var N_ASSOC i64 = 16;
+
+var NT_PATH i64 = 20; var NT_REF i64 = 21; var NT_TUPLE i64 = 22; var NT_SLICE i64 = 23;
+var NT_ARRAY i64 = 24; var NT_FN i64 = 25; var NT_DYN i64 = 26; var NT_IMPL i64 = 27;
+var NT_NEVER i64 = 28; var NT_INFER i64 = 29;
+
+var N_INT i64 = 40; var N_FLOAT i64 = 41; var N_STR i64 = 42; var N_CHAR i64 = 43;
+var N_BOOL i64 = 44; var N_BSTR i64 = 45; var N_BYTE i64 = 46; var N_PATH i64 = 47;
+var N_BIN i64 = 48; var N_ASSIGN i64 = 49; var N_OPASSIGN i64 = 50; var N_UN i64 = 51;
+var N_REF i64 = 52; var N_CALL i64 = 53; var N_MCALL i64 = 54; var N_FIELDX i64 = 55;
+var N_INDEX i64 = 56; var N_RANGE i64 = 57; var N_CAST i64 = 58; var N_TRY i64 = 59;
+var N_TUP i64 = 60; var N_ARR i64 = 61; var N_REP i64 = 62; var N_NEW i64 = 63;
+var N_BLOCK i64 = 64; var N_IF i64 = 65; var N_LETC i64 = 66; var N_WHILE i64 = 67;
+var N_LOOP i64 = 68; var N_FOR i64 = 69; var N_MATCH i64 = 70; var N_ARM i64 = 71;
+var N_CLOSURE i64 = 72; var N_RET i64 = 73; var N_BREAK i64 = 74; var N_CONT i64 = 75;
+var N_LET i64 = 76; var N_EXPRS i64 = 77; var N_ITEM i64 = 78; var N_FINIT i64 = 79;
+var N_DONE i64 = 80;
+
+var P_WILD i64 = 90; var P_ID i64 = 91; var P_LIT i64 = 92; var P_RANGE i64 = 93;
+var P_TUP i64 = 94; var P_PATH i64 = 95; var P_TS i64 = 96; var P_ST i64 = 97;
+var P_REF i64 = 98; var P_SLICE i64 = 99; var P_REST i64 = 100; var P_OR i64 = 101;
+
+struct RP { toks *u8; i i64; splices *u8; macros *u8; text *u8; }
+var rp *RP = nil;
+var rp_fresh i64 = 0;
+var rp_macros *u8 = nil;       // macro_rules definitions by name
+var rp_rust i64 = 0;           // set by #![dialect(Rust)]
+var rp_generics *u8 = nil;     // where an argument's `impl Trait` puts its parameter
+
+func rk() i64 { var t *RTok = vec_get(rp.toks, rp.i); return t.k; }
+func rtok() *RTok { return vec_get(rp.toks, rp.i); }
+func rpeek(n i64) *RTok {
+    var j i64 = rp.i + n;
+    if j >= vec_len(rp.toks) { j = vec_len(rp.toks) - 1; }
+    return vec_get(rp.toks, j);
+}
+func rstep() *RTok {
+    var t *RTok = rtok();
+    rt_note(t.s, t.e, t.src);
+    if t.k != T_EOF { rp.i = rp.i + 1; }
+    return t;
+}
+func ris_tok(t *RTok, p *u8) bool { return (t.k == T_P || t.k == T_ID) && streq(t.t, p) && t.x == nil; }
+func ris(p *u8) bool { return ris_tok(rtok(), p); }
+func ris_at(n i64, p *u8) bool { return ris_tok(rpeek(n), p); }
+func rgot(p *u8) bool { if ris(p) { rstep(); return true; } return false; }
+func rwant(p *u8) void {
+    if rgot(p) { return; }
+    var t *RTok = rtok();
+    rt_note(t.s, t.e, t.src);
+    rt_error(str_concat(rt_quoted("expected", p), rt_quoted(" but found", t.t)));
+}
+// `>` may be the first half of `>>`, `>=` or `>>=`.
+func rclose() void {
+    var t *RTok = rtok();
+    if t.k == T_P && *t.t == '>' && strlen(t.t) > 1 {
+        var u *RTok = calloc(1, 72);
+        u.k = T_P; u.s = t.s + 1; u.e = t.e; u.src = t.src; u.t = t.t + 1;
+        vec_set(rp.toks, rp.i, u);
+        return;
+    }
+    rwant(">");
+}
+func ris_close() bool { var t *RTok = rtok(); return t.k == T_P && *t.t == '>'; }
+func rname() *u8 {
+    var t *RTok = rtok();
+    if t.k != T_ID { rt_note(t.s, t.e, t.src); rt_error(rt_quoted("expected a name but found", t.t)); }
+    rstep();
+    return t.t;
+}
+func rnode(k i64) *RN { var t *RTok = rtok(); return rt_new(k, t.s, t.e, t.src); }
+func rend(n *RN) *RN {
+    if rp.i > 0 {
+        var t *RTok = vec_get(rp.toks, rp.i - 1);
+        if t.src == n.src && t.e > n.e { n.e = t.e; }
+    }
+    return n;
+}
+func rno(what *u8) void {
+    var t *RTok = rtok();
+    rt_note(t.s, t.e, t.src);
+    rt_refuse(what);
+}
+func rfresh(prefix *u8) *u8 {
+    rp_fresh = rp_fresh + 1;
+    var sb *StringBuilder = sb_new();
+    sb_str(sb, prefix); sb_int(sb, rp_fresh);
+    return sb_finish(sb);
+}
+func rsplice() *RN { var t *RTok = rstep(); return vec_get(rp.splices, t.n); }
+
+// Skip one balanced group, such as a contract's AnTT text.
+func rskip_group() void {
+    var depth i64 = 0;
+    while true {
+        if rk() == T_EOF { rno("unbalanced delimiters"); }
+        if ris("{") || ris("(") || ris("[") { depth = depth + 1; }
+        if ris("}") || ris(")") || ris("]") { depth = depth - 1; }
+        rstep();
+        if depth == 0 { return; }
+    }
+}
+
+// Parse text written by the reader itself. $N stands for the Nth splice.
+func rquote_begin(text *u8, splices *u8) *RP {
+    var saved *RP = rp;
+    rp = calloc(1, 40);
+    rp.toks = rt_lex(text, 1);
+    rp.splices = splices;
+    return saved;
+}
+func rquote(text *u8, splices *u8) *RN {
+    var s i64 = rt_last_start; var e i64 = rt_last_end;
+    var saved *RP = rquote_begin(text, splices);
+    var n *RN = rexpr();
+    if rk() != T_EOF { eprintln(text); rno("internal expansion"); }
+    rp = saved;
+    rt_note(s, e, 0);
+    return n;
+}
+func rq1(text *u8, a *RN) *RN { var v *u8 = vec_new(2); vec_push(v, a); return rquote(text, v); }
+func rq2(text *u8, a *RN, b *RN) *RN { var v *u8 = vec_new(2); vec_push(v, a); vec_push(v, b); return rquote(text, v); }
+func rq3(text *u8, a *RN, b *RN, c *RN) *RN {
+    var v *u8 = vec_new(4); vec_push(v, a); vec_push(v, b); vec_push(v, c); return rquote(text, v);
+}
+
+// ---------------------------------------------------------------- types
+func rseg(name *u8) *RN { var n *RN = rnode(N_SEG); n.name = name; return n; }
+
+func rgeneric_args(seg *RN) void {
+    // After `<`.
+    seg.l = vec_new(4);
+    while !ris_close() {
+        if rk() == T_LIFE { rstep(); }
+        else if rk() == T_ID && ris_at(1, "=") {
+            var a *RN = rnode(N_ASSOC);
+            a.name = rname();
+            rstep();
+            a.b = rtype();
+            if seg.l2 == nil { seg.l2 = vec_new(2); }
+            vec_push(seg.l2, a);
+        } else if rk() == T_INT || ris("{") {
+            var a *RN = rnode(NT_INFER);
+            a.a = rprimary();
+            a.k = N_REP;       // a constant argument
+            vec_push(seg.l, a);
+        } else { vec_push(seg.l, rtype()); }
+        if !rgot(",") { break; }
+    }
+    rclose();
+}
+func rpath_type() *RN {
+    var n *RN = rnode(NT_PATH);
+    n.l = vec_new(4);
+    if rgot("<") {
+        n.a = rtype();
+        if rgot("as") { n.b = rpath_type(); }
+        rclose();
+        rwant("::");
+    } else { rgot("::"); }
+    while true {
+        var seg *RN = rseg(rname());
+        vec_push(n.l, seg);
+        if ris("::") && ris_at(1, "<") { rstep(); }
+        if rgot("<") { rgeneric_args(seg); }
+        else if ris("(") && (streq(seg.name, "Fn") || streq(seg.name, "FnMut") || streq(seg.name, "FnOnce")) {
+            rstep();
+            seg.flag = 1;
+            var tup *RN = rnode(NT_TUPLE);
+            tup.l = vec_new(4);
+            while !ris(")") { vec_push(tup.l, rtype()); if !rgot(",") { break; } }
+            rwant(")");
+            seg.a = tup;
+            if rgot("->") { seg.b = rtype(); }
+            else { seg.b = rnode(NT_TUPLE); seg.b.l = vec_new(1); }
+        }
+        if ris("::") && !ris_at(1, "{") && !ris_at(1, "*") { rstep(); continue; }
+        break;
+    }
+    return rend(n);
+}
+func rbounds() *u8 {
+    var out *u8 = vec_new(2);
+    while true {
+        if rk() == T_LIFE { rstep(); }
+        else if ris("?") { rstep(); rpath_type(); }
+        else if ris("for") { rstep(); rwant("<"); while !ris_close() { rstep(); } rclose(); continue; }
+        else if ris("(") { rstep(); vec_push(out, rpath_type()); rwant(")"); }
+        else if rk() == T_ID || ris("::") { vec_push(out, rpath_type()); }
+        else { break; }
+        if !rgot("+") { break; }
+    }
+    return out;
+}
+func rtype() *RN {
+    if rk() == T_SPLICE { return rsplice(); }
+    var n *RN = rnode(NT_PATH);
+    if ris("&") || ris("&&") {
+        var twice bool = ris("&&");
+        rstep();
+        if rk() == T_LIFE { rstep(); }
+        n.k = NT_REF;
+        if ris("pin") { rno("pinned reference"); }
+        if rgot("mut") { n.flag = 1; }
+        n.a = rtype();
+        if twice { var m *RN = rt_new(NT_REF, n.s, n.e, n.src); m.a = n; return rend(m); }
+        return rend(n);
+    }
+    if ris("*") { rno("raw pointer type"); }
+    if rgot("(") {
+        n.k = NT_TUPLE; n.l = vec_new(4);
+        var comma bool = false;
+        while !ris(")") {
+            vec_push(n.l, rtype());
+            if !rgot(",") { break; }
+            comma = true;
+        }
+        rwant(")");
+        if vec_len(n.l) == 1 && !comma { return vec_get(n.l, 0); }
+        return rend(n);
+    }
+    if rgot("[") {
+        n.a = rtype();
+        n.k = NT_SLICE;
+        if rgot(";") { n.k = NT_ARRAY; n.b = rexpr(); }
+        rwant("]");
+        return rend(n);
+    }
+    if rgot("!") { n.k = NT_NEVER; return n; }
+    if ris("_") { rstep(); n.k = NT_INFER; return n; }
+    if ris("unsafe") || ris("extern") { rno("foreign or unsafe function type"); }
+    if ris("fn") {
+        rstep(); rwant("(");
+        n.k = NT_FN; n.l = vec_new(4);
+        while !ris(")") {
+            if rk() == T_ID && ris_at(1, ":") { rstep(); rstep(); }
+            vec_push(n.l, rtype());
+            if !rgot(",") { break; }
+        }
+        rwant(")");
+        if rgot("->") { n.b = rtype(); } else { n.b = rnode(NT_TUPLE); n.b.l = vec_new(1); }
+        return rend(n);
+    }
+    if rgot("dyn") { n.k = NT_DYN; n.l = rbounds(); return rend(n); }
+    if rgot("impl") {
+        n.l = rbounds();
+        n.k = NT_IMPL;
+        if rp_generics != nil {
+            var g *RN = rt_new(N_GEN, n.s, n.e, n.src);
+            g.name = rfresh("impl#"); g.l = n.l;
+            vec_push(rp_generics, g);
+            n.k = NT_PATH; n.l = vec_new(1);
+            var seg *RN = rseg(g.name);
+            vec_push(n.l, seg);
+        }
+        return rend(n);
+    }
+    return rpath_type();
+}
+
+// ---------------------------------------------------------------- patterns
+func rpat_lit() *RN {
+    var n *RN = rnode(P_LIT);
+    if rk() == T_ID { n.a = rexpr_path(); return n; }
+    if ris("-") {
+        rstep();
+        n.a = rprimary();
+        var u *RN = rt_new(N_UN, n.s, n.e, n.src);
+        u.name = "-"; u.a = n.a; n.a = u;
+        return n;
+    }
+    n.a = rprimary();
+    return n;
+}
+func rpat() *RN {
+    rgot("|");
+    var first *RN = rpat1();
+    if !ris("|") { return first; }
+    var n *RN = rt_new(P_OR, first.s, first.e, first.src);
+    n.l = vec_new(4);
+    vec_push(n.l, first);
+    while rgot("|") { vec_push(n.l, rpat1()); }
+    return rend(n);
+}
+func rpats(close *u8) *u8 {
+    var out *u8 = vec_new(4);
+    while !ris(close) {
+        vec_push(out, rpat());
+        if !rgot(",") { break; }
+    }
+    rwant(close);
+    return out;
+}
+func rpat1() *RN {
+    if rk() == T_SPLICE { return rsplice(); }
+    var n *RN = rnode(P_WILD);
+    if ris("_") { rstep(); return n; }
+    if rgot("..") { n.k = P_REST; return n; }
+    if ris("&") || ris("&&") {
+        var twice bool = ris("&&");
+        rstep(); rgot("mut");
+        n.k = P_REF; n.a = rpat1();
+        if twice { var m *RN = rt_new(P_REF, n.s, n.e, n.src); m.a = n; return m; }
+        return rend(n);
+    }
+    if rgot("(") {
+        n.k = P_TUP; n.l = vec_new(4);
+        var comma bool = false;
+        while !ris(")") {
+            vec_push(n.l, rpat());
+            if !rgot(",") { break; }
+            comma = true;
+        }
+        rwant(")");
+        if vec_len(n.l) == 1 && !comma {
+            var only *RN = vec_get(n.l, 0);
+            if only.k != P_REST { return only; }
+        }
+        return rend(n);
+    }
+    if rgot("[") { n.k = P_SLICE; n.l = rpats("]"); return rend(n); }
+    var kind i64 = rk();
+    if (kind == T_ID && !ris("ref") && !ris("mut") && !ris("true") && !ris("false")) || (kind == T_P && (ris("<") || ris("::"))) {
+        if kind == T_ID && !ris_at(1, "::") && !ris_at(1, "(") && !ris_at(1, "{") && !ris_at(1, "..=") && !ris_at(1, "..") && !ris_at(1, "!") {
+            n.k = P_ID; n.name = rname();
+            if rgot("@") { n.a = rpat1(); }
+            return rend(n);
+        }
+        if ris_at(1, "!") { rno(rt_quoted("macro in a pattern", rtok().t)); }
+        var path *RN = rexpr_path();
+        if rgot("(") { n.k = P_TS; n.a = path; n.l = rpats(")"); return rend(n); }
+        if rgot("{") {
+            n.k = P_ST; n.a = path; n.l = vec_new(4);
+            while !ris("}") {
+                if rgot("..") { n.flag = 1; break; }
+                var f *RN = rnode(N_FINIT);
+                var byref i64 = 0;
+                if ris("ref") { rstep(); byref = 1; }
+                if ris("mut") { rstep(); byref = byref + 2; }
+                if rk() == T_INT { f.name = rstep().t; } else { f.name = rname(); }
+                if rgot(":") { f.a = rpat(); }
+                else { f.a = rt_new(P_ID, f.s, f.e, f.src); f.a.name = f.name; f.a.flag = byref; }
+                vec_push(n.l, f);
+                if !rgot(",") { break; }
+            }
+            rwant("}");
+            return rend(n);
+        }
+        if ris("..=") || ris("..") {
+            n.k = P_RANGE; n.a = path;
+            if streq(rstep().t, "..=") { n.flag = 1; }
+            n.b = rpat_lit(); n.b = n.b.a;
+            return rend(n);
+        }
+        n.k = P_PATH; n.a = path;
+        return rend(n);
+    }
+    if ris("ref") || ris("mut") {
+        n.k = P_ID;
+        if rgot("ref") { n.flag = 1; }
+        if rgot("mut") { n.flag = n.flag + 2; }
+        n.name = rname();
+        if rgot("@") { n.a = rpat1(); }
+        return rend(n);
+    }
+    if ris("..=") {
+        rstep(); n.k = P_RANGE; n.flag = 1; n.b = rpat_lit(); n.b = n.b.a;
+        return rend(n);
+    }
+    var lit *RN = rpat_lit();
+    if ris("..=") || ris("..") {
+        n.k = P_RANGE; n.a = lit.a;
+        if streq(rstep().t, "..=") { n.flag = 1; }
+        if rk() == T_INT || rk() == T_CHAR || rk() == T_BYTE || rk() == T_FLOAT || rk() == T_ID || ris("-") {
+            if !ris("if") { n.b = rpat_lit(); n.b = n.b.a; }
+        }
+        return rend(n);
+    }
+    return lit;
+}
+
+// ---------------------------------------------------------------- macros
+func rmacro_args() *u8 {
+    // Expressions up to the closing delimiter, with `name = value` kept as N_ASSIGN.
+    var out *u8 = vec_new(4);
+    while !ris(")") && !ris("]") && !ris("}") {
+        vec_push(out, rexpr());
+        if !rgot(",") { break; }
+    }
+    return out;
+}
+struct RFmt { sb *StringBuilder; args *u8; splices *u8; positional i64; names *u8; next i64; lets *StringBuilder; user *u8; }
+
+func rfmt_bind(f *RFmt, value *RN) i64 {
+    var id i64 = vec_len(f.splices);
+    vec_push(f.splices, value);
+    sb_str(f.lets, "let __a"); sb_int(f.lets, id); sb_str(f.lets, " = &$"); sb_int(f.lets, id); sb_str(f.lets, "; ");
+    return id;
+}
+func rfmt_arg(f *RFmt, name *u8, at *RN) i64 {
+    // A name, a position or nothing.
+    if *name == 0 {
+        var i i64 = f.next;
+        f.next = i + 1;
+        if i >= vec_len(f.args) { rt_error_at(at, "a format string has more arguments than the call"); }
+        return vec_get(f.args, i);
+    }
+    if rt_digit(*name) {
+        var i i64 = strtoull(name, nil, 10);
+        if i >= vec_len(f.args) { rt_error_at(at, "a format string names a missing argument"); }
+        return vec_get(f.args, i);
+    }
+    if map_has(f.names, name) { return map_get(f.names, name); }
+    var p *RN = rt_new(N_PATH, at.s, at.e, at.src);
+    p.l = vec_new(1);
+    var seg *RN = rt_new(N_SEG, at.s, at.e, at.src);
+    seg.name = name;
+    vec_push(p.l, seg);
+    var id i64 = rfmt_bind(f, p);
+    map_set(f.names, name, id);
+    return id;
+}
+func rfmt_lit(f *RFmt, sb *StringBuilder, len i64, at *RN) void {
+    if len == 0 { return; }
+    var n *RN = rt_new(N_STR, at.s, at.e, 1);
+    n.name = sb_finish(sb); n.n = len;
+    var id i64 = vec_len(f.splices);
+    vec_push(f.splices, n);
+    sb_str(f.sb, "__f.__lit($"); sb_int(f.sb, id); sb_str(f.sb, "); ");
+}
+func rfmt_count(f *RFmt, text *u8, i *i64, at *RN) void {
+    // A width or precision: digits, or an argument followed by `$`.
+    var from i64 = *i;
+    var j i64 = from;
+    while rt_idchar(*(text + j)) { j = j + 1; }
+    if *(text + j) == '$' {
+        var id i64 = rfmt_arg(f, rt_slice(text, from, j), at);
+        sb_str(f.sb, "*__a"); sb_int(f.sb, id); sb_str(f.sb, " as i64");
+        *i = j + 1;
+        return;
+    }
+    if j == from || !rt_digit(*(text + from)) { sb_str(f.sb, "-1"); return; }
+    j = from;
+    while rt_digit(*(text + j)) { sb_char(f.sb, *(text + j)); j = j + 1; }
+    *i = j;
+}
+func rfmt_align(c u8) i64 {
+    if c == '<' { return 1; }
+    if c == '^' { return 2; }
+    if c == '>' { return 3; }
+    return 0;
+}
+// Write a format call as a block whose value is the finished Formatter.
+func rformat(at *RN, args *u8, first i64) *RN {
+    if first >= vec_len(args) { rt_error_at(at, "a format macro needs a format string"); }
+    var lit *RN = vec_get(args, first);
+    if lit.k != N_STR { rt_refuse_at(lit, "format string that is not a literal"); }
+    var f *RFmt = calloc(1, 64);
+    f.sb = sb_new(); f.lets = sb_new(); f.args = vec_new(4); f.splices = vec_new(8); f.names = map_new();
+    var i i64 = first + 1;
+    while i < vec_len(args) {
+        var a *RN = vec_get(args, i);
+        if a.k == N_ASSIGN {
+            var target *RN = a.a;
+            var seg *RN = vec_get(target.l, 0);
+            map_set(f.names, seg.name, rfmt_bind(f, a.b));
+        } else { vec_push(f.args, rfmt_bind(f, a)); }
+        i = i + 1;
+    }
+    var text *u8 = lit.name;
+    var piece *StringBuilder = sb_new();
+    var plen i64 = 0;
+    i = 0;
+    while i < lit.n {
+        var c u8 = *(text + i);
+        if (c == '{' || c == '}') && *(text + i + 1) == c {
+            sb_char(piece, c); plen = plen + 1; i = i + 2; continue;
+        }
+        if c == '}' { rt_error_at(lit, "unmatched `}` in a format string"); }
+        if c != '{' { sb_char(piece, c); plen = plen + 1; i = i + 1; continue; }
+        rfmt_lit(f, piece, plen, lit);
+        piece = sb_new(); plen = 0;
+        i = i + 1;
+        var from i64 = i;
+        while rt_idchar(*(text + i)) { i = i + 1; }
+        var name *u8 = rt_slice(text, from, i);
+        var fill i64 = 32; var align i64 = 0; var flags i64 = 0;
+        var body *StringBuilder = f.sb;
+        f.sb = sb_new();
+        var width *u8 = "-1"; var prec *u8 = "-1"; var star i64 = 0 - 1;
+        if *(text + i) == ':' {
+            i = i + 1;
+            var clen i64 = rt_utf8_len(*(text + i));
+            if rfmt_align(*(text + i + clen)) != 0 {
+                fill = rt_utf8_at(text + i); align = rfmt_align(*(text + i + clen)); i = i + clen + 1;
+            } else if rfmt_align(*(text + i)) != 0 { align = rfmt_align(*(text + i)); i = i + 1; }
+            if *(text + i) == '+' { flags = flags | 1; i = i + 1; }
+            else if *(text + i) == '-' { i = i + 1; }
+            if *(text + i) == '#' { flags = flags | 2; i = i + 1; }
+            if *(text + i) == '0' && *(text + i + 1) != '$' { flags = flags | 4; i = i + 1; }
+            var at_i *i64 = calloc(1, 8);
+            *at_i = i;
+            rfmt_count(f, text, at_i, lit);
+            width = sb_finish(f.sb);
+            i = *at_i;
+            if *(text + i) == '.' {
+                i = i + 1;
+                f.sb = sb_new();
+                if *(text + i) == '*' {
+                    star = rfmt_arg(f, "", lit);
+                    sb_str(f.sb, "*__a"); sb_int(f.sb, star); sb_str(f.sb, " as i64");
+                    i = i + 1;
+                } else { *at_i = i; rfmt_count(f, text, at_i, lit); i = *at_i; }
+                prec = sb_finish(f.sb);
+            }
+        }
+        f.sb = body;
+        var id i64 = rfmt_arg(f, name, lit);
+        from = i;
+        while *(text + i) != '}' {
+            if *(text + i) == 0 { rt_error_at(lit, "unmatched `{` in a format string"); }
+            i = i + 1;
+        }
+        var how *u8 = rt_slice(text, from, i);
+        i = i + 1;
+        var tr *u8 = "Display";
+        if streq(how, "?") { tr = "Debug"; }
+        else if streq(how, "#?") { tr = "Debug"; flags = flags | 2; }
+        else if streq(how, "x") { tr = "LowerHex"; }
+        else if streq(how, "X") { tr = "UpperHex"; }
+        else if streq(how, "b") { tr = "Binary"; }
+        else if streq(how, "o") { tr = "Octal"; }
+        else if streq(how, "e") { tr = "LowerExp"; }
+        else if *how != 0 { rt_refuse_at(lit, rt_quoted("format specifier", how)); }
+        sb_str(f.sb, "__f.__spec("); sb_int(f.sb, fill); sb_str(f.sb, ", "); sb_int(f.sb, align);
+        sb_str(f.sb, ", "); sb_int(f.sb, flags); sb_str(f.sb, ", "); sb_str(f.sb, width);
+        sb_str(f.sb, ", "); sb_str(f.sb, prec); sb_str(f.sb, "); __f.__ok(::std::fmt::");
+        sb_str(f.sb, tr); sb_str(f.sb, "::fmt(__a"); sb_int(f.sb, id); sb_str(f.sb, ", &mut __f)); ");
+    }
+    rfmt_lit(f, piece, plen, lit);
+    var all *StringBuilder = sb_new();
+    sb_str(all, "{ "); sb_str(all, sb_finish(f.lets));
+    sb_str(all, "let mut __f = ::std::fmt::Formatter::__new(); ");
+    sb_str(all, sb_finish(f.sb)); sb_str(all, "__f }");
+    return rquote(sb_finish(all), f.splices);
+}
+
+func rexpand(name *u8, at *RN) *RN {
+    // After `name!` and its opening delimiter; leaves the closing one.
+    if streq(name, "matches") {
+        var e *RN = rexpr();
+        rwant(",");
+        var p *RN = rpat();
+        var g *RN = nil;
+        if rgot("if") { g = rexpr(); }
+        rgot(",");
+        if g != nil { return rq3("match $0 { $1 if $2 => true, _ => false }", e, p, g); }
+        return rq2("match $0 { $1 => true, _ => false }", e, p);
+    }
+    if streq(name, "vec") {
+        var n *RN = rnode(N_ARR);
+        n.l = vec_new(8);
+        if ris("]") || ris(")") || ris("}") { return rq1("::std::vec::Vec::__from_array($0)", rend(n)); }
+        vec_push(n.l, rexpr());
+        if rgot(";") {
+            var count *RN = rexpr();
+            return rq2("::std::vec::from_elem($0, $1)", vec_get(n.l, 0), count);
+        }
+        while rgot(",") { if ris("]") || ris(")") || ris("}") { break; } vec_push(n.l, rexpr()); }
+        return rq1("::std::vec::Vec::__from_array($0)", rend(n));
+    }
+    if streq(name, "stringify") || streq(name, "concat") || streq(name, "env") || streq(name, "include_str") || streq(name, "line") || streq(name, "file") {
+        rt_refuse_at(at, str_concat(rt_quoted("macro", name), ""));
+    }
+    if map_has(rp_macros, name) { return rrules(map_get(rp_macros, name), at); }
+    var args *u8 = rmacro_args();
+    var n i64 = vec_len(args);
+    if streq(name, "println") || streq(name, "eprintln") || streq(name, "print") || streq(name, "eprint") {
+        var err bool = *name == 'e';
+        var line bool = streq(name, "println") || streq(name, "eprintln");
+        if n == 0 {
+            if err { return rq1("::std::io::__eprint(\"\\n\")", nil); }
+            return rq1("::std::io::__print(\"\\n\")", nil);
+        }
+        var f *RN = rformat(at, args, 0);
+        if err { if line { return rq1("::std::io::__eprint_formatter($0, true)", f); } return rq1("::std::io::__eprint_formatter($0, false)", f); }
+        if line { return rq1("::std::io::__print_formatter($0, true)", f); }
+        return rq1("::std::io::__print_formatter($0, false)", f);
+    }
+    if streq(name, "format") { return rq1("$0.__finish()", rformat(at, args, 0)); }
+    if streq(name, "format_args") { return rq1("::std::fmt::Arguments { text: $0.__finish() }", rformat(at, args, 0)); }
+    if streq(name, "write") || streq(name, "writeln") {
+        if n == 0 { rt_error_at(at, "write! needs a destination"); }
+        var dst *RN = vec_get(args, 0);
+        if n == 1 { return rq1("$0.write_fmt(::std::fmt::Arguments { text: \"\\n\".to_string() })", dst); }
+        var f *RN = rformat(at, args, 1);
+        if streq(name, "writeln") {
+            return rq2("$0.write_fmt(::std::fmt::Arguments { text: { let mut __w = $1; __w.__lit(\"\\n\"); __w.__finish() } })", dst, f);
+        }
+        return rq2("$0.write_fmt(::std::fmt::Arguments { text: $1.__finish() })", dst, f);
+    }
+    if streq(name, "panic") || streq(name, "todo") || streq(name, "unimplemented") || streq(name, "unreachable") {
+        if n == 0 { return rq1("::std::panicking::__panic(\"explicit panic\")", nil); }
+        return rq1("::std::panicking::__panic(&$0.__finish())", rformat(at, args, 0));
+    }
+    if streq(name, "assert") || streq(name, "debug_assert") {
+        if n == 0 { rt_error_at(at, "assert! needs a condition"); }
+        if n == 1 { return rq1("if !$0 { ::std::panicking::__panic(\"assertion failed\") }", vec_get(args, 0)); }
+        return rq2("if !$0 { ::std::panicking::__panic(&$1.__finish()) }", vec_get(args, 0), rformat(at, args, 1));
+    }
+    if streq(name, "assert_eq") || streq(name, "debug_assert_eq") || streq(name, "assert_ne") || streq(name, "debug_assert_ne") {
+        if n < 2 { rt_error_at(at, "assert_eq! needs two values"); }
+        if streq(name, "assert_ne") || streq(name, "debug_assert_ne") {
+            return rq2("match (&$0, &$1) { (__l, __r) => if *__l == *__r { ::std::panicking::__panic(\"assertion `left != right` failed\") } }", vec_get(args, 0), vec_get(args, 1));
+        }
+        return rq2("match (&$0, &$1) { (__l, __r) => if !(*__l == *__r) { ::std::panicking::__panic(\"assertion `left == right` failed\") } }", vec_get(args, 0), vec_get(args, 1));
+    }
+    rt_refuse_at(at, rt_quoted("macro", str_concat(name, "!")));
+    return nil;
+}
+func rmacro_call() *RN {
+    var at *RN = rnode(N_PATH);
+    var name *u8 = rname();
+    while rgot("::") { name = rname(); }
+    rwant("!");
+    if streq(name, "prove") { rskip_group(); at.k = N_TUP; at.l = vec_new(1); return rend(at); }
+    var close *u8 = ")";
+    if rgot("(") { } else if rgot("[") { close = "]"; } else { rwant("{"); close = "}"; }
+    var out *RN = rexpand(name, at);
+    if !ris(close) { rt_note(rtok().s, rtok().e, rtok().src); rt_refuse(rt_quoted("arguments of macro", str_concat(name, "!"))); }
+    rstep();
+    return out;
+}
+
+// macro_rules! by token substitution. Each rule is matcher tokens and body tokens.
+struct RRule { m *u8; body *u8; }
+struct RBind { name *u8; toks *u8; reps *u8; }     // reps holds one vector of RBind per repetition
+
+func rtake_group(out *u8) void {
+    // Push the tokens inside a balanced group onto out.
+    rstep();
+    var depth i64 = 1;
+    while true {
+        if rk() == T_EOF { rno("unbalanced macro"); }
+        if ris("{") || ris("(") || ris("[") { depth = depth + 1; }
+        if ris("}") || ris(")") || ris("]") { depth = depth - 1; }
+        if depth == 0 { rstep(); return; }
+        vec_push(out, rstep());
+    }
+}
+func rmacro_rules() void {
+    rstep(); rwant("!");
+    var name *u8 = rname();
+    rstep();
+    var rules *u8 = vec_new(4);
+    while !ris("}") && !ris(")") {
+        var r *RRule = calloc(1, 16);
+        r.m = vec_new(8); r.body = vec_new(16);
+        rtake_group(r.m);
+        rwant("=>");
+        rtake_group(r.body);
+        vec_push(rules, r);
+        if !rgot(";") { break; }
+    }
+    rstep(); rgot(";");
+    map_set(rp_macros, name, rules);
+}
+func rtok_is(toks *u8, i i64, p *u8) bool {
+    if i >= vec_len(toks) { return false; }
+    return ris_tok(vec_get(toks, i), p);
+}
+func rgroup_end(toks *u8, i i64) i64 {
+    // Index of the delimiter that closes the one at i.
+    var depth i64 = 0;
+    while i < vec_len(toks) {
+        if rtok_is(toks, i, "(") || rtok_is(toks, i, "[") || rtok_is(toks, i, "{") { depth = depth + 1; }
+        if rtok_is(toks, i, ")") || rtok_is(toks, i, "]") || rtok_is(toks, i, "}") { depth = depth - 1; if depth == 0 { return i; } }
+        i = i + 1;
+    }
+    return i;
+}
+func rfragment(kind *u8, toks *u8, i i64) i64 {
+    // Where the fragment that starts at i ends, or -1.
+    if i >= vec_len(toks) { return 0 - 1; }
+    var t *RTok = vec_get(toks, i);
+    if streq(kind, "ident") { if t.k == T_ID { return i + 1; } return 0 - 1; }
+    if streq(kind, "lifetime") { if t.k == T_LIFE { return i + 1; } return 0 - 1; }
+    if streq(kind, "tt") {
+        if rtok_is(toks, i, "(") || rtok_is(toks, i, "[") || rtok_is(toks, i, "{") { return rgroup_end(toks, i) + 1; }
+        return i + 1;
+    }
+    if streq(kind, "block") { if !rtok_is(toks, i, "{") { return 0 - 1; } return rgroup_end(toks, i) + 1; }
+    if streq(kind, "literal") {
+        if rtok_is(toks, i, "-") { return i + 2; }
+        if t.k == T_INT || t.k == T_FLOAT || t.k == T_STR || t.k == T_CHAR || t.k == T_BYTE || t.k == T_BSTR || streq(t.t, "true") || streq(t.t, "false") { return i + 1; }
+        return 0 - 1;
+    }
+    if rtok_is(toks, i, ")") || rtok_is(toks, i, ",") || rtok_is(toks, i, ";") || rtok_is(toks, i, "=>") { return 0 - 1; }
+    if streq(kind, "expr") || streq(kind, "ty") || streq(kind, "pat") || streq(kind, "path") {
+        var saved *RP = rp;
+        rp = calloc(1, 40);
+        rp.toks = vec_new(16);
+        var j i64 = i;
+        while j < vec_len(toks) { vec_push(rp.toks, vec_get(toks, j)); j = j + 1; }
+        var eof *RTok = calloc(1, 72);
+        eof.t = "end of macro"; eof.src = 1;
+        vec_push(rp.toks, eof);
+        if streq(kind, "expr") { rexpr(); } else if streq(kind, "pat") { rpat(); } else { rtype(); }
+        j = i + rp.i;
+        rp = saved;
+        return j;
+    }
+    rt_refuse(rt_quoted("macro fragment", kind));
+    return 0;
+}
+var rmatch_at i64 = 0;
+// Match pattern tokens m[mi..me] against the input from rmatch_at.
+func rmatch(m *u8, mi i64, me i64, toks *u8, binds *u8) bool {
+    while mi < me {
+        if rtok_is(m, mi, "$") && rtok_is(m, mi + 1, "(") {
+            var close i64 = rgroup_end(m, mi + 1);
+            var sep *RTok = nil;
+            var op i64 = close + 1;
+            if !rtok_is(m, op, "*") && !rtok_is(m, op, "+") && !rtok_is(m, op, "?") { sep = vec_get(m, op); op = op + 1; }
+            var rounds *u8 = vec_new(4);
+            while rmatch_at < vec_len(toks) {
+                var save i64 = rmatch_at;
+                if sep != nil && vec_len(rounds) > 0 {
+                    if !rtok_is(toks, rmatch_at, sep.t) { break; }
+                    rmatch_at = rmatch_at + 1;
+                }
+                var inner *u8 = vec_new(4);
+                if !rmatch(m, mi + 2, close, toks, inner) || rmatch_at == save { rmatch_at = save; break; }
+                vec_push(rounds, inner);
+                if rtok_is(m, op, "?") { break; }
+            }
+            if rtok_is(m, op, "+") && vec_len(rounds) == 0 { return false; }
+            var r *RBind = calloc(1, 24);
+            r.reps = rounds;
+            vec_push(binds, r);
+            mi = op + 1;
+            continue;
+        }
+        if rtok_is(m, mi, "$") {
+            var name *RTok = vec_get(m, mi + 1);
+            var kind *RTok = vec_get(m, mi + 3);
+            var end i64 = rfragment(kind.t, toks, rmatch_at);
+            if end < 0 { return false; }
+            var b *RBind = calloc(1, 24);
+            b.name = name.t; b.toks = vec_new(4);
+            var wrap bool = streq(kind.t, "expr") && end > rmatch_at + 1;
+            if wrap { var o *RTok = calloc(1, 72); o.k = T_P; o.t = "("; o.src = 1; vec_push(b.toks, o); }
+            while rmatch_at < end { vec_push(b.toks, vec_get(toks, rmatch_at)); rmatch_at = rmatch_at + 1; }
+            if wrap { var o *RTok = calloc(1, 72); o.k = T_P; o.t = ")"; o.src = 1; vec_push(b.toks, o); }
+            vec_push(binds, b);
+            mi = mi + 4;
+            continue;
+        }
+        if rmatch_at >= vec_len(toks) { return false; }
+        var want *RTok = vec_get(m, mi);
+        var have *RTok = vec_get(toks, rmatch_at);
+        if want.k != have.k || !streq(want.t, have.t) { return false; }
+        mi = mi + 1; rmatch_at = rmatch_at + 1;
+    }
+    return true;
+}
+func rfind_bind(binds *u8, name *u8) *RBind {
+    var i i64 = vec_len(binds) - 1;
+    while i >= 0 {
+        var b *RBind = vec_get(binds, i);
+        if b.name != nil && streq(b.name, name) { return b; }
+        i = i - 1;
+    }
+    return nil;
+}
+func rmentions(body *u8, bi i64, be i64, round *u8) bool {
+    var from i64 = bi;
+    while bi < be {
+        if rtok_is(body, bi, "$") {
+            var t *RTok = vec_get(body, bi + 1);
+            if t.k == T_ID && rfind_bind(round, t.t) != nil { return true; }
+        }
+        bi = bi + 1;
+    }
+    var i i64 = 0;
+    while i < vec_len(round) {
+        var b *RBind = vec_get(round, i);
+        if b.reps != nil && vec_len(b.reps) > 0 && rmentions(body, from, be, vec_get(b.reps, 0)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+func rsubst(body *u8, bi i64, be i64, binds *u8, out *u8) void {
+    while bi < be {
+        if rtok_is(body, bi, "$") && rtok_is(body, bi + 1, "(") {
+            var close i64 = rgroup_end(body, bi + 1);
+            var sep *RTok = nil;
+            var op i64 = close + 1;
+            if !rtok_is(body, op, "*") && !rtok_is(body, op, "+") && !rtok_is(body, op, "?") { sep = vec_get(body, op); op = op + 1; }
+            var i i64 = vec_len(binds) - 1;
+            while i >= 0 {
+                var b *RBind = vec_get(binds, i);
+                if b.reps != nil && vec_len(b.reps) > 0 && rmentions(body, bi + 2, close, vec_get(b.reps, 0)) {
+                    var r i64 = 0;
+                    while r < vec_len(b.reps) {
+                        if r > 0 && sep != nil { vec_push(out, sep); }
+                        var all *u8 = vec_new(8);
+                        var j i64 = 0;
+                        while j < vec_len(binds) { vec_push(all, vec_get(binds, j)); j = j + 1; }
+                        var inner *u8 = vec_get(b.reps, r);
+                        j = 0;
+                        while j < vec_len(inner) { vec_push(all, vec_get(inner, j)); j = j + 1; }
+                        rsubst(body, bi + 2, close, all, out);
+                        r = r + 1;
+                    }
+                    break;
+                }
+                i = i - 1;
+            }
+            bi = op + 1;
+            continue;
+        }
+        if rtok_is(body, bi, "$") {
+            var name *RTok = vec_get(body, bi + 1);
+            if streq(name.t, "crate") { vec_push(out, name); bi = bi + 2; continue; }
+            var b *RBind = rfind_bind(binds, name.t);
+            if b == nil { rt_refuse(rt_quoted("macro variable", name.t)); }
+            var i i64 = 0;
+            while i < vec_len(b.toks) { vec_push(out, vec_get(b.toks, i)); i = i + 1; }
+            bi = bi + 2;
+            continue;
+        }
+        vec_push(out, vec_get(body, bi));
+        bi = bi + 1;
+    }
+}
+func rrules_tokens(rules *u8, at *RN) *u8 {
+    var input *u8 = vec_new(16);
+    while true {
+        if ris(")") || ris("]") || ris("}") { break; }
+        if rk() == T_EOF { rno("unbalanced macro call"); }
+        if ris("(") || ris("[") || ris("{") {
+            var from i64 = rp.i;
+            rskip_group();
+            while from < rp.i { vec_push(input, vec_get(rp.toks, from)); from = from + 1; }
+            continue;
+        }
+        vec_push(input, rstep());
+    }
+    var i i64 = 0;
+    while i < vec_len(rules) {
+        var r *RRule = vec_get(rules, i);
+        var binds *u8 = vec_new(4);
+        rmatch_at = 0;
+        if rmatch(r.m, 0, vec_len(r.m), input, binds) && rmatch_at == vec_len(input) {
+            var out *u8 = vec_new(32);
+            rsubst(r.body, 0, vec_len(r.body), binds, out);
+            var eof *RTok = calloc(1, 72);
+            eof.t = "end of macro"; eof.src = 1;
+            vec_push(out, eof);
+            return out;
+        }
+        i = i + 1;
+    }
+    rt_error_at(at, "no rule of the macro matches");
+    return nil;
+}
+func rrules(rules *u8, at *RN) *RN {
+    var toks *u8 = rrules_tokens(rules, at);
+    var saved *RP = rp;
+    rp = calloc(1, 40);
+    rp.toks = toks;
+    var b *RN = rt_new(N_BLOCK, at.s, at.e, at.src);
+    b.l = vec_new(4);
+    rstmts(b, T_EOF);
+    rp = saved;
+    if vec_len(b.l) == 0 && b.a != nil { return b.a; }
+    return b;
+}
+
+// ---------------------------------------------------------------- expressions
+func rexpr_path() *RN {
+    var n *RN = rnode(N_PATH);
+    n.l = vec_new(4);
+    if rgot("<") {
+        n.a = rtype();
+        if rgot("as") { n.b = rpath_type(); }
+        rclose();
+        rwant("::");
+    } else if ris("::") { rstep(); n.flag = 1; }
+    while true {
+        var seg *RN = rseg(rname());
+        vec_push(n.l, seg);
+        if ris("::") {
+            rstep();
+            if rgot("<") { rgeneric_args(seg); if !rgot("::") { break; } }
+            continue;
+        }
+        break;
+    }
+    return rend(n);
+}
+func rprec(t *RTok) i64 {
+    if t.k == T_ID { if streq(t.t, "as") { return 12; } return 0; }
+    if t.k != T_P { return 0; }
+    var p *u8 = t.t;
+    if streq(p, "||") { return 3; }
+    if streq(p, "&&") { return 4; }
+    if streq(p, "==") || streq(p, "!=") || streq(p, "<") || streq(p, ">") || streq(p, "<=") || streq(p, ">=") { return 5; }
+    if streq(p, "|") { return 6; }
+    if streq(p, "^") { return 7; }
+    if streq(p, "&") { return 8; }
+    if streq(p, "<<") || streq(p, ">>") { return 9; }
+    if streq(p, "+") || streq(p, "-") { return 10; }
+    if streq(p, "*") || streq(p, "/") || streq(p, "%") { return 11; }
+    return 0;
+}
+var rno_struct i64 = 0;
+
+func rexpr() *RN {
+    var saved i64 = rno_struct;
+    rno_struct = 0;
+    var n *RN = rassign();
+    rno_struct = saved;
+    return n;
+}
+func rcond() *RN {
+    var saved i64 = rno_struct;
+    rno_struct = 1;
+    var n *RN = rassign();
+    rno_struct = saved;
+    return n;
+}
+func rassign() *RN {
+    var a *RN = rrange();
+    if ris("=") {
+        rstep();
+        var n *RN = rt_new(N_ASSIGN, a.s, a.e, a.src);
+        n.a = a; n.b = rassign();
+        return rend(n);
+    }
+    var t *RTok = rtok();
+    if t.k == T_P {
+        var len i64 = strlen(t.t);
+        if len >= 2 && *(t.t + len - 1) == '=' {
+            var op *u8 = rt_slice(t.t, 0, len - 1);
+            if streq(op, "+") || streq(op, "-") || streq(op, "*") || streq(op, "/") || streq(op, "%") || streq(op, "^") ||
+               streq(op, "&") || streq(op, "|") || streq(op, "<<") || streq(op, ">>") {
+                rstep();
+                var n *RN = rt_new(N_OPASSIGN, a.s, a.e, a.src);
+                n.name = op; n.a = a; n.b = rassign();
+                return rend(n);
+            }
+        }
+    }
+    return a;
+}
+func rends_expr() bool {
+    if rk() == T_EOF { return true; }
+    return ris(")") || ris("]") || ris("}") || ris(",") || ris(";") || ris("=>") || (rno_struct == 1 && ris("{"));
+}
+func rrange() *RN {
+    var n *RN = rnode(N_RANGE);
+    if ris("..") || ris("..=") {
+        if streq(rstep().t, "..=") { n.flag = 1; }
+        if !rends_expr() { n.b = rbin(3); }
+        return rend(n);
+    }
+    var a *RN = rbin(3);
+    if ris("..") || ris("..=") {
+        n.a = a;
+        if streq(rstep().t, "..=") { n.flag = 1; }
+        if !rends_expr() { n.b = rbin(3); }
+        return rend(n);
+    }
+    return a;
+}
+func rbin(min i64) *RN {
+    var a *RN = runary();
+    while true {
+        var t *RTok = rtok();
+        var p i64 = rprec(t);
+        if p == 0 || p < min { return a; }
+        rstep();
+        if p == 12 {
+            var c *RN = rt_new(N_CAST, a.s, a.e, a.src);
+            c.a = a; c.b = rtype();
+            a = rend(c);
+            continue;
+        }
+        var n *RN = rt_new(N_BIN, a.s, a.e, a.src);
+        n.name = t.t; n.a = a; n.b = rbin(p + 1);
+        a = rend(n);
+    }
+    return a;
+}
+func runary() *RN {
+    var n *RN = rnode(N_UN);
+    if ris("-") || ris("!") || ris("*") {
+        n.name = rstep().t;
+        n.a = runary();
+        return rend(n);
+    }
+    if ris("&") || ris("&&") {
+        var twice bool = ris("&&");
+        rstep();
+        n.k = N_REF;
+        if ris("raw") && (ris_at(1, "const") || ris_at(1, "mut")) { rno("raw borrow"); }
+        if ris("pin") && (ris_at(1, "mut") || ris_at(1, "const")) { rno("pinned borrow"); }
+        if rgot("mut") { n.flag = 1; }
+        n.a = runary();
+        if twice { var m *RN = rt_new(N_REF, n.s, n.e, n.src); m.a = n; return rend(m); }
+        return rend(n);
+    }
+    return rpostfix(rprimary());
+}
+func rargs(close *u8) *u8 {
+    var out *u8 = vec_new(4);
+    while !ris(close) {
+        vec_push(out, rexpr());
+        if !rgot(",") { break; }
+    }
+    rwant(close);
+    return out;
+}
+func rpostfix(a *RN) *RN {
+    while true {
+        if ris("?") {
+            rstep();
+            var n *RN = rt_new(N_TRY, a.s, a.e, a.src);
+            n.a = a; a = rend(n);
+        } else if ris("(") {
+            rstep();
+            var n *RN = rt_new(N_CALL, a.s, a.e, a.src);
+            n.a = a; n.l = rargs(")"); a = rend(n);
+        } else if ris("[") {
+            rstep();
+            var n *RN = rt_new(N_INDEX, a.s, a.e, a.src);
+            n.a = a; n.b = rexpr();
+            rwant("]");
+            a = rend(n);
+        } else if ris(".") {
+            rstep();
+            var t *RTok = rtok();
+            if t.k == T_FLOAT {
+                // `x.0.1` lexes as a float.
+                rstep();
+                var dot i64 = 0;
+                while *(t.t + dot) != '.' { dot = dot + 1; }
+                var f *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
+                f.a = a; f.name = rt_slice(t.t, 0, dot);
+                var g *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
+                g.a = f; g.name = t.t + dot + 1;
+                a = g;
+                continue;
+            }
+            if t.k == T_INT {
+                rstep();
+                var f *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
+                f.a = a; f.name = t.t; a = f;
+                continue;
+            }
+            if ris("await") { rno("await"); }
+            var name *u8 = rname();
+            if ris("(") || ris("::") {
+                var n *RN = rt_new(N_MCALL, a.s, a.e, a.src);
+                n.a = a; n.name = name;
+                if rgot("::") { rwant("<"); var seg *RN = rseg(name); rgeneric_args(seg); n.l2 = seg.l; }
+                rwant("(");
+                n.l = rargs(")");
+                a = rend(n);
+            } else {
+                var n *RN = rt_new(N_FIELDX, a.s, a.e, a.src);
+                n.a = a; n.name = name;
+                a = rend(n);
+            }
+        } else { return a; }
+    }
+    return a;
+}
+func rblock() *RN {
+    if rk() == T_SPLICE { return rsplice(); }
+    var n *RN = rnode(N_BLOCK);
+    n.l = vec_new(8);
+    rwant("{");
+    var saved i64 = rno_struct;
+    rno_struct = 0;
+    rstmts(n, T_P);
+    rno_struct = saved;
+    rwant("}");
+    return rend(n);
+}
+func rblocklike(n *RN) bool {
+    return n.k == N_IF || n.k == N_MATCH || n.k == N_BLOCK || n.k == N_WHILE || n.k == N_LOOP || n.k == N_FOR;
+}
+func ritem_start() bool {
+    if ris("fn") || ris("struct") || ris("enum") || ris("impl") || ris("trait") || ris("use") || ris("mod") || ris("pub") || ris("static") || ris("type") || ris("macro_rules") || ris("extern") { return true; }
+    if ris("const") && !ris_at(1, "{") { return true; }
+    return ris("unsafe") && !ris_at(1, "{");
+}
+func rstmts(n *RN, stop i64) void {
+    while true {
+        if rk() == T_EOF || (stop == T_P && ris("}")) { return; }
+        if rgot(";") { continue; }
+        var derives *u8 = rattrs();
+        if ris("let") {
+            var s *RN = rnode(N_LET);
+            rstep();
+            s.a = rpat();
+            if rgot(":") { s.b = rtype(); }
+            if rgot("=") { s.c = rexpr(); }
+            if rgot("else") { s.d = rblock(); }
+            rwant(";");
+            vec_push(n.l, rend(s));
+            continue;
+        }
+        if ris("ghost") && ris_at(1, "{") { rstep(); rskip_group(); rgot(";"); continue; }
+        if ritem_start() {
+            var s *RN = rnode(N_ITEM);
+            s.l = vec_new(2);
+            ritem(s.l, derives);
+            vec_push(n.l, s);
+            continue;
+        }
+        var start *RTok = rtok();
+        var is_macro bool = rk() == T_ID && ris_at(1, "!") && !ris_at(1, "!=");
+        var brace bool = is_macro && ris_at(2, "{");
+        var e *RN = nil;
+        if start.k == T_ID && (ris("if") || ris("match") || ris("while") || ris("loop") || ris("for") || ris("unsafe")) || ris("{") || (start.k == T_LIFE && ris_at(1, ":")) {
+            e = rprimary();
+            if ris(".") || ris("?") { e = rpostfix(e); e = rcontinue(e); }
+            else {
+                if rgot(";") { var s *RN = rt_new(N_EXPRS, e.s, e.e, e.src); s.a = e; s.flag = 1; vec_push(n.l, s); continue; }
+                if rk() == T_EOF || (stop == T_P && ris("}")) { n.a = e; return; }
+                var s *RN = rt_new(N_EXPRS, e.s, e.e, e.src);
+                s.a = e;
+                vec_push(n.l, s);
+                continue;
+            }
+        } else { e = rexpr(); }
+        if rgot(";") {
+            var s *RN = rt_new(N_EXPRS, e.s, e.e, e.src);
+            s.a = e; s.flag = 1;
+            vec_push(n.l, s);
+            continue;
+        }
+        if rk() == T_EOF || (stop == T_P && ris("}")) { n.a = e; return; }
+        if brace {
+            var s *RN = rt_new(N_EXPRS, e.s, e.e, e.src);
+            s.a = e; vec_push(n.l, s);
+            continue;
+        }
+        rwant(";");
+    }
+}
+// Resume operator parsing after a postfix that followed a block.
+func rcontinue(a *RN) *RN {
+    while true {
+        var t *RTok = rtok();
+        var p i64 = rprec(t);
+        if p == 0 {
+            if ris("=") { rstep(); var n *RN = rt_new(N_ASSIGN, a.s, a.e, a.src); n.a = a; n.b = rassign(); return rend(n); }
+            return a;
+        }
+        rstep();
+        if p == 12 { var c *RN = rt_new(N_CAST, a.s, a.e, a.src); c.a = a; c.b = rtype(); a = rend(c); continue; }
+        var n *RN = rt_new(N_BIN, a.s, a.e, a.src);
+        n.name = t.t; n.a = a; n.b = rbin(p + 1);
+        a = rend(n);
+    }
+    return a;
+}
+func rclosure() *RN {
+    var n *RN = rnode(N_CLOSURE);
+    if rgot("move") { n.flag = 1; }
+    n.l = vec_new(4);
+    if !rgot("||") {
+        rwant("|");
+        while !ris("|") {
+            var p *RN = rnode(N_PARAM);
+            p.a = rpat1();
+            if rgot(":") { p.b = rtype(); }
+            vec_push(n.l, p);
+            if !rgot(",") { break; }
+        }
+        rwant("|");
+    }
+    if rgot("->") { n.b = rtype(); }
+    rclauses();
+    var saved i64 = rno_struct;
+    if n.b != nil { rno_struct = 0; n.a = rblock(); }
+    else { n.a = rassign(); }
+    rno_struct = saved;
+    return rend(n);
+}
+func rcond_chain() *RN {
+    // `let` may appear between `&&`s of a condition.
+    var a *RN = rcond_part();
+    while ris("&&") {
+        rstep();
+        var n *RN = rt_new(N_BIN, a.s, a.e, a.src);
+        n.name = "&&"; n.a = a; n.b = rcond_part();
+        a = rend(n);
+    }
+    return a;
+}
+func rcond_part() *RN {
+    var saved i64 = rno_struct;
+    rno_struct = 1;
+    var n *RN = nil;
+    if ris("let") {
+        n = rnode(N_LETC);
+        rstep();
+        n.a = rpat();
+        rwant("=");
+        n.b = rbin(5);
+        rend(n);
+    } else if rhas_let() { n = rbin(5); }
+    else { n = rassign(); }
+    rno_struct = saved;
+    return n;
+}
+// Whether a `let` follows at this level before the condition's block.
+func rhas_let() bool {
+    var i i64 = rp.i;
+    var depth i64 = 0;
+    while i < vec_len(rp.toks) {
+        var t *RTok = vec_get(rp.toks, i);
+        if t.k == T_EOF { return false; }
+        if ris_tok(t, "(") || ris_tok(t, "[") { depth = depth + 1; }
+        if ris_tok(t, ")") || ris_tok(t, "]") { depth = depth - 1; }
+        if ris_tok(t, "{") && depth <= 0 { return false; }
+        if ris_tok(t, "let") && depth == 0 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+func rif() *RN {
+    var n *RN = rnode(N_IF);
+    rwant("if");
+    n.a = rcond_chain();
+    n.b = rblock();
+    if rgot("else") {
+        if ris("if") { n.c = rif(); } else { n.c = rblock(); }
+    }
+    return rend(n);
+}
+func rprimary() *RN {
+    var t *RTok = rtok();
+    var n *RN = rnode(N_INT);
+    if t.k == T_SPLICE { return rsplice(); }
+    if t.k == T_INT { rstep(); n.n = t.n; n.x = t.x; return n; }
+    if t.k == T_FLOAT { rstep(); n.k = N_FLOAT; n.name = t.t; n.x = t.x; return n; }
+    if t.k == T_STR || t.k == T_BSTR {
+        rstep(); n.k = N_STR; n.name = t.t; n.n = t.n;
+        if t.x != nil { rt_refuse_at(n, "NUL in a string literal"); }
+        if t.k == T_BSTR { n.k = N_BSTR; }
+        return n;
+    }
+    if t.k == T_CHAR { rstep(); n.k = N_CHAR; n.n = t.n; return n; }
+    if t.k == T_BYTE { rstep(); n.k = N_BYTE; n.n = t.n; return n; }
+    if t.k == T_LIFE {
+        rstep(); rwant(":");
+        var l *RN = rprimary();
+        l.name = t.t;
+        return l;
+    }
+    if ris("(") {
+        rstep();
+        n.k = N_TUP; n.l = vec_new(4);
+        var comma bool = false;
+        while !ris(")") {
+            vec_push(n.l, rexpr());
+            if !rgot(",") { break; }
+            comma = true;
+        }
+        rwant(")");
+        if vec_len(n.l) == 1 && !comma {
+            var only *RN = vec_get(n.l, 0);
+            return only;
+        }
+        return rend(n);
+    }
+    if ris("[") {
+        rstep();
+        n.k = N_ARR; n.l = vec_new(8);
+        if rgot("]") { return rend(n); }
+        vec_push(n.l, rexpr());
+        if rgot(";") {
+            n.k = N_REP; n.a = vec_get(n.l, 0); n.b = rexpr();
+            rwant("]");
+            return rend(n);
+        }
+        while rgot(",") { if ris("]") { break; } vec_push(n.l, rexpr()); }
+        rwant("]");
+        return rend(n);
+    }
+    if ris("{") { return rblock(); }
+    if ris("|") || ris("||") { return rclosure(); }
+    if ris("<") { n = rexpr_path(); return n; }
+    if t.k != T_ID && !ris("::") { rt_note(t.s, t.e, t.src); rt_error(rt_quoted("expected an expression but found", t.t)); }
+    if t.x != nil { return rexpr_path(); }
+    if ris("true") || ris("false") { rstep(); n.k = N_BOOL; if streq(t.t, "true") { n.n = 1; } return n; }
+    if ris("move") { return rclosure(); }
+    if ris("if") { return rif(); }
+    if ris("match") {
+        rstep();
+        n.k = N_MATCH; n.a = rcond(); n.l = vec_new(8);
+        rwant("{");
+        while !ris("}") {
+            rattrs();
+            var arm *RN = rnode(N_ARM);
+            arm.a = rpat();
+            if rgot("if") { arm.b = rcond_chain(); }
+            rwant("=>");
+            var saved i64 = rno_struct;
+            rno_struct = 0;
+            var block bool = ris("{") || ris("if") || ris("match") || ris("loop") || ris("while") || ris("for");
+            if ris("{") { arm.c = rprimary(); if !ris(",") && !ris("}") && (ris(".") || ris("?")) { arm.c = rcontinue(rpostfix(arm.c)); } }
+            else { arm.c = rassign(); }
+            rno_struct = saved;
+            vec_push(n.l, rend(arm));
+            if !rgot(",") && !ris("}") && !block { rwant(","); }
+        }
+        rwant("}");
+        return rend(n);
+    }
+    if ris("while") { rstep(); n.k = N_WHILE; n.a = rcond_chain(); n.b = rblock(); return rend(n); }
+    if ris("loop") { rstep(); n.k = N_LOOP; n.b = rblock(); return rend(n); }
+    if ris("for") {
+        rstep(); n.k = N_FOR; n.a = rpat(); rwant("in"); n.b = rcond(); n.c = rblock();
+        return rend(n);
+    }
+    if ris("return") { rstep(); n.k = N_RET; if !rends_expr() { n.a = rassign(); } return rend(n); }
+    if ris("break") {
+        rstep(); n.k = N_BREAK;
+        if rk() == T_LIFE { n.name = rstep().t; }
+        if !rends_expr() { n.a = rassign(); }
+        return rend(n);
+    }
+    if ris("continue") { rstep(); n.k = N_CONT; if rk() == T_LIFE { n.name = rstep().t; } return rend(n); }
+    if ris("unsafe") { rno("unsafe block"); }
+    if ris("async") { rno("async block"); }
+    if ris("const") && ris_at(1, "{") { rstep(); return rblock(); }
+    if ris_at(1, "!") { return rmacro_call(); }
+    var path *RN = rexpr_path();
+    if ris("!") { rno("macro path"); }
+    if ris("{") && rno_struct == 0 {
+        rstep();
+        n.k = N_NEW; n.a = path; n.l = vec_new(8);
+        while !ris("}") {
+            if rgot("..") { n.b = rexpr(); break; }
+            var f *RN = rnode(N_FINIT);
+            if rk() == T_INT { f.name = rstep().t; } else { f.name = rname(); }
+            if rgot(":") { f.a = rexpr(); }
+            else {
+                f.a = rt_new(N_PATH, f.s, f.e, f.src);
+                f.a.l = vec_new(1);
+                var seg *RN = rt_new(N_SEG, f.s, f.e, f.src);
+                seg.name = f.name;
+                vec_push(f.a.l, seg);
+            }
+            vec_push(n.l, rend(f));
+            if !rgot(",") { break; }
+        }
+        rwant("}");
+        return rend(n);
+    }
+    return path;
+}
+
+// ---------------------------------------------------------------- items
+func rattrs() *u8 {
+    var derives *u8 = vec_new(2);
+    while ris("#") {
+        rstep();
+        var inner bool = rgot("!");
+        rwant("[");
+        if ris("derive") {
+            rstep(); rwant("(");
+            while !ris(")") { var p *RN = rpath_type(); var seg *RN = vec_get(p.l, vec_len(p.l) - 1); vec_push(derives, seg.name); if !rgot(",") { break; } }
+            rwant(")");
+        } else if ris("default") { rstep(); vec_push(derives, "#default"); }
+        else if ris("dialect") { rstep(); rwant("("); if ris("Rust") { rp_rust = 1; } }
+        else if ris("cfg") || ris("cfg_attr") { rno("conditional compilation"); }
+        else if ris("no_std") || ris("no_main") || ris("path") || ris("link_name") || ris("global_allocator") { rno(rt_quoted("attribute", rtok().t)); }
+        while !ris("]") {
+            if ris("(") || ris("[") || ris("{") { rskip_group(); } else { if rk() == T_EOF { rno("attribute"); } rstep(); }
+        }
+        rstep();
+    }
+    return derives;
+}
+// Contracts and ghost text are read by AnTT, which lang does not run.
+func rclauses() void {
+    while rk() == T_ID && (ris("requires") || ris("ensures") || ris("always") || ris("total_if") || ris("panics_only_if") || ris("spec") || ris("cancels") || ris("uses")) {
+        rstep();
+        while !ris("{") { if rk() == T_EOF { rno("contract clause"); } rstep(); }
+        rskip_group();
+    }
+}
+func rgenerics() *u8 {
+    var out *u8 = vec_new(2);
+    if !rgot("<") { return out; }
+    while !ris_close() {
+        rattrs();
+        if rk() == T_LIFE { rstep(); if rgot(":") { while rk() == T_LIFE { rstep(); rgot("+"); } } }
+        else if ris("level") || ris("ghost") { rno("ghost or level parameter"); }
+        else {
+            var g *RN = rnode(N_GEN);
+            if rgot("const") { g.flag = 1; g.name = rname(); rwant(":"); g.b = rtype(); }
+            else {
+                g.name = rname();
+                if rgot(":") { g.l = rbounds(); }
+                if rgot("=") { g.a = rtype(); }
+            }
+            vec_push(out, rend(g));
+        }
+        if !rgot(",") { break; }
+    }
+    rclose();
+    return out;
+}
+func rwhere() *u8 {
+    var out *u8 = vec_new(2);
+    if !rgot("where") { return out; }
+    while !ris("{") && !ris(";") && !ris("=") {
+        if ris("logic") || ris_at(1, ">=") { rno("logic level"); }
+        if ris("requires") || ris("ensures") || ris("always") || ris("spec") || ris("total_if") || ris("panics_only_if") { break; }
+        if rk() == T_LIFE { rstep(); rwant(":"); while rk() == T_LIFE { rstep(); rgot("+"); } }
+        else {
+            var p *RN = rnode(N_PRED);
+            if rgot("for") { rwant("<"); while !ris_close() { rstep(); } rclose(); }
+            p.a = rtype();
+            rwant(":");
+            p.l = rbounds();
+            vec_push(out, rend(p));
+        }
+        if !rgot(",") { break; }
+    }
+    return out;
+}
+func rself_type() *RN {
+    var n *RN = rnode(NT_PATH);
+    n.l = vec_new(1);
+    vec_push(n.l, rseg("Self"));
+    return n;
+}
+func rfn() *RN {
+    var n *RN = rnode(N_FN);
+    rwant("fn");
+    n.name = rname();
+    n.l2 = rgenerics();
+    n.l = vec_new(4);
+    rwant("(");
+    var outer *u8 = rp_generics;
+    rp_generics = n.l2;
+    while !ris(")") {
+        rattrs();
+        var p *RN = rnode(N_PARAM);
+        var self i64 = 0;
+        if ris("self") { self = 1; }
+        if ris("mut") && ris_at(1, "self") { rstep(); self = 4; }
+        if ris("&") {
+            var skip i64 = 1;
+            var u *RTok = rpeek(1);
+            if u.k == T_LIFE { skip = 2; }
+            if ris_at(skip, "self") { self = 2; while skip > 0 { rstep(); skip = skip - 1; } }
+            else if ris_at(skip, "mut") && ris_at(skip + 1, "self") { self = 3; while skip >= 0 { rstep(); skip = skip - 1; } }
+        }
+        if self != 0 {
+            rstep();
+            p.a = rt_new(P_ID, p.s, p.e, p.src); p.a.name = "self";
+            p.b = rself_type();
+            if self == 4 { p.a.flag = 2; self = 1; }
+            else if self > 1 {
+                var r *RN = rt_new(NT_REF, p.s, p.e, p.src);
+                r.a = p.b; if self == 3 { r.flag = 1; }
+                p.b = r;
+            }
+            if ris(":") { rno("typed self parameter"); }
+            n.flag = self;
+        } else {
+            p.a = rpat1();
+            rwant(":");
+            p.b = rtype();
+        }
+        vec_push(n.l, rend(p));
+        if !rgot(",") { break; }
+    }
+    rwant(")");
+    rp_generics = nil;
+    if rgot("->") { n.b = rtype(); } else { n.b = rnode(NT_TUPLE); n.b.l = vec_new(1); }
+    n.l3 = rwhere();
+    rclauses();
+    rend(n);
+    if !rgot(";") { n.c = rblock(); }
+    rp_generics = outer;
+    return n;
+}
+func rfields(close *u8, tuple bool) *u8 {
+    var out *u8 = vec_new(4);
+    while !ris(close) {
+        rattrs();
+        rvis();
+        if ris("ghost") && !tuple { while !ris("{") { rstep(); } rskip_group(); if !rgot(",") { break; } continue; }
+        var f *RN = rnode(N_FIELD);
+        if tuple { f.name = i64_text(vec_len(out)); } else { f.name = rname(); rwant(":"); }
+        f.b = rtype();
+        vec_push(out, rend(f));
+        if !rgot(",") { break; }
+    }
+    rwant(close);
+    return out;
+}
+func i64_text(n i64) *u8 { var sb *StringBuilder = sb_new(); sb_int(sb, n); return sb_finish(sb); }
+func rvis() void {
+    if rgot("pub") { if ris("(") && (ris_at(1, "crate") || ris_at(1, "super") || ris_at(1, "self") || ris_at(1, "in")) { rskip_group(); } }
+}
+func ruse(out *u8, prefix *u8) void {
+    // One tree of a `use`, after the path in prefix.
+    var path *u8 = vec_new(4);
+    var i i64 = 0;
+    while i < vec_len(prefix) { vec_push(path, vec_get(prefix, i)); i = i + 1; }
+    while true {
+        if rgot("{") {
+            while !ris("}") { ruse(out, path); if !rgot(",") { break; } }
+            rwant("}");
+            return;
+        }
+        var n *RN = rnode(N_USE);
+        n.l = path;
+        if rgot("*") { n.flag = 1; vec_push(out, n); return; }
+        var name *u8 = rname();
+        if !streq(name, "self") || vec_len(path) == 0 { vec_push(path, name); }
+        if rgot("::") { continue; }
+        n.name = vec_get(path, vec_len(path) - 1);
+        if rgot("as") { if ris("_") { rstep(); n.name = "_"; } else { n.name = rname(); } }
+        vec_push(out, rend(n));
+        return;
+    }
+}
+func rimpl_items(out *u8) void {
+    rwant("{");
+    while !ris("}") {
+        rattrs();
+        rvis();
+        if ris("ghost") { while !ris("{") && !ris(";") { rstep(); } if ris("{") { rskip_group(); } rgot(";"); continue; }
+        if ris("final") || ris("default") { rstep(); }
+        if ris("async") { rno("async function"); }
+        if ris("unsafe") { rno("unsafe function"); }
+        if ris("extern") || ris("asm") { rno("foreign or assembly function"); }
+        if ris("const") && ris_at(1, "fn") { rstep(); }
+        if ris("fn") { vec_push(out, rfn()); continue; }
+        if ris("const") {
+            var c *RN = rnode(N_CONST);
+            rstep(); c.name = rname(); rwant(":"); c.b = rtype();
+            if rgot("=") { c.a = rexpr(); }
+            rwant(";");
+            vec_push(out, rend(c));
+            continue;
+        }
+        if ris("type") {
+            var t *RN = rnode(N_TYPE);
+            rstep(); t.name = rname();
+            if ris("<") { rno("generic associated type"); }
+            if rgot(":") { t.l = rbounds(); }
+            if rgot("=") { t.b = rtype(); }
+            t.l3 = rwhere();
+            rwant(";");
+            vec_push(out, rend(t));
+            continue;
+        }
+        rno(rt_quoted("item", rtok().t));
+    }
+    rwant("}");
+}
+func ritem(out *u8, derives *u8) void {
+    rvis();
+    var n *RN = rnode(N_FN);
+    if ris("const") && ris_at(1, "fn") { rstep(); }
+    if ris("fn") { vec_push(out, rfn()); return; }
+    if ris("struct") {
+        rstep();
+        n.k = N_STRUCT; n.name = rname(); n.l2 = rgenerics(); n.l3 = rwhere(); n.l = vec_new(2);
+        if rgot("{") { n.n = 2; n.l = rfields("}", false); }
+        else if rgot("(") { n.n = 1; n.l = rfields(")", true); n.l3 = rwhere(); rwant(";"); }
+        else { rwant(";"); }
+        vec_push(out, rend(n));
+        rderive(out, n, derives);
+        return;
+    }
+    if ris("enum") {
+        rstep();
+        n.k = N_ENUM; n.name = rname(); n.l2 = rgenerics(); n.l3 = rwhere(); n.l = vec_new(4);
+        rwant("{");
+        while !ris("}") {
+            var marks *u8 = rattrs();
+            var v *RN = rnode(N_VARIANT);
+            v.name = rname(); v.l = vec_new(2);
+            if vec_len(marks) > 0 { v.flag = 1; }
+            if rgot("{") { v.n = 2; v.l = rfields("}", false); }
+            else if rgot("(") { v.n = 1; v.l = rfields(")", true); }
+            if rgot("=") { v.a = rexpr(); n.flag = 1; }
+            vec_push(n.l, rend(v));
+            if !rgot(",") { break; }
+        }
+        rwant("}");
+        vec_push(out, rend(n));
+        rderive(out, n, derives);
+        return;
+    }
+    if ris("union") && rpeek(1).k == T_ID { rno("union"); }
+    if ris("impl") {
+        rstep();
+        n.k = N_IMPL; n.l2 = rgenerics();
+        if ris("!") { rno("negative impl"); }
+        var first *RN = rtype();
+        if rgot("for") { n.a = first; n.b = rtype(); if ris("as") { rno("named impl"); } }
+        else { n.b = first; }
+        n.l3 = rwhere();
+        rend(n);
+        n.l = vec_new(8);
+        rimpl_items(n.l);
+        vec_push(out, n);
+        return;
+    }
+    if ris("trait") {
+        rstep();
+        n.k = N_TRAIT; n.name = rname(); n.l2 = rgenerics();
+        n.info = vec_new(1);
+        if rgot(":") { n.info = rbounds(); }
+        n.l3 = rwhere();
+        rend(n);
+        n.l = vec_new(8);
+        rimpl_items(n.l);
+        vec_push(out, n);
+        return;
+    }
+    if ris("const") || ris("static") {
+        n.k = N_CONST;
+        if ris("static") { n.flag = 1; }
+        rstep();
+        if ris("mut") { rno("static mut"); }
+        n.name = rname(); rwant(":"); n.b = rtype(); rwant("="); n.a = rexpr(); rwant(";");
+        vec_push(out, rend(n));
+        return;
+    }
+    if ris("type") {
+        rstep();
+        n.k = N_TYPE; n.name = rname(); n.l2 = rgenerics(); rwant("="); n.b = rtype(); rwant(";");
+        vec_push(out, rend(n));
+        return;
+    }
+    if ris("mod") {
+        rstep();
+        n.k = N_MOD; n.name = rname(); n.l = vec_new(8);
+        if ris(";") { rt_refuse_at(n, rt_quoted("module in another file", n.name)); }
+        rwant("{");
+        ritems(n.l, T_P);
+        rwant("}");
+        vec_push(out, rend(n));
+        return;
+    }
+    if ris("use") { rstep(); rgot("::"); ruse(out, vec_new(1)); rwant(";"); return; }
+    if ris("macro_rules") { rmacro_rules(); return; }
+    if ris("ghost") { while !ris("{") && !ris(";") { rstep(); } if ris("{") { rskip_group(); } rgot(";"); return; }
+    if ris("unsafe") || ris("extern") { rno("unsafe or foreign item"); }
+    if ris("async") { rno("async function"); }
+    if ris("asm") { rno("asm fn"); }
+    if rk() == T_ID && ris_at(1, "!") {
+        var at *RN = rnode(N_PATH);
+        var name *u8 = rname();
+        rstep();
+        if !map_has(rp_macros, name) { rt_refuse_at(at, rt_quoted("item macro", str_concat(name, "!"))); }
+        var brace bool = ris("{");
+        rstep();
+        var toks *u8 = rrules_tokens(map_get(rp_macros, name), at);
+        rstep();
+        if !brace { rgot(";"); }
+        var saved *RP = rp;
+        rp = calloc(1, 40);
+        rp.toks = toks;
+        ritems(out, T_EOF);
+        rp = saved;
+        return;
+    }
+    rno(rt_quoted("item", rtok().t));
+}
+func ritems(out *u8, stop i64) void {
+    while true {
+        if rk() == T_EOF { return; }
+        if stop == T_P && ris("}") { return; }
+        if rgot(";") { continue; }
+        var derives *u8 = rattrs();
+        if rk() == T_EOF { return; }
+        ritem(out, derives);
+    }
+}
+
+// ---------------------------------------------------------------- derives
+func rd_generics(sb *StringBuilder, n *RN, bound *u8, decl bool) void {
+    if vec_len(n.l2) == 0 { return; }
+    sb_str(sb, "<");
+    var i i64 = 0;
+    while i < vec_len(n.l2) {
+        var g *RN = vec_get(n.l2, i);
+        if i > 0 { sb_str(sb, ", "); }
+        if g.flag == 1 && decl { sb_str(sb, "const "); }
+        sb_str(sb, g.name);
+        if decl && g.flag == 1 { sb_str(sb, ": usize"); }
+        else if decl { sb_str(sb, ": "); sb_str(sb, bound); }
+        i = i + 1;
+    }
+    sb_str(sb, ">");
+}
+func rd_variants(n *RN) *u8 {
+    if n.k == N_ENUM { return n.l; }
+    var v *u8 = vec_new(1);
+    vec_push(v, n);
+    return v;
+}
+// A pattern or constructor for one variant; its fields are bound as PREFIX0, PREFIX1 and so on.
+func rd_shape(sb *StringBuilder, n *RN, v *RN, prefix *u8) void {
+    sb_str(sb, n.name);
+    if n.k == N_ENUM { sb_str(sb, "::"); sb_str(sb, v.name); }
+    if v.n == 0 { return; }
+    sb_str(sb, " { ");
+    var i i64 = 0;
+    while i < vec_len(v.l) {
+        var f *RN = vec_get(v.l, i);
+        sb_str(sb, f.name); sb_str(sb, ": "); sb_str(sb, prefix); sb_int(sb, i); sb_str(sb, ", ");
+        i = i + 1;
+    }
+    sb_str(sb, "}");
+}
+func rderive1(out *u8, n *RN, what *u8) void {
+    var sb *StringBuilder = sb_new();
+    var tr *u8 = str_concat("::std::__d::", what);
+    var variants *u8 = rd_variants(n);
+    var i i64 = 0; var j i64 = 0;
+    sb_str(sb, "impl"); rd_generics(sb, n, tr, true);
+    sb_str(sb, " "); sb_str(sb, tr); sb_str(sb, " for "); sb_str(sb, n.name); rd_generics(sb, n, "", false);
+    sb_str(sb, " { ");
+    if streq(what, "Clone") {
+        sb_str(sb, "fn clone(&self) -> Self { match self { ");
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            rd_shape(sb, n, v, "__s"); sb_str(sb, " => ");
+            sb_str(sb, n.name);
+            if n.k == N_ENUM { sb_str(sb, "::"); sb_str(sb, v.name); }
+            if v.n != 0 {
+                sb_str(sb, " { ");
+                j = 0;
+                while j < vec_len(v.l) {
+                    var f *RN = vec_get(v.l, j);
+                    sb_str(sb, f.name); sb_str(sb, ": ::std::__d::Clone::clone(__s"); sb_int(sb, j); sb_str(sb, "), ");
+                    j = j + 1;
+                }
+                sb_str(sb, "}");
+            }
+            sb_str(sb, ", ");
+            i = i + 1;
+        }
+        sb_str(sb, "} }");
+    } else if streq(what, "PartialEq") {
+        sb_str(sb, "fn eq(&self, other: &Self) -> bool { match (self, other) { ");
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            sb_str(sb, "("); rd_shape(sb, n, v, "__s"); sb_str(sb, ", "); rd_shape(sb, n, v, "__o"); sb_str(sb, ") => true");
+            j = 0;
+            while j < vec_len(v.l) {
+                sb_str(sb, " && *__s"); sb_int(sb, j); sb_str(sb, " == *__o"); sb_int(sb, j);
+                j = j + 1;
+            }
+            sb_str(sb, ", ");
+            i = i + 1;
+        }
+        if vec_len(variants) != 1 { sb_str(sb, "_ => false, "); }
+        sb_str(sb, "} }");
+    } else if streq(what, "Ord") || streq(what, "PartialOrd") {
+        var partial bool = streq(what, "PartialOrd");
+        if partial { sb_str(sb, "fn partial_cmp(&self, other: &Self) -> ::std::__d::Option<::std::__d::Ordering> { match (self, other) { "); }
+        else { sb_str(sb, "fn cmp(&self, other: &Self) -> ::std::__d::Ordering { match (self, other) { "); }
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            sb_str(sb, "("); rd_shape(sb, n, v, "__s"); sb_str(sb, ", "); rd_shape(sb, n, v, "__o"); sb_str(sb, ") => { ");
+            j = 0;
+            while j < vec_len(v.l) {
+                if partial { sb_str(sb, "match ::std::__d::PartialOrd::partial_cmp(__s"); sb_int(sb, j); sb_str(sb, ", __o"); sb_int(sb, j); sb_str(sb, ") { ::std::__d::Option::Some(::std::__d::Ordering::Equal) => {} __c => return __c } "); }
+                else { sb_str(sb, "match ::std::__d::Ord::cmp(__s"); sb_int(sb, j); sb_str(sb, ", __o"); sb_int(sb, j); sb_str(sb, ") { ::std::__d::Ordering::Equal => {} __c => return __c } "); }
+                j = j + 1;
+            }
+            if partial { sb_str(sb, "::std::__d::Option::Some(::std::__d::Ordering::Equal) }, "); }
+            else { sb_str(sb, "::std::__d::Ordering::Equal }, "); }
+            i = i + 1;
+        }
+        if vec_len(variants) != 1 {
+            if partial { sb_str(sb, "_ => ::std::__d::Option::Some(::std::__d::Ord::cmp(&__tag(self), &__tag(other))), "); }
+            else { sb_str(sb, "_ => ::std::__d::Ord::cmp(&__tag(self), &__tag(other)), "); }
+        }
+        sb_str(sb, "} }");
+    } else if streq(what, "Debug") {
+        sb_str(sb, "fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { match self { ");
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            rd_shape(sb, n, v, "__s"); sb_str(sb, " => ");
+            if v.n == 0 { sb_str(sb, "f.write_str(\""); sb_str(sb, v.name); sb_str(sb, "\"), "); }
+            else {
+                if v.n == 2 { sb_str(sb, "f.debug_struct(\""); } else { sb_str(sb, "f.debug_tuple(\""); }
+                sb_str(sb, v.name); sb_str(sb, "\")");
+                j = 0;
+                while j < vec_len(v.l) {
+                    var f *RN = vec_get(v.l, j);
+                    sb_str(sb, ".field(");
+                    if v.n == 2 { sb_str(sb, "\""); sb_str(sb, f.name); sb_str(sb, "\", "); }
+                    sb_str(sb, "__s"); sb_int(sb, j); sb_str(sb, ")");
+                    j = j + 1;
+                }
+                sb_str(sb, ".finish(), ");
+            }
+            i = i + 1;
+        }
+        sb_str(sb, "} }");
+    } else if streq(what, "Default") {
+        sb_str(sb, "fn default() -> Self { ");
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            if n.k == N_STRUCT || v.flag == 1 {
+                sb_str(sb, n.name);
+                if n.k == N_ENUM { sb_str(sb, "::"); sb_str(sb, v.name); }
+                if v.n != 0 {
+                    sb_str(sb, " { ");
+                    j = 0;
+                    while j < vec_len(v.l) {
+                        var f *RN = vec_get(v.l, j);
+                        sb_str(sb, f.name); sb_str(sb, ": ::std::__d::Default::default(), ");
+                        j = j + 1;
+                    }
+                    sb_str(sb, "}");
+                }
+            }
+            i = i + 1;
+        }
+        sb_str(sb, " }");
+    } else if streq(what, "Hash") {
+        sb_str(sb, "fn hash<__H: ::std::__d::Hasher>(&self, state: &mut __H) { match self { ");
+        while i < vec_len(variants) {
+            var v *RN = vec_get(variants, i);
+            rd_shape(sb, n, v, "__s"); sb_str(sb, " => { ");
+            if n.k == N_ENUM { sb_str(sb, "::std::__d::Hash::hash(&__tag(self), state); "); }
+            j = 0;
+            while j < vec_len(v.l) { sb_str(sb, "::std::__d::Hash::hash(__s"); sb_int(sb, j); sb_str(sb, ", state); "); j = j + 1; }
+            sb_str(sb, "} ");
+            i = i + 1;
+        }
+        sb_str(sb, "} }");
+    }
+    sb_str(sb, " }");
+    var saved *RP = rquote_begin(sb_finish(sb), nil);
+    ritems(out, T_EOF);
+    rp = saved;
+}
+func rderive(out *u8, n *RN, derives *u8) void {
+    var i i64 = 0;
+    while i < vec_len(derives) {
+        var d *u8 = vec_get(derives, i);
+        if streq(d, "Clone") || streq(d, "Copy") || streq(d, "PartialEq") || streq(d, "Eq") || streq(d, "PartialOrd") ||
+           streq(d, "Ord") || streq(d, "Debug") || streq(d, "Default") || streq(d, "Hash") { rderive1(out, n, d); }
+        else if !streq(d, "Drop") && !streq(d, "#default") { rt_refuse_at(n, rt_quoted("derive of", d)); }
+        i = i + 1;
+    }
+}

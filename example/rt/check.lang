@@ -1,0 +1,1474 @@
+// Type inference over one instance of a function, as rustc orders it:
+// arguments before closures, methods by autoderef, literals defaulted last.
+include "example/rt/types.lang"
+
+struct RV { name *u8; ty *RT; host *u8; depth i64; boxed i64; mutable i64; used i64; }
+struct RLoop { name *u8; ty *RT; depth i64; host *u8; done *u8; broke i64; }
+// kind: 1 function, 2 trait function, 3 constructor of a struct or variant, 4 associated constant
+struct RCallee { kind i64; fun *RN; env *REnv; trait *RN; self *RT; targs *u8; adt *RT; sig *RT; seg *RN; }
+struct RMethod { callee *RCallee; steps *u8; by i64; }
+struct RAdj { k i64; steps *u8; from *RT; to *RT; }
+struct RCtx { env *REnv; ret *RT; vars *u8; loops *u8; clo *RClo; lits *u8; closures *u8; ors *u8; }
+
+var cx *RCtx = nil;
+var rt_inherent_by *u8 = nil;    // method name -> impl, fn pairs
+var rt_traits_by *u8 = nil;      // method name -> trait, fn pairs
+var rt_closure_ids i64 = 0;
+var rt_hosts i64 = 0;
+
+func rt_index_methods() void {
+    rt_inherent_by = map_new();
+    if rt_traits_by == nil { rt_traits_by = map_new(); }
+    var i i64 = 0; var j i64 = 0;
+    while i < vec_len(rt_inherent) {
+        var impl *RN = vec_get(rt_inherent, i);
+        j = 0;
+        while j < vec_len(impl.l) {
+            var f *RN = vec_get(impl.l, j);
+            if !map_has(rt_inherent_by, f.name) { map_set(rt_inherent_by, f.name, vec_new(4)); }
+            var v *u8 = map_get(rt_inherent_by, f.name);
+            vec_push(v, impl); vec_push(v, f);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+func rt_index_traits(m *RMod) void { rt_index_items(m, nil); }
+func rt_index_items(m *RMod, items *u8) void {
+    var i i64 = 0; var j i64 = 0;
+    while items != nil && i < vec_len(items) {
+        var t *RN = vec_get(items, i);
+        if t.k == N_MOD { rt_index_items(t.info, t.l); }
+        if t.k == N_TRAIT {
+            j = 0;
+            while j < vec_len(t.l) {
+                var f *RN = vec_get(t.l, j);
+                if f.k == N_FN || f.k == N_CONST {
+                    if !map_has(rt_traits_by, f.name) { map_set(rt_traits_by, f.name, vec_new(4)); }
+                    var v *u8 = map_get(rt_traits_by, f.name);
+                    vec_push(v, t); vec_push(v, f);
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+func rt_host(prefix *u8) *u8 {
+    rt_hosts = rt_hosts + 1;
+    var sb *StringBuilder = sb_new();
+    sb_str(sb, prefix); sb_int(sb, rt_hosts);
+    return sb_finish(sb);
+}
+func ck_lit(class i64) *RT { var t *RT = rt_var(class); vec_push(cx.lits, t); return t; }
+func rt_known(t *RT) bool { if t == nil { return false; } t = rt_shallow(t); return !(t.k == K_VAR && t.n == 0); }
+func rt_is_num(t *RT) bool { return t.k == K_INT || t.k == K_FLOAT || (t.k == K_VAR && t.n != 0); }
+func rt_std_adt(t *RT, name *u8) bool { return t.k == K_ADT && t.def.src == 1 && streq(t.def.name, name); }
+func rt_std_type(name *u8, a *RT) *RT {
+    var args *u8 = vec_new(1);
+    if a != nil { vec_push(args, a); }
+    var d *RN = rt_in(rt_std, name, false);
+    if d == nil { rt_error(rt_quoted("the prelude lacks", name)); }
+    return rt_adt(d, args);
+}
+func rt_mentions_dyn(t *RT, depth i64) bool {
+    t = rt_shallow(t);
+    if t.k == K_DYN || depth > 6 { return true; }
+    if t.args == nil { return false; }
+    var i i64 = 0;
+    while i < vec_len(t.args) { if rt_mentions_dyn(vec_get(t.args, i), depth + 1) { return true; } i = i + 1; }
+    return false;
+}
+
+// ---------------------------------------------------------------- variables
+func ck_bind(name *u8, ty *RT, mutable i64) *RV {
+    var v *RV = calloc(1, 56);
+    v.name = name; v.ty = ty; v.host = rt_host("v"); v.mutable = mutable;
+    if cx.clo != nil { v.depth = cx.clo.depth; }
+    vec_push(cx.vars, v);
+    return v;
+}
+func ck_find(name *u8) *RV {
+    var i i64 = vec_len(cx.vars) - 1;
+    while i >= 0 { var v *RV = vec_get(cx.vars, i); if streq(v.name, name) { return v; } i = i - 1; }
+    return nil;
+}
+func rt_cap_type(v *RV) *RT { return v.ty; }
+func ck_capture(v *RV) void {
+    var c *RClo = cx.clo;
+    while c != nil && v.depth < c.depth {
+        var i i64 = 0;
+        var seen bool = false;
+        while i < vec_len(c.caps) { if vec_get(c.caps, i) == v { seen = true; } i = i + 1; }
+        if !seen { vec_push(c.caps, v); }
+        v.boxed = 1;
+        c = c.outer;
+    }
+}
+
+// ---------------------------------------------------------------- dereferencing
+// The type behind one `*`, or nil. An array has none; methods unsize it last.
+func rt_deref(t *RT, at *RN) *RT {
+    t = rt_shallow(t);
+    if t.k == K_REF { return rt_arg(t, 0); }
+    if t.k != K_ADT { return nil; }
+    if t.def.src == 1 {
+        if streq(t.def.name, "Box") || streq(t.def.name, "Rc") || streq(t.def.name, "Arc") { return rt_arg(t, 0); }
+        if streq(t.def.name, "String") { return ty_str; }
+        if streq(t.def.name, "Vec") { return rt_mk1(K_SLICE, rt_arg(t, 0)); }
+        return nil;
+    }
+    var tr *RN = rt_in(rt_std, "Deref", false);
+    if rt_holds(t, tr, vec_new(1)) == 1 { return rt_project(t, tr, vec_new(1), "Target", at); }
+    return nil;
+}
+
+// ---------------------------------------------------------------- coercion
+func ck_adjust(n *RN, k i64, steps *u8, from *RT, to *RT) void {
+    var a *RAdj = calloc(1, 32);
+    a.k = k; a.steps = steps; a.from = from; a.to = to;
+    if n.adj == nil { n.adj = vec_new(1); }
+    var v *u8 = n.adj;
+    vec_push(v, a);
+}
+func rt_same_head(a *RT, b *RT) bool {
+    if a.k != b.k { return (a.k == K_VAR && a.n == 1 && b.k == K_INT) || (a.k == K_VAR && a.n == 2 && b.k == K_FLOAT); }
+    if a.k == K_INT || a.k == K_FLOAT { return a.n == b.n; }
+    if a.k == K_ADT || a.k == K_DYN { return a.def == b.def; }
+    return true;
+}
+func ck_coerce(n *RN, from *RT, to *RT) void {
+    var f *RT = rt_shallow(from);
+    var t *RT = rt_shallow(to);
+    if f.k == K_NEVER { return; }
+    if f == t { return; }
+    if t.k == K_REF && f.k == K_REF {
+        if f.n == 0 && t.n == 1 { rt_mismatch(n, t, f); }
+        var target *RT = rt_shallow(rt_arg(t, 0));
+        var cur *RT = rt_shallow(rt_arg(f, 0));
+        if (target.k == K_VAR && target.n == 0) || (cur.k == K_VAR && cur.n == 0) {
+            if !rt_unify(cur, target) { rt_mismatch(n, t, f); }
+            return;
+        }
+        if target.k == K_DYN && cur.k != K_DYN {
+            var steps *u8 = vec_new(2);
+            // A reference to a Box<dyn T> reaches the dyn by dereferencing.
+            while cur.k == K_REF || rt_std_adt(cur, "Box") {
+                if rt_holds_dyn(cur, target) { break; }
+                vec_push(steps, cur);
+                cur = rt_shallow(rt_deref(cur, n));
+            }
+            if vec_len(steps) > 0 { ck_adjust(n, 1, steps, f, t); }
+            if cur.k == K_DYN { if !rt_unify(cur, target) { rt_mismatch(n, t, f); } return; }
+            ck_unsize(n, cur, target);
+            return;
+        }
+        var steps *u8 = vec_new(2);
+        while !rt_same_head(cur, target) {
+            vec_push(steps, cur);
+            if cur.k == K_ARRAY && target.k == K_SLICE { cur = rt_mk1(K_SLICE, rt_arg(cur, 0)); break; }
+            cur = rt_deref(cur, n);
+            if cur == nil { rt_mismatch(n, t, f); }
+            cur = rt_shallow(cur);
+        }
+        if !rt_unify(cur, target) { rt_mismatch(n, t, f); }
+        if vec_len(steps) > 0 { ck_adjust(n, 1, steps, f, t); }
+        return;
+    }
+    if (rt_std_adt(t, "Box") && rt_std_adt(f, "Box")) || (rt_std_adt(t, "Rc") && rt_std_adt(f, "Rc")) || (rt_std_adt(t, "Arc") && rt_std_adt(f, "Arc")) {
+        var target *RT = rt_shallow(rt_arg(t, 0));
+        var cur *RT = rt_shallow(rt_arg(f, 0));
+        if target.k == K_DYN && cur.k != K_DYN && cur.k != K_VAR { ck_unsize(n, cur, target); return; }
+        if target.k == K_SLICE && cur.k == K_ARRAY { rt_refuse_at(n, "Box of a slice"); }
+    }
+    if t.k == K_FNPTR && (f.k == K_CLOSURE || f.k == K_FNDEF) {
+        var last i64 = vec_len(t.args) - 1;
+        var params *u8 = vec_new(4);
+        var i i64 = 0;
+        while i < last { vec_push(params, vec_get(t.args, i)); i = i + 1; }
+        rt_signature(f, rt_tuple(params), vec_get(t.args, last), n);
+        ck_adjust(n, 3, nil, f, t);
+        return;
+    }
+    if !rt_unify(f, t) { rt_mismatch(n, t, f); }
+}
+func rt_holds_dyn(t *RT, d *RT) bool {
+    if rt_fn_trait(d.def) { return t.k == K_CLOSURE || t.k == K_FNDEF || t.k == K_FNPTR; }
+    return rt_holds(t, d.def, rt_dyn_args(d)) == 1;
+}
+func rt_dyn_args(d *RT) *u8 {
+    var out *u8 = vec_new(2);
+    var i i64 = 0;
+    while i < vec_len(d.def.l2) { vec_push(out, vec_get(d.args, i)); i = i + 1; }
+    return out;
+}
+func ck_unsize(n *RN, cur *RT, target *RT) void {
+    if rt_fn_trait(target.def) { rt_signature(rt_callable(cur), rt_arg(target, 0), rt_arg(target, 1), n); }
+    else {
+        rt_solve(false);
+        if rt_holds(cur, target.def, rt_dyn_args(target)) == 0 {
+            rt_error_at(n, str_concat(rt_quoted("type", rt_show(cur)), rt_quoted(" does not implement", target.def.name)));
+        }
+        var i i64 = 0;
+        while i < vec_len(target.def.l) {
+            var item *RN = vec_get(target.def.l, i);
+            if item.k == N_TYPE {
+                var want *RT = rt_dyn_assoc(target, item.name);
+                if want != nil { var got *RT = rt_project(cur, target.def, rt_dyn_args(target), item.name, n); if !rt_unify(want, got) { rt_mismatch(n, want, got); } }
+            }
+            i = i + 1;
+        }
+    }
+    ck_adjust(n, 2, nil, cur, target);
+}
+func ck_to(n *RN, want *RT) *RT {
+    var t *RT = ck(n, want);
+    ck_coerce(n, t, want);
+    return want;
+}
+
+// ---------------------------------------------------------------- callees
+func rt_fields_env(t *RT, def *RN) *REnv {
+    var e *REnv = rt_env(def.mod);
+    e.self = t; e.owner = def;
+    var i i64 = 0;
+    while i < vec_len(def.l2) { var g *RN = vec_get(def.l2, i); rt_env_add(e, g.name, vec_get(t.args, i)); i = i + 1; }
+    return e;
+}
+func rt_field_type(t *RT, f *RN) *RT { return rt_type(f.b, rt_fields_env(t, t.def)); }
+
+func rt_opaque(c *RCallee) *RT { var t *RT = rt_mk(K_OPAQUE); t.info = c; return t; }
+func rt_ret_type(n *RN, env *REnv, c *RCallee) *RT {
+    if n.k == NT_IMPL { return rt_opaque(c); }
+    if n.k == NT_PATH && vec_len(n.l) == 1 {
+        var seg *RN = vec_get(n.l, 0);
+        if seg.l != nil {
+            var i i64 = 0;
+            while i < vec_len(seg.l) { var a *RN = vec_get(seg.l, i); if a.k == NT_IMPL { rt_refuse_at(a, "`impl Trait` inside another result type"); } i = i + 1; }
+        }
+    }
+    return rt_type(n, env);
+}
+// Give a function's own parameters types and work out its signature.
+func ck_fn_callee(fun *RN, base *REnv, seg_args *u8, at *RN) *RCallee {
+    var c *RCallee = calloc(1, 72);
+    c.kind = 1; c.fun = fun;
+    c.env = rt_env_copy(base);
+    c.env.owner = fun;
+    var given i64 = 0;
+    if seg_args != nil { given = vec_len(seg_args); }
+    var i i64 = 0;
+    while i < vec_len(fun.l2) {
+        var g *RN = vec_get(fun.l2, i);
+        var t *RT = nil;
+        if i < given {
+            var a *RN = vec_get(seg_args, i);
+            if a.k == N_REP { t = rt_len_type(a.a, cx.env); } else { t = rt_type(a, cx.env); }
+        } else { t = rt_var(0); }
+        rt_env_add(c.env, g.name, t);
+        i = i + 1;
+    }
+    rt_bounds_of(fun, c.env, at);
+    c.sig = rt_mk(K_FNPTR);
+    c.sig.args = vec_new(4);
+    i = 0;
+    while i < vec_len(fun.l) { var p *RN = vec_get(fun.l, i); vec_push(c.sig.args, rt_type(p.b, c.env)); i = i + 1; }
+    vec_push(c.sig.args, rt_ret_type(fun.b, c.env, c));
+    return c;
+}
+func ck_trait_callee(tr *RN, fun *RN, self *RT, targs *u8, seg_args *u8, at *RN) *RCallee {
+    var c *RCallee = ck_fn_callee(fun, rt_trait_env(tr, targs, self), seg_args, at);
+    c.kind = 2; c.trait = tr; c.self = self; c.targs = targs;
+    var o *ROb = rt_ob(1, self, tr, targs);
+    o.at = at;
+    vec_push(rt_obs, o);
+    return c;
+}
+func ck_ctor(adt *RT, shape *RN) *RCallee {
+    var c *RCallee = calloc(1, 72);
+    c.kind = 3; c.fun = shape; c.adt = adt;
+    c.sig = rt_mk(K_FNPTR);
+    c.sig.args = vec_new(4);
+    var i i64 = 0;
+    while i < vec_len(shape.l) { vec_push(c.sig.args, rt_field_type(adt, vec_get(shape.l, i))); i = i + 1; }
+    vec_push(c.sig.args, adt);
+    return c;
+}
+func rt_fndef(c *RCallee) *RT {
+    var t *RT = rt_mk(K_FNDEF);
+    t.def = c.fun; t.info = c;
+    t.args = vec_new(2);
+    if c.kind == 3 { vec_push(t.args, c.adt); }
+    else {
+        if c.env.self != nil { vec_push(t.args, c.env.self); }
+        var i i64 = 0;
+        while i < vec_len(c.env.types) { vec_push(t.args, vec_get(c.env.types, i)); i = i + 1; }
+    }
+    return t;
+}
+func rt_fndef_sig(t *RT, at *RN) *RT { var c *RCallee = t.info; return c.sig; }
+
+// An associated function or constant `name` of a known type.
+func ck_assoc(base *RT, name *u8, seg *RN, at *RN) *RCallee {
+    base = rt_shallow(base);
+    if base.k == K_VAR && base.n == 0 { rt_solve(false); base = rt_shallow(base); }
+    if base.k == K_ADT && base.def.k == N_ENUM {
+        var v *RN = rt_variant(base.def, name);
+        if v != nil { return ck_ctor(base, v); }
+    }
+    var i i64 = 0;
+    if map_has(rt_inherent_by, name) {
+        var v *u8 = map_get(rt_inherent_by, name);
+        while i < vec_len(v) {
+            var mark i64 = vec_len(rt_trail);
+            var impl *RN = vec_get(v, i); var f *RN = vec_get(v, i + 1);
+            var obs i64 = vec_len(rt_obs);
+            var env *REnv = rt_match(impl, base, nil, false, at);
+            while vec_len(rt_obs) > obs { vec_pop(rt_obs); }
+            rt_undo(mark);
+            if env != nil {
+                env = rt_match(impl, base, nil, true, at);
+                if f.k == N_CONST { return ck_assoc_const(f, env); }
+                return ck_fn_callee(f, env, seg.l, at);
+            }
+            i = i + 2;
+        }
+    }
+    if map_has(rt_traits_by, name) {
+        var v *u8 = map_get(rt_traits_by, name);
+        i = 0;
+        while i < vec_len(v) {
+            var tr *RN = vec_get(v, i); var f *RN = vec_get(v, i + 1);
+            var targs *u8 = rt_fresh_args(tr);
+            if rt_holds(base, tr, targs) != 0 {
+                if f.k == N_CONST { return ck_trait_const(tr, f, base, targs); }
+                return ck_trait_callee(tr, f, base, targs, seg.l, at);
+            }
+            i = i + 2;
+        }
+    }
+    return nil;
+}
+func ck_assoc_const(f *RN, env *REnv) *RCallee {
+    var c *RCallee = calloc(1, 72);
+    c.kind = 4; c.fun = f; c.env = env; c.sig = rt_type(f.b, env);
+    return c;
+}
+func ck_trait_const(tr *RN, f *RN, self *RT, targs *u8) *RCallee {
+    var c *RCallee = ck_assoc_const(f, rt_trait_env(tr, targs, self));
+    c.trait = tr; c.self = self; c.targs = targs;
+    return c;
+}
+func ck_prefix_type(n *RN, count i64) *RT {
+    // The path's first `count` segments, read as a type.
+    var p *RN = rt_new(NT_PATH, n.s, n.e, n.src);
+    p.l = vec_new(count); p.flag = n.flag;
+    var i i64 = 0;
+    while i < count { vec_push(p.l, vec_get(n.l, i)); i = i + 1; }
+    return rt_type(p, cx.env);
+}
+// What a path expression names, other than a local variable.
+func ck_path_callee(n *RN) *RCallee {
+    var count i64 = vec_len(n.l);
+    var last *RN = vec_get(n.l, count - 1);
+    if n.a != nil {
+        var base *RT = rt_type(n.a, cx.env);
+        if n.b == nil {
+            var c *RCallee = ck_assoc(base, last.name, last, n);
+            if c == nil { rt_refuse_at(n, rt_quoted("associated item", last.name)); }
+            return c;
+        }
+        var tr *RN = rt_trait(n.b, cx.env);
+        return ck_in_trait(tr, base, rt_trait_args(tr, n.b, cx.env, base), last, n);
+    }
+    var first *RN = vec_get(n.l, 0);
+    var typed bool = count == 2 && (streq(first.name, "Self") || rt_env_find(cx.env, first.name) != nil);
+    if count == 1 && streq(first.name, "Self") {
+        if cx.env.self == nil { rt_error_at(n, "`Self` outside an impl"); }
+        return ck_ctor(cx.env.self, cx.env.self.def);
+    }
+    var def *RN = nil;
+    if !typed { def = rt_resolve(cx.env.mod, n.l, 0, count, true, n, false); }
+    if def != nil {
+        if def.k == N_FN {
+            var c *RCallee = ck_fn_callee(def, rt_env(def.mod), last.l, n);
+            return c;
+        }
+        if def.k == N_CONST { return ck_assoc_const(def, rt_env(def.mod)); }
+        if def.k == N_STRUCT { return ck_ctor(rt_adt(def, rt_generic_args(def, last, cx.env)), def); }
+        if def.k == N_VARIANT {
+            var holder *RN = last;
+            if last.l == nil && count > 1 { holder = vec_get(n.l, count - 2); if holder.l == nil { holder = last; } }
+            return ck_ctor(rt_adt(def.b, rt_generic_args(def.b, holder, cx.env)), def);
+        }
+        rt_error_at(n, rt_quoted("not a value:", last.name));
+    }
+    if count == 1 { rt_refuse_at(n, rt_quoted("name", last.name)); }
+    var owner *RN = nil;
+    if !typed { owner = rt_resolve(cx.env.mod, n.l, 0, count - 1, false, n, false); }
+    if owner != nil && owner.k == N_TRAIT { return ck_in_trait(owner, rt_var(0), rt_fresh_args(owner), last, n); }
+    if owner != nil && owner.k == N_MOD { rt_refuse_at(n, rt_quoted("std item", last.name)); }
+    var base *RT = ck_prefix_type(n, count - 1);
+    var c *RCallee = ck_assoc(base, last.name, last, n);
+    if c == nil { rt_refuse_at(n, str_concat(rt_quoted("associated item", last.name), rt_quoted(" of", rt_show(base)))); }
+    return c;
+}
+func ck_in_trait(tr *RN, self *RT, targs *u8, seg *RN, at *RN) *RCallee {
+    var f *RN = rt_find_item(tr, N_FN, seg.name);
+    if f != nil { return ck_trait_callee(tr, f, self, targs, seg.l, at); }
+    f = rt_find_item(tr, N_CONST, seg.name);
+    if f != nil { return ck_trait_const(tr, f, self, targs); }
+    var supers *u8 = tr.info;
+    var i i64 = 0;
+    while i < vec_len(supers) {
+        var s *RN = rt_trait(vec_get(supers, i), rt_env(tr.mod));
+        if s.n != 1 && (rt_find_item(s, N_FN, seg.name) != nil) { return ck_in_trait(s, self, rt_fresh_args(s), seg, at); }
+        i = i + 1;
+    }
+    rt_refuse_at(at, str_concat(rt_quoted("trait item", seg.name), rt_quoted(" of", tr.name)));
+    return nil;
+}
+
+// ---------------------------------------------------------------- calls
+func ck_expect(ret *RT, exp *RT) void {
+    if exp == nil { return; }
+    var e *RT = rt_shallow(exp);
+    if e.k == K_VAR || e.k == K_NEVER || rt_mentions_dyn(e, 0) { return; }
+    var r *RT = rt_shallow(ret);
+    if r.k == K_OPAQUE { return; }
+    if r.k == K_REF && e.k == K_REF {
+        // A deref coercion may still change what a returned reference points to.
+        var a *RT = rt_shallow(rt_arg(r, 0)); var b *RT = rt_shallow(rt_arg(e, 0));
+        if a.k == K_VAR || b.k == K_STR || b.k == K_SLICE { return; }
+    }
+    rt_try_unify(ret, exp);
+}
+func ck_is_closure(n *RN) bool { return n.k == N_CLOSURE; }
+func ck_args(args *u8, params *u8, skip i64, at *RN) void {
+    // params also holds the result, last.
+    var want i64 = vec_len(params) - 1 - skip;
+    if vec_len(args) != want { rt_error_at(at, "wrong number of arguments"); }
+    var i i64 = 0;
+    while i < want {
+        var a *RN = vec_get(args, i);
+        if !ck_is_closure(a) { ck_to(a, vec_get(params, i + skip)); }
+        i = i + 1;
+    }
+    i = 0;
+    var solved bool = false;
+    while i < want {
+        var a *RN = vec_get(args, i);
+        if ck_is_closure(a) {
+            if !solved { rt_solve(false); solved = true; }
+            ck_to(a, vec_get(params, i + skip));
+            rt_solve(false);
+        }
+        i = i + 1;
+    }
+}
+func ck_result(sig *RT) *RT { return vec_get(sig.args, vec_len(sig.args) - 1); }
+
+func ck_call(n *RN, exp *RT) *RT {
+    var f *RN = n.a;
+    n.v = nil;
+    if f.k == N_PATH {
+        var only *RN = vec_get(f.l, 0);
+        if f.a == nil && vec_len(f.l) == 1 {
+            if *only.name == '_' && *(only.name + 1) == '_' && ck_find(only.name) == nil && rt_lookup(cx.env.mod, only.name, true) == nil {
+                return ck_intrinsic(n, only, exp);
+            }
+        }
+        if f.a != nil || vec_len(f.l) != 1 || ck_find(only.name) == nil {
+            var c *RCallee = ck_path_callee(f);
+            if c.kind == 4 || (c.kind == 3 && c.fun.n != 1) { rt_error_at(f, "this is not a function"); }
+            n.v = c;
+            var ret *RT = ck_result(c.sig);
+            ck_expect(ret, exp);
+            ck_args(n.l, c.sig.args, 0, n);
+            return ret;
+        }
+    }
+    var t *RT = rt_shallow(ck(f, nil));
+    if t.k == K_VAR { rt_solve(false); t = rt_shallow(t); }
+    var c *RT = rt_callable(t);
+    if c == nil { rt_refuse_at(n, rt_quoted("call of a value of type", rt_show(t))); }
+    var params *u8 = vec_new(4);
+    var i i64 = 0;
+    if c.k == K_CLOSURE {
+        var clo *RClo = c.info;
+        while i < vec_len(clo.params) { vec_push(params, vec_get(clo.params, i)); i = i + 1; }
+        vec_push(params, clo.ret);
+    } else if c.k == K_DYN {
+        var tup *RT = rt_shallow(rt_arg(c, 0));
+        while i < vec_len(tup.args) { vec_push(params, vec_get(tup.args, i)); i = i + 1; }
+        vec_push(params, rt_arg(c, 1));
+    } else if c.k == K_FNDEF { var s *RT = rt_fndef_sig(c, n); params = s.args; }
+    else { params = c.args; }
+    ck_args(n.l, params, 0, n);
+    return vec_get(params, vec_len(params) - 1);
+}
+// `__name(..)` calls the runtime, or asks the compiler about a type.
+func ck_intrinsic(n *RN, seg *RN, exp *RT) *RT {
+    if cx.env.mod.std != 1 && !streq(seg.name, "__tag") { rt_refuse_at(n, rt_quoted("name", seg.name)); }
+    n.flag = 7;
+    var i i64 = 0;
+    while i < vec_len(n.l) { ck(vec_get(n.l, i), nil); i = i + 1; }
+    n.info = nil;
+    if seg.l != nil && vec_len(seg.l) > 0 { n.info = rt_type(vec_get(seg.l, 0), cx.env); }
+    if streq(seg.name, "__kind") || streq(seg.name, "__tag") { return ty_i64; }
+    if n.info != nil { return n.info; }
+    return rt_var(0);
+}
+
+// ---------------------------------------------------------------- methods
+struct RFound { m *RMethod; }
+func ck_probe_inherent(u *RT, name *u8, flag i64, at *RN, targs *u8) *RCallee {
+    if !map_has(rt_inherent_by, name) { return nil; }
+    var v *u8 = map_get(rt_inherent_by, name);
+    var i i64 = 0;
+    while i < vec_len(v) {
+        var impl *RN = vec_get(v, i); var f *RN = vec_get(v, i + 1);
+        i = i + 2;
+        if f.k != N_FN || f.flag != flag { continue; }
+        var mark i64 = vec_len(rt_trail);
+        var obs i64 = vec_len(rt_obs);
+        var env *REnv = rt_match(impl, u, nil, false, at);
+        rt_undo(mark);
+        while vec_len(rt_obs) > obs { vec_pop(rt_obs); }
+        if env == nil { continue; }
+        env = rt_match(impl, u, nil, true, at);
+        return ck_fn_callee(f, env, targs, at);
+    }
+    return nil;
+}
+func ck_probe_trait(u *RT, name *u8, flag i64, at *RN, targs *u8) *RCallee {
+    if !map_has(rt_traits_by, name) { return nil; }
+    var v *u8 = map_get(rt_traits_by, name);
+    var i i64 = vec_len(v) - 2;
+    while i >= 0 {
+        var tr *RN = vec_get(v, i); var f *RN = vec_get(v, i + 1);
+        i = i - 2;
+        if f.k != N_FN || f.flag != flag { continue; }
+        var args *u8 = rt_fresh_args(tr);
+        if rt_holds(u, tr, args) == 0 { continue; }
+        return ck_trait_callee(tr, f, u, args, targs, at);
+    }
+    return nil;
+}
+func ck_method(c *RCallee, steps *u8, by i64) *RMethod {
+    if c == nil { return nil; }
+    var m *RMethod = calloc(1, 24);
+    m.callee = c; m.steps = vec_new(2); m.by = by;
+    var i i64 = 0;
+    while i < vec_len(steps) { vec_push(m.steps, vec_get(steps, i)); i = i + 1; }
+    return m;
+}
+func ck_step(u *RT, name *u8, steps *u8, at *RN, targs *u8) *RMethod {
+    var c *RCallee = ck_probe_inherent(u, name, 1, at, targs);
+    if c != nil { return ck_method(c, steps, 0); }
+    var inner *RT = nil;
+    if u.k == K_REF {
+        inner = rt_shallow(rt_arg(u, 0));
+        if inner.k == K_VAR && inner.n == 0 { inner = nil; }
+    }
+    if inner != nil {
+        vec_push(steps, u);
+        c = ck_probe_inherent(inner, name, 2, at, targs);
+        if c != nil { return ck_method(c, steps, 1); }
+        if u.n == 1 { c = ck_probe_inherent(inner, name, 3, at, targs); if c != nil { return ck_method(c, steps, 2); } }
+        vec_pop(steps);
+    }
+    c = ck_probe_trait(u, name, 1, at, targs);
+    if c != nil { return ck_method(c, steps, 0); }
+    if inner != nil {
+        vec_push(steps, u);
+        c = ck_probe_trait(inner, name, 2, at, targs);
+        if c != nil { return ck_method(c, steps, 1); }
+        if u.n == 1 { c = ck_probe_trait(inner, name, 3, at, targs); if c != nil { return ck_method(c, steps, 2); } }
+        vec_pop(steps);
+    }
+    c = ck_probe_inherent(u, name, 2, at, targs);
+    if c == nil { c = ck_probe_trait(u, name, 2, at, targs); }
+    if c != nil { return ck_method(c, steps, 1); }
+    c = ck_probe_inherent(u, name, 3, at, targs);
+    if c == nil { c = ck_probe_trait(u, name, 3, at, targs); }
+    return ck_method(c, steps, 2);
+}
+func ck_lookup_method(t *RT, name *u8, at *RN, targs *u8) *RMethod {
+    var steps *u8 = vec_new(2);
+    var u *RT = rt_shallow(t);
+    while true {
+        if u.k == K_VAR && u.n == 0 { rt_solve(false); u = rt_shallow(u); if u.k == K_VAR { rt_error_at(at, rt_quoted("type must be known before calling", name)); } }
+        var m *RMethod = ck_step(u, name, steps, at, targs);
+        if m != nil { return m; }
+        vec_push(steps, u);
+        if u.k == K_ARRAY { u = rt_mk1(K_SLICE, rt_arg(u, 0)); continue; }
+        u = rt_deref(u, at);
+        if u == nil { return nil; }
+        u = rt_shallow(u);
+    }
+    return nil;
+}
+func ck_mcall(n *RN, exp *RT) *RT {
+    var t *RT = ck(n.a, nil);
+    var m *RMethod = ck_lookup_method(t, n.name, n, n.l2);
+    if m == nil { rt_refuse_at(n, str_concat(rt_quoted("method", n.name), rt_quoted(" of type", rt_show(t)))); }
+    n.v = m;
+    var ret *RT = ck_result(m.callee.sig);
+    ck_expect(ret, exp);
+    ck_args(n.l, m.callee.sig.args, 1, n);
+    rt_solve(false);
+    return ret;
+}
+
+// ---------------------------------------------------------------- patterns
+func ck_pat_shape(p *RN, ty *RT) *RT {
+    // Resolve a path in a pattern to a constructor and tie it to the type.
+    var c *RCallee = ck_path_callee(p.a);
+    p.v = c;
+    if c.kind == 4 {
+        if !rt_unify(ty, c.sig) { rt_mismatch(p, ty, c.sig); }
+        return ty;
+    }
+    if c.kind != 3 { rt_error_at(p, "expected a constructor in a pattern"); }
+    if !rt_unify(ty, c.adt) { rt_mismatch(p, ty, c.adt); }
+    return c.adt;
+}
+func ck_pat(p *RN, ty *RT, mode i64) void {
+    p.alt = nil; p.n = 0; p.v = nil;
+    ty = rt_shallow(ty);
+    if ty.k == K_VAR && p.k != P_ID && p.k != P_WILD { rt_solve(false); ty = rt_shallow(ty); }
+    if p.k == P_WILD || p.k == P_REST { p.ty = ty; return; }
+    if p.k == P_ID && p.a == nil && p.flag == 0 {
+        var def *RN = nil;
+        if *p.name >= 'A' && *p.name <= 'Z' { def = rt_lookup(cx.env.mod, p.name, true); }
+        if def != nil && (def.k == N_VARIANT || def.k == N_CONST || (def.k == N_STRUCT && def.n == 0)) {
+            var q *RN = rt_new(P_PATH, p.s, p.e, p.src);
+            q.a = rt_new(N_PATH, p.s, p.e, p.src);
+            q.a.l = vec_new(1);
+            var seg *RN = rt_new(N_SEG, p.s, p.e, p.src);
+            seg.name = p.name;
+            vec_push(q.a.l, seg);
+            p.alt = q;
+            ck_pat(q, ty, mode);
+            return;
+        }
+    }
+    if p.k == P_ID {
+        p.ty = ty;
+        var bound *RT = ty;
+        if (p.flag & 1) == 1 { if (p.flag & 2) == 2 { mode = 2; } else { mode = 1; } }
+        if mode != 0 { bound = rt_ref(ty, mode - 1); }
+        p.info = mode;
+        var v *RV = nil;
+        if cx.ors != nil {
+            var i i64 = 0;
+            while i < vec_len(cx.ors) { var o *RV = vec_get(cx.ors, i); if streq(o.name, p.name) { v = o; } i = i + 1; }
+        }
+        if v != nil { if !rt_unify(v.ty, bound) { rt_mismatch(p, v.ty, bound); } }
+        else {
+            var mutable i64 = 0;
+            if (p.flag & 2) == 2 { mutable = 1; }
+            v = ck_bind(p.name, bound, mutable);
+        }
+        p.v = v;
+        if p.a != nil { ck_pat(p.a, ty, mode); }
+        return;
+    }
+    if p.k == P_OR {
+        p.ty = ty;
+        var before i64 = vec_len(cx.vars);
+        ck_pat(vec_get(p.l, 0), ty, mode);
+        var saved *u8 = cx.ors;
+        cx.ors = vec_new(2);
+        var i i64 = 0;
+        while saved != nil && i < vec_len(saved) { vec_push(cx.ors, vec_get(saved, i)); i = i + 1; }
+        i = before;
+        while i < vec_len(cx.vars) { vec_push(cx.ors, vec_get(cx.vars, i)); i = i + 1; }
+        i = 1;
+        while i < vec_len(p.l) { ck_pat(vec_get(p.l, i), ty, mode); i = i + 1; }
+        cx.ors = saved;
+        return;
+    }
+    if p.k == P_REF {
+        if ty.k != K_REF { var inner *RT = rt_ref(rt_var(0), 0); if !rt_unify(ty, inner) { rt_mismatch(p, inner, ty); } ty = inner; }
+        p.ty = ty;
+        ck_pat(p.a, rt_arg(ty, 0), 0);
+        return;
+    }
+    // Default binding modes: look through references.
+    while ty.k == K_REF {
+        var inner *RT = rt_shallow(rt_arg(ty, 0));
+        if inner.k == K_STR && p.k == P_LIT { break; }
+        p.n = p.n + 1;
+        if mode != 1 { mode = ty.n + 1; }
+        ty = inner;
+    }
+    p.ty = ty;
+    if p.k == P_LIT {
+        var t *RT = ck(p.a, ty);
+        if !rt_unify(ty, t) { rt_mismatch(p, ty, t); }
+        return;
+    }
+    if p.k == P_RANGE {
+        if p.a != nil { var t *RT = ck(p.a, ty); if !rt_unify(ty, t) { rt_mismatch(p, ty, t); } }
+        if p.b != nil { var t *RT = ck(p.b, ty); if !rt_unify(ty, t) { rt_mismatch(p, ty, t); } }
+        return;
+    }
+    if p.k == P_PATH { p.ty = ck_pat_shape(p, ty); return; }
+    if p.k == P_TUP {
+        var rest i64 = ck_rest(p.l);
+        if ty.k != K_TUPLE {
+            if rest >= 0 { rt_error_at(p, "tuple type must be known here"); }
+            var args *u8 = vec_new(4);
+            var i i64 = 0;
+            while i < vec_len(p.l) { vec_push(args, rt_var(0)); i = i + 1; }
+            var t *RT = rt_tuple(args);
+            if !rt_unify(ty, t) { rt_mismatch(p, ty, t); }
+            ty = t; p.ty = t;
+        }
+        ck_pat_list(p, ty.args, rest, mode);
+        return;
+    }
+    if p.k == P_TS {
+        var adt *RT = ck_pat_shape(p, ty);
+        var c *RCallee = p.v;
+        var types *u8 = vec_new(4);
+        var i i64 = 0;
+        while i < vec_len(c.fun.l) { vec_push(types, vec_get(c.sig.args, i)); i = i + 1; }
+        p.ty = adt;
+        ck_pat_list(p, types, ck_rest(p.l), mode);
+        return;
+    }
+    if p.k == P_ST {
+        p.ty = ck_pat_shape(p, ty);
+        var c *RCallee = p.v;
+        var i i64 = 0;
+        while i < vec_len(p.l) {
+            var f *RN = vec_get(p.l, i);
+            var at i64 = rt_field_index(c.fun, f.name);
+            if at < 0 { rt_error_at(f, rt_quoted("no field", f.name)); }
+            f.n = at;
+            ck_pat(f.a, vec_get(c.sig.args, at), mode);
+            i = i + 1;
+        }
+        return;
+    }
+    if p.k == P_SLICE {
+        if ty.k != K_SLICE && ty.k != K_ARRAY { rt_refuse_at(p, rt_quoted("slice pattern on type", rt_show(ty))); }
+        var elem *RT = rt_arg(ty, 0);
+        var i i64 = 0;
+        while i < vec_len(p.l) {
+            var q *RN = vec_get(p.l, i);
+            if q.k == P_ID && q.a != nil && q.a.k == P_REST {
+                if mode == 0 { rt_refuse_at(q, "binding the rest of an array by value"); }
+                q.ty = rt_mk1(K_SLICE, elem); q.info = mode; q.alt = nil;
+                q.v = ck_bind(q.name, rt_ref(q.ty, mode - 1), 0);
+            } else { ck_pat(q, elem, mode); }
+            i = i + 1;
+        }
+        return;
+    }
+    rt_refuse_at(p, "pattern");
+}
+func ck_is_rest(q *RN) bool { return q.k == P_REST || (q.k == P_ID && q.a != nil && q.a.k == P_REST); }
+func ck_rest(l *u8) i64 {
+    var i i64 = 0;
+    while i < vec_len(l) { if ck_is_rest(vec_get(l, i)) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+func ck_pat_list(p *RN, types *u8, rest i64, mode i64) void {
+    var n i64 = vec_len(p.l);
+    var m i64 = vec_len(types);
+    if (rest < 0 && n != m) || (rest >= 0 && n - 1 > m) { rt_error_at(p, "a pattern has the wrong number of fields"); }
+    var i i64 = 0;
+    while i < n {
+        if i != rest {
+            var at i64 = i;
+            if rest >= 0 && i > rest { at = m - (n - i); }
+            ck_pat(vec_get(p.l, i), vec_get(types, at), mode);
+        }
+        i = i + 1;
+    }
+}
+func rt_field_index(def *RN, name *u8) i64 {
+    var i i64 = 0;
+    while i < vec_len(def.l) { var f *RN = vec_get(def.l, i); if streq(f.name, name) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------- expressions
+func ck_scope() i64 { return vec_len(cx.vars); }
+func ck_leave(mark i64) void { while vec_len(cx.vars) > mark { vec_pop(cx.vars); } }
+
+func ck_block(n *RN, exp *RT) *RT {
+    var mark i64 = ck_scope();
+    var mod *RMod = cx.env.mod;
+    var i i64 = 0;
+    var diverges bool = false;
+    while i < vec_len(n.l) {
+        var s *RN = vec_get(n.l, i);
+        if s.k == N_ITEM && n.info == nil {
+            var m *RMod = rt_mod("", mod);
+            m.anon = 1;
+            var all *u8 = vec_new(4);
+            var j i64 = i;
+            while j < vec_len(n.l) {
+                var t *RN = vec_get(n.l, j);
+                if t.k == N_ITEM { var q i64 = 0; while q < vec_len(t.l) { vec_push(all, vec_get(t.l, q)); q = q + 1; } }
+                j = j + 1;
+            }
+            var impls i64 = vec_len(rt_impls);
+            rt_declare(m, all);
+            // New impls make the cached lists of traits incomplete.
+            while impls < vec_len(rt_impls) {
+                var impl *RN = vec_get(rt_impls, impls);
+                impl.info = rt_trait(impl.a, rt_env(m));
+                var tr *RN = impl.info;
+                if tr.v != nil { vec_push(tr.v, impl); }
+                impls = impls + 1;
+            }
+            rt_index_methods();
+            rt_index_items(m, all);
+            n.info = m;
+        }
+        i = i + 1;
+    }
+    if n.info != nil { cx.env.mod = n.info; }
+    i = 0;
+    while i < vec_len(n.l) {
+        var s *RN = vec_get(n.l, i);
+        i = i + 1;
+        rt_note(s.s, s.e, s.src);
+        if s.k == N_ITEM { continue; }
+        if s.k == N_LET {
+            var t *RT = nil;
+            if s.b != nil { t = rt_type(s.b, cx.env); }
+            if s.c != nil {
+                if t != nil { ck_to(s.c, t); }
+                else { t = ck(s.c, nil); }
+            } else if t == nil { t = rt_var(0); }
+            var st *RT = rt_shallow(t);
+            if st.k == K_NEVER && s.b == nil { diverges = true; }
+            if s.d != nil { var dt *RT = rt_shallow(ck(s.d, nil)); if dt.k != K_NEVER { rt_error_at(s.d, "the `else` of a `let` must diverge"); } }
+            ck_pat(s.a, t, 0);
+            continue;
+        }
+        var t *RT = nil;
+        if s.flag == 0 { t = ck(s.a, ty_unit); ck_coerce(s.a, t, ty_unit); }
+        else { t = ck(s.a, nil); }
+        t = rt_shallow(t);
+        if t.k == K_NEVER { diverges = true; }
+    }
+    var out *RT = ty_unit;
+    if n.a != nil {
+        if exp != nil && rt_known(exp) { ck_to(n.a, exp); out = exp; var at *RT = rt_shallow(n.a.ty); if at.k == K_NEVER { out = ty_never; } }
+        else { out = ck(n.a, exp); }
+    } else if diverges { out = ty_never; }
+    cx.env.mod = mod;
+    ck_leave(mark);
+    return out;
+}
+func ck_cond(n *RN) void {
+    // Bindings of a `let` stay in scope for the caller.
+    if n.k == N_LETC { n.ty = ty_bool; n.adj = nil; var t *RT = ck(n.b, nil); ck_pat(n.a, t, 0); return; }
+    if n.k == N_BIN && streq(n.name, "&&") { n.ty = ty_bool; n.adj = nil; n.v = nil; n.alt = nil; ck_cond(n.a); ck_cond(n.b); return; }
+    ck_to(n, ty_bool);
+}
+func ck_join(arm *RN, join *RT, have *RT) *RT {
+    // Fold one arm into the type of an `if` or `match`; have is nil until an arm returns.
+    var t *RT = ck(arm, join);
+    var s *RT = rt_shallow(t);
+    if s.k == K_NEVER { return have; }
+    if have == nil && (join == nil || !rt_known(join)) { if join != nil { rt_unify(join, t); } return t; }
+    var to *RT = have;
+    if to == nil { to = join; }
+    ck_coerce(arm, t, to);
+    return to;
+}
+func rt_is_range(t *RT) bool {
+    return t.k == K_ADT && t.def.src == 1 && (streq(t.def.name, "Range") || streq(t.def.name, "RangeInclusive") || streq(t.def.name, "RangeFrom") ||
+        streq(t.def.name, "RangeTo") || streq(t.def.name, "RangeToInclusive") || streq(t.def.name, "RangeFull"));
+}
+func ck_op_trait(op *u8) *u8 {
+    if streq(op, "+") { return "Add"; } if streq(op, "-") { return "Sub"; } if streq(op, "*") { return "Mul"; }
+    if streq(op, "/") { return "Div"; } if streq(op, "%") { return "Rem"; } if streq(op, "&") { return "BitAnd"; }
+    if streq(op, "|") { return "BitOr"; } if streq(op, "^") { return "BitXor"; } if streq(op, "<<") { return "Shl"; }
+    return "Shr";
+}
+func ck_op_method(op *u8) *u8 {
+    if streq(op, "+") { return "add"; } if streq(op, "-") { return "sub"; } if streq(op, "*") { return "mul"; }
+    if streq(op, "/") { return "div"; } if streq(op, "%") { return "rem"; } if streq(op, "&") { return "bitand"; }
+    if streq(op, "|") { return "bitor"; } if streq(op, "^") { return "bitxor"; } if streq(op, "<<") { return "shl"; }
+    return "shr";
+}
+func ck_peel(t *RT) *RT { t = rt_shallow(t); while t.k == K_REF { t = rt_shallow(rt_arg(t, 0)); } return t; }
+
+func ck_binary(n *RN, exp *RT) *RT {
+    var op *u8 = n.name;
+    n.v = nil;
+    if streq(op, "&&") || streq(op, "||") { ck_to(n.a, ty_bool); ck_to(n.b, ty_bool); return ty_bool; }
+    var compare bool = streq(op, "==") || streq(op, "!=") || streq(op, "<") || streq(op, ">") || streq(op, "<=") || streq(op, ">=");
+    var shift bool = streq(op, "<<") || streq(op, ">>");
+    var hint *RT = nil;
+    if !compare && exp != nil { var e *RT = rt_shallow(exp); if rt_is_num(e) { hint = exp; } }
+    var a *RT = rt_shallow(ck(n.a, hint));
+    if a.k == K_VAR && a.n == 0 { rt_solve(false); a = rt_shallow(a); }
+    if compare {
+        var b *RT = rt_shallow(ck(n.b, a));
+        if b.k == K_VAR && b.n == 0 { rt_solve(false); b = rt_shallow(b); }
+        if a.k == K_NEVER || b.k == K_NEVER { return ty_bool; }
+        // References compare by what they point to, one level on each side.
+        while a.k == K_REF && b.k == K_REF { a = rt_shallow(rt_arg(a, 0)); b = rt_shallow(rt_arg(b, 0)); }
+        if a.k == K_VAR || b.k == K_VAR || rt_is_num(a) || a.k == K_BOOL || a.k == K_CHAR {
+            if a.k != K_ADT && b.k != K_ADT { if !rt_unify(a, b) { rt_mismatch(n, a, b); } return ty_bool; }
+        }
+        var tr *RN = nil; var name *u8 = "eq";
+        if streq(op, "==") || streq(op, "!=") { tr = rt_in(rt_std, "PartialEq", false); }
+        else { tr = rt_in(rt_std, "PartialOrd", false); name = "partial_cmp"; }
+        if a.k == b.k && (a.k != K_ADT || a.def == b.def) && a.k != K_ARRAY && a.k != K_SLICE { rt_try_unify(a, b); }
+        var targs *u8 = vec_new(1);
+        vec_push(targs, b);
+        if rt_holds(a, tr, targs) == 0 { rt_refuse_at(n, str_concat(str_concat(rt_quoted("comparison of", rt_show(a)), rt_quoted(" with", rt_show(b))), "")); }
+        n.v = ck_trait_callee(tr, rt_find_item(tr, N_FN, name), a, targs, nil, n);
+        return ty_bool;
+    }
+    var pa *RT = ck_peel(a);
+    if rt_is_num(pa) || (pa.k == K_VAR) || pa.k == K_BOOL {
+        var want *RT = nil;
+        if !shift && pa.k != K_VAR { want = pa; }
+        else if !shift && pa.n != 0 { want = pa; }
+        var b *RT = ck_peel(ck(n.b, want));
+        if b.k == K_VAR && b.n == 0 { rt_solve(false); b = rt_shallow(b); }
+        if pa.k == K_VAR && pa.n == 0 { rt_solve(false); pa = ck_peel(pa); }
+        if a.k == K_NEVER || b.k == K_NEVER { return ty_never; }
+        if shift { return pa; }
+        if b.k != K_ADT {
+            if !rt_unify(pa, b) { rt_mismatch(n, pa, b); }
+            return rt_shallow(pa);
+        }
+        return ck_op_call(n, a, b, op);
+    }
+    if a.k == K_NEVER { ck(n.b, nil); return ty_never; }
+    var hintb *RT = nil;
+    if rt_std_adt(a, "String") { hintb = rt_ref(ty_str, 0); ck_to(n.b, hintb); return ck_op_call(n, a, hintb, op); }
+    return ck_op_call(n, a, ck(n.b, nil), op);
+}
+func ck_op_call(n *RN, a *RT, b *RT, op *u8) *RT {
+    var tr *RN = rt_in(rt_std, ck_op_trait(op), false);
+    var targs *u8 = vec_new(1);
+    vec_push(targs, b);
+    if rt_holds(a, tr, targs) == 0 { rt_refuse_at(n, str_concat(str_concat(rt_quoted("operator", op), rt_quoted(" on", rt_show(a))), rt_quoted(" and", rt_show(b)))); }
+    var c *RCallee = ck_trait_callee(tr, rt_find_item(tr, N_FN, ck_op_method(op)), a, targs, nil, n);
+    n.v = c;
+    return ck_result(c.sig);
+}
+func ck_field(n *RN) *RT {
+    var u *RT = rt_shallow(ck(n.a, nil));
+    var steps *u8 = vec_new(2);
+    if u.k == K_VAR { rt_solve(false); u = rt_shallow(u); }
+    while true {
+        if u.k == K_TUPLE && rt_digit(*n.name) {
+            var i i64 = strtoull(n.name, nil, 10);
+            if i < vec_len(u.args) { n.n = i; n.info = steps; return vec_get(u.args, i); }
+        }
+        if u.k == K_ADT && u.def.k == N_STRUCT {
+            var i i64 = rt_field_index(u.def, n.name);
+            if i >= 0 { n.n = i; n.info = steps; return rt_field_type(u, vec_get(u.def.l, i)); }
+        }
+        var next *RT = rt_deref(u, n);
+        if next == nil { rt_refuse_at(n, str_concat(rt_quoted("field", n.name), rt_quoted(" of type", rt_show(n.a.ty)))); }
+        vec_push(steps, u);
+        u = rt_shallow(next);
+        if u.k == K_VAR { rt_solve(false); u = rt_shallow(u); }
+    }
+    return nil;
+}
+func ck_index(n *RN) *RT {
+    var u *RT = rt_shallow(ck(n.a, nil));
+    if u.k == K_VAR { rt_solve(false); u = rt_shallow(u); }
+    var steps *u8 = vec_new(2);
+    n.info = steps; n.v = nil;
+    var idx *RT = nil;
+    while true {
+        if u.k == K_ARRAY || u.k == K_SLICE || u.k == K_STR {
+            if idx == nil { idx = rt_shallow(ck(n.b, ty_usize)); }
+            if idx.k == K_VAR && idx.n == 0 { rt_solve(false); idx = rt_shallow(idx); }
+            if rt_is_range(idx) {
+                if vec_len(idx.args) == 1 && !rt_unify(rt_arg(idx, 0), ty_usize) { rt_mismatch(n.b, ty_usize, rt_arg(idx, 0)); }
+                n.n = 2;
+                if u.k == K_STR { return ty_str; }
+                return rt_mk1(K_SLICE, rt_arg(u, 0));
+            }
+            if u.k == K_STR { rt_error_at(n, "a string cannot be indexed by a number"); }
+            if !rt_unify(idx, ty_usize) { rt_mismatch(n.b, ty_usize, idx); }
+            n.n = 1;
+            return rt_arg(u, 0);
+        }
+        if u.k == K_ADT && !rt_std_adt(u, "Vec") && !rt_std_adt(u, "String") {
+            var tr *RN = rt_in(rt_std, "Index", false);
+            var targs *u8 = rt_fresh_args(tr);
+            if rt_holds(u, tr, targs) != 0 {
+                if idx == nil { idx = ck(n.b, nil); }
+                targs = vec_new(1);
+                vec_push(targs, idx);
+                n.n = 3;
+                n.v = ck_trait_callee(tr, rt_find_item(tr, N_FN, "index"), u, targs, nil, n);
+                rt_solve(false);
+                var c *RCallee = n.v;
+                var r *RT = rt_shallow(ck_result(c.sig));
+                return rt_arg(r, 0);
+            }
+        }
+        var next *RT = rt_deref(u, n);
+        if next == nil { rt_refuse_at(n, rt_quoted("indexing of type", rt_show(n.a.ty))); }
+        vec_push(steps, u);
+        u = rt_shallow(next);
+    }
+    return nil;
+}
+func ck_closure(n *RN, exp *RT) *RT {
+    var c *RClo = calloc(1, 80);
+    rt_closure_ids = rt_closure_ids + 1;
+    c.id = rt_closure_ids; c.node = n; c.params = vec_new(4); c.caps = vec_new(4);
+    c.outer = cx.clo; c.depth = 1; c.move = n.flag; c.fname = rt_host("closure_");
+    c.ret = rt_var(0); c.env = cx.env;
+    if cx.clo != nil { c.depth = cx.clo.depth + 1; }
+    vec_push(cx.closures, c);
+    var t *RT = rt_mk(K_CLOSURE);
+    t.info = c;
+    var i i64 = 0;
+    while i < vec_len(n.l) {
+        var p *RN = vec_get(n.l, i);
+        if p.b != nil { vec_push(c.params, rt_type(p.b, cx.env)); } else { vec_push(c.params, rt_var(0)); }
+        i = i + 1;
+    }
+    if n.b != nil { c.ret = rt_type(n.b, cx.env); }
+    // The bound on the parameter, or the pointer type wanted, gives the signature.
+    if exp != nil {
+        var e *RT = rt_shallow(exp);
+        while (e.k == K_REF || rt_std_adt(e, "Box") || rt_std_adt(e, "Rc")) { e = rt_shallow(rt_arg(e, 0)); }
+        var want *RT = nil; var wret *RT = nil;
+        if e.k == K_VAR {
+            i = 0;
+            while i < vec_len(rt_obs) {
+                var o *ROb = vec_get(rt_obs, i);
+                if o.done == 0 && o.k == 1 && rt_shallow(o.ty) == e && rt_fn_trait(o.trait) {
+                    want = rt_type(o.seg.a, o.env); wret = rt_type(o.seg.b, o.env);
+                }
+                i = i + 1;
+            }
+        } else if e.k == K_DYN && rt_fn_trait(e.def) { want = rt_arg(e, 0); wret = rt_arg(e, 1); }
+        else if e.k == K_FNPTR {
+            var ps *u8 = vec_new(4);
+            i = 0;
+            while i + 1 < vec_len(e.args) { vec_push(ps, vec_get(e.args, i)); i = i + 1; }
+            want = rt_tuple(ps); wret = vec_get(e.args, i);
+        }
+        if want != nil {
+            want = rt_shallow(want);
+            if want.k == K_TUPLE && vec_len(want.args) != vec_len(c.params) { rt_error_at(n, "a closure takes the wrong number of arguments"); }
+            if !rt_unify(rt_tuple(c.params), want) { rt_mismatch(n, want, rt_tuple(c.params)); }
+            if n.b == nil {
+                var w *RT = rt_shallow(wret);
+                if w.k != K_VAR { rt_unify(c.ret, w); }
+            }
+        }
+    }
+    var mark i64 = ck_scope();
+    var ret *RT = cx.ret; var loops *u8 = cx.loops; var ors *u8 = cx.ors;
+    cx.clo = c; cx.ret = c.ret; cx.loops = vec_new(2); cx.ors = nil;
+    i = 0;
+    while i < vec_len(n.l) { var p *RN = vec_get(n.l, i); ck_pat(p.a, vec_get(c.params, i), 0); i = i + 1; }
+    ck_to(n.a, c.ret);
+    cx.clo = c.outer; cx.ret = ret; cx.loops = loops; cx.ors = ors;
+    ck_leave(mark);
+    n.info = c;
+    return t;
+}
+func ck_new(n *RN, exp *RT) *RT {
+    var c *RCallee = nil;
+    var seg *RN = vec_get(n.a.l, vec_len(n.a.l) - 1);
+    // A braced struct is only in the type namespace.
+    if vec_len(n.a.l) == 1 && streq(seg.name, "Self") { c = ck_ctor(cx.env.self, cx.env.self.def); }
+    else {
+        var def *RN = rt_resolve(cx.env.mod, n.a.l, 0, vec_len(n.a.l), false, n.a, false);
+        if def != nil && def.k == N_STRUCT { c = ck_ctor(rt_adt(def, rt_generic_args(def, seg, cx.env)), def); }
+        else if def != nil && def.k == N_VARIANT { c = ck_ctor(rt_adt(def.b, rt_generic_args(def.b, seg, cx.env)), def); }
+        else if def != nil && def.k == N_TYPE { var t *RT = rt_shallow(ck_prefix_type(n.a, vec_len(n.a.l))); c = ck_ctor(t, t.def); }
+        else { c = ck_path_callee(n.a); }
+    }
+    if c.kind != 3 { rt_error_at(n, "not a struct"); }
+    n.v = c;
+    ck_expect(c.adt, exp);
+    var i i64 = 0;
+    while i < vec_len(n.l) {
+        var f *RN = vec_get(n.l, i);
+        var at i64 = rt_field_index(c.fun, f.name);
+        if at < 0 { rt_error_at(f, rt_quoted("no field", f.name)); }
+        f.n = at;
+        ck_to(f.a, vec_get(c.sig.args, at));
+        i = i + 1;
+    }
+    if n.b != nil { ck_to(n.b, c.adt); }
+    else if vec_len(n.l) != vec_len(c.fun.l) { rt_error_at(n, "a struct literal misses a field"); }
+    return c.adt;
+}
+func ck_loop_find(name *u8, at *RN) *RLoop {
+    var i i64 = vec_len(cx.loops) - 1;
+    while i >= 0 {
+        var l *RLoop = vec_get(cx.loops, i);
+        if name == nil && l.depth != 9 { return l; }
+        if name != nil && l.name != nil && streq(l.name, name) { return l; }
+        i = i - 1;
+    }
+    rt_error_at(at, "`break` or `continue` outside its loop");
+    return nil;
+}
+func ck_loop(n *RN, ty *RT) *RLoop {
+    var l *RLoop = calloc(1, 48);
+    l.name = n.name; l.ty = ty; l.host = rt_host("loop");
+    vec_push(cx.loops, l);
+    n.info = l;
+    return l;
+}
+func ck_done(a *RN) *RN { var d *RN = rt_new(N_DONE, a.s, a.e, a.src); d.a = a; return d; }
+
+func ck(n *RN, exp *RT) *RT {
+    n.adj = nil; n.alt = nil;
+    if n.k != N_BLOCK { rt_note(n.s, n.e, n.src); }
+    var t *RT = ck1(n, exp);
+    n.ty = t;
+    return t;
+}
+func ck_alt(n *RN, alt *RN, exp *RT) *RT { n.alt = alt; return ck(alt, exp); }
+func ck_num(suffix *u8, exp *RT, class i64) *RT {
+    if suffix != nil {
+        var t *RT = rt_prim(suffix);
+        if t == nil { rt_refuse(rt_quoted("literal suffix", suffix)); }
+        return t;
+    }
+    if exp != nil {
+        var e *RT = rt_shallow(exp);
+        if (class == 1 && e.k == K_INT) || (class == 2 && e.k == K_FLOAT) || (e.k == K_VAR && e.n == class) { return e; }
+    }
+    return ck_lit(class);
+}
+func ck1(n *RN, exp *RT) *RT {
+    var k i64 = n.k;
+    if k == N_DONE { return n.a.ty; }
+    if k == N_INT { return ck_num(n.x, exp, 1); }
+    if k == N_FLOAT { return ck_num(n.x, exp, 2); }
+    if k == N_BOOL { return ty_bool; }
+    if k == N_CHAR { return ty_char; }
+    if k == N_BYTE { return ty_u8; }
+    if k == N_STR { return rt_ref(ty_str, 0); }
+    if k == N_BSTR { var a *RT = rt_mk1(K_ARRAY, ty_u8); vec_push(a.args, rt_len(n.n)); return rt_ref(a, 0); }
+    if k == N_PATH {
+        n.v = nil;
+        var seg *RN = vec_get(n.l, 0);
+        if n.a == nil && vec_len(n.l) == 1 && seg.l == nil {
+            var v *RV = ck_find(seg.name);
+            if v != nil {
+                n.v = v; n.flag = 5;
+                ck_capture(v);
+                return v.ty;
+            }
+        }
+        if n.flag == 5 { n.flag = 0; }
+        var c *RCallee = ck_path_callee(n);
+        n.info = c;
+        if c.kind == 4 { return c.sig; }
+        if c.kind == 3 && c.fun.n == 0 { ck_expect(c.adt, exp); return c.adt; }
+        if c.kind == 3 && c.fun.n == 2 { rt_error_at(n, "this constructor needs named fields"); }
+        return rt_fndef(c);
+    }
+    if k == N_BIN { return ck_binary(n, exp); }
+    if k == N_ASSIGN {
+        if n.a.k == N_PATH && vec_len(n.a.l) == 1 {
+            var seg *RN = vec_get(n.a.l, 0);
+            if streq(seg.name, "_") { n.flag = 1; ck(n.b, nil); return ty_unit; }
+        }
+        if n.a.k == N_TUP {
+            // (a, b) = (c, d) assigns after the right side is complete.
+            var sb *StringBuilder = sb_new();
+            var parts *u8 = vec_new(4);
+            vec_push(parts, n.b);
+            sb_str(sb, "{ let (");
+            var i i64 = 0;
+            while i < vec_len(n.a.l) { sb_str(sb, "__t"); sb_int(sb, i); sb_str(sb, ", "); i = i + 1; }
+            sb_str(sb, ") = $0; ");
+            i = 0;
+            while i < vec_len(n.a.l) {
+                vec_push(parts, vec_get(n.a.l, i));
+                sb_str(sb, "$"); sb_int(sb, i + 1); sb_str(sb, " = __t"); sb_int(sb, i); sb_str(sb, "; ");
+                i = i + 1;
+            }
+            sb_str(sb, "}");
+            return ck_alt(n, rquote(sb_finish(sb), parts), nil);
+        }
+        n.flag = 0;
+        var t *RT = ck(n.a, nil);
+        ck_to(n.b, t);
+        return ty_unit;
+    }
+    if k == N_OPASSIGN {
+        n.v = nil;
+        var a *RT = rt_shallow(ck(n.a, nil));
+        if a.k == K_VAR && a.n == 0 { rt_solve(false); a = rt_shallow(a); }
+        if rt_is_num(a) || a.k == K_BOOL || a.k == K_VAR {
+            var shift bool = streq(n.name, "<<") || streq(n.name, ">>");
+            var hint *RT = a;
+            if shift { hint = nil; }
+            var b *RT = ck_peel(ck(n.b, hint));
+            if !shift && !rt_unify(a, b) { rt_mismatch(n, a, b); }
+            return ty_unit;
+        }
+        var b *RT = nil;
+        if rt_std_adt(a, "String") { b = rt_ref(ty_str, 0); ck_to(n.b, b); } else { b = ck(n.b, nil); }
+        var name *u8 = str_concat(ck_op_trait(n.name), "Assign");
+        var tr *RN = rt_in(rt_std, name, false);
+        var targs *u8 = vec_new(1);
+        vec_push(targs, b);
+        if rt_holds(a, tr, targs) == 0 { rt_refuse_at(n, str_concat(rt_quoted("operator", str_concat(n.name, "=")), rt_quoted(" on", rt_show(a)))); }
+        n.v = ck_trait_callee(tr, rt_find_item(tr, N_FN, str_concat(ck_op_method(n.name), "_assign")), a, targs, nil, n);
+        return ty_unit;
+    }
+    if k == N_UN {
+        n.v = nil;
+        if streq(n.name, "*") {
+            var t *RT = rt_shallow(ck(n.a, nil));
+            if t.k == K_VAR { rt_solve(false); t = rt_shallow(t); }
+            var d *RT = rt_deref(t, n);
+            if d == nil { rt_refuse_at(n, rt_quoted("dereference of type", rt_show(t))); }
+            return d;
+        }
+        var t *RT = rt_shallow(ck(n.a, exp));
+        if t.k == K_VAR && t.n == 0 { rt_solve(false); t = rt_shallow(t); }
+        var p *RT = ck_peel(t);
+        if rt_is_num(p) || p.k == K_BOOL { return p; }
+        if t.k == K_NEVER { return t; }
+        var name *u8 = "Neg"; var m *u8 = "neg";
+        if streq(n.name, "!") { name = "Not"; m = "not"; }
+        var tr *RN = rt_in(rt_std, name, false);
+        if rt_holds(t, tr, vec_new(1)) == 0 { rt_refuse_at(n, str_concat(rt_quoted("operator", n.name), rt_quoted(" on", rt_show(t)))); }
+        var c *RCallee = ck_trait_callee(tr, rt_find_item(tr, N_FN, m), t, vec_new(1), nil, n);
+        n.v = c;
+        return ck_result(c.sig);
+    }
+    if k == N_REF {
+        var hint *RT = nil;
+        if exp != nil {
+            var e *RT = rt_shallow(exp);
+            if e.k == K_REF {
+                hint = rt_shallow(rt_arg(e, 0));
+                if hint.k == K_SLICE && n.a.k == N_ARR { var a *RT = rt_mk1(K_ARRAY, rt_arg(hint, 0)); vec_push(a.args, rt_var(0)); hint = a; }
+                else if hint.k == K_STR || hint.k == K_SLICE || hint.k == K_DYN || rt_blocklike(n.a) { hint = nil; }
+            }
+        }
+        return rt_ref(ck(n.a, hint), n.flag);
+    }
+    if k == N_CALL { return ck_call(n, exp); }
+    if k == N_MCALL { return ck_mcall(n, exp); }
+    if k == N_FIELDX { return ck_field(n); }
+    if k == N_INDEX { return ck_index(n); }
+    if k == N_RANGE {
+        var t *RT = nil;
+        var hint *RT = nil;
+        if exp != nil { hint = rt_shallow(exp); if !rt_is_num(hint) { hint = nil; } }
+        if n.a != nil { t = ck(n.a, hint); }
+        if n.b != nil {
+            if t == nil { t = ck(n.b, hint); }
+            else { var u *RT = ck(n.b, t); if !rt_unify(t, u) { rt_mismatch(n, t, u); } }
+        }
+        if n.a != nil && n.b != nil { if n.flag == 1 { return rt_std_type("RangeInclusive", t); } return rt_std_type("Range", t); }
+        if n.a != nil { return rt_std_type("RangeFrom", t); }
+        if n.b != nil { if n.flag == 1 { return rt_std_type("RangeToInclusive", t); } return rt_std_type("RangeTo", t); }
+        return rt_std_type("RangeFull", nil);
+    }
+    if k == N_CAST {
+        var to *RT = rt_type(n.b, cx.env);
+        var hint *RT = nil;
+        var goal *RT = rt_shallow(to);
+        var pointer bool = goal.k == K_REF || goal.k == K_FNPTR || goal.k == K_ADT;
+        if n.a.k == N_INT || n.a.k == N_FLOAT || pointer { hint = to; }
+        var t *RT = rt_shallow(ck(n.a, hint));
+        if t.k == K_VAR && t.n == 0 { rt_solve(false); }
+        var s *RT = rt_shallow(to);
+        if s.k == K_VAR { rt_unify(to, t); }
+        else if pointer { ck_coerce(n.a, t, to); n.flag = 9; }
+        return to;
+    }
+    if k == N_TRY {
+        var t *RT = rt_shallow(ck(n.a, nil));
+        if t.k == K_VAR { rt_solve(false); t = rt_shallow(t); }
+        var d *RN = ck_done(n.a);
+        d.ty = t;
+        if rt_std_adt(t, "Option") { return ck_alt(n, rq1("match $0 { ::std::option::Option::Some(__v) => __v, ::std::option::Option::None => return ::std::option::Option::None }", d), exp); }
+        if rt_std_adt(t, "Result") { return ck_alt(n, rq1("match $0 { ::std::result::Result::Ok(__v) => __v, ::std::result::Result::Err(__e) => return ::std::result::Result::Err(::std::convert::From::from(__e)) }", d), exp); }
+        rt_refuse_at(n, rt_quoted("`?` on type", rt_show(t)));
+    }
+    if k == N_TUP {
+        var types *u8 = vec_new(4);
+        var want *RT = nil;
+        if exp != nil { want = rt_shallow(exp); if want.k != K_TUPLE || vec_len(want.args) != vec_len(n.l) { want = nil; } }
+        var i i64 = 0;
+        while i < vec_len(n.l) {
+            if want != nil { vec_push(types, ck_to(vec_get(n.l, i), vec_get(want.args, i))); }
+            else { vec_push(types, ck(vec_get(n.l, i), nil)); }
+            i = i + 1;
+        }
+        return rt_tuple(types);
+    }
+    if k == N_ARR || k == N_REP {
+        var elem *RT = rt_var(0);
+        if exp != nil { var e *RT = rt_shallow(exp); if e.k == K_ARRAY || e.k == K_SLICE { elem = rt_arg(e, 0); } }
+        var len *RT = nil;
+        if k == N_REP { ck_to(n.a, elem); len = rt_len_type(n.b, cx.env); }
+        else {
+            var i i64 = 0;
+            while i < vec_len(n.l) { ck_to(vec_get(n.l, i), elem); i = i + 1; }
+            len = rt_len(vec_len(n.l));
+        }
+        var a *RT = rt_mk1(K_ARRAY, elem);
+        vec_push(a.args, len);
+        return a;
+    }
+    if k == N_NEW { return ck_new(n, exp); }
+    if k == N_BLOCK {
+        if n.name != nil {
+            var t *RT = exp;
+            if t == nil { t = rt_var(0); }
+            var l *RLoop = ck_loop(n, t);
+            l.depth = 9;
+            var keep *u8 = n.info;
+            n.info = nil;
+            var saved *u8 = n.name; n.name = nil;
+            var b *RT = ck_block(n, t);
+            n.name = saved;
+            if n.info != nil { rt_refuse_at(n, "item inside a labeled block"); }
+            n.info = keep;
+            vec_pop(cx.loops);
+            b = rt_shallow(b);
+            if b.k != K_NEVER { if !rt_unify(b, t) { rt_mismatch(n, t, b); } }
+            return t;
+        }
+        return ck_block(n, exp);
+    }
+    if k == N_IF {
+        var mark i64 = ck_scope();
+        ck_cond(n.a);
+        if n.c == nil { ck_to(n.b, ty_unit); ck_leave(mark); return ty_unit; }
+        var have *RT = ck_join(n.b, exp, nil);
+        ck_leave(mark);
+        have = ck_join(n.c, exp, have);
+        if have == nil { return ty_never; }
+        return have;
+    }
+    if k == N_LETC { rt_refuse_at(n, "`let` in this position"); }
+    if k == N_MATCH {
+        var t *RT = ck(n.a, nil);
+        var have *RT = nil;
+        var i i64 = 0;
+        while i < vec_len(n.l) {
+            var arm *RN = vec_get(n.l, i);
+            var mark i64 = ck_scope();
+            ck_pat(arm.a, t, 0);
+            if arm.b != nil { ck_cond(arm.b); }
+            var join *RT = exp;
+            if have != nil && !rt_known(exp) { join = have; }
+            have = ck_join(arm.c, join, have);
+            ck_leave(mark);
+            i = i + 1;
+        }
+        if have == nil { return ty_never; }
+        return have;
+    }
+    if k == N_WHILE {
+        var mark i64 = ck_scope();
+        ck_loop(n, ty_unit);
+        ck_cond(n.a);
+        ck_to(n.b, ty_unit);
+        vec_pop(cx.loops);
+        ck_leave(mark);
+        return ty_unit;
+    }
+    if k == N_LOOP {
+        var t *RT = rt_var(0);
+        var l *RLoop = ck_loop(n, t);
+        ck_to(n.b, ty_unit);
+        vec_pop(cx.loops);
+        if l.broke == 0 { return ty_never; }
+        return t;
+    }
+    if k == N_FOR {
+        var b *RN = rq3("{ let mut __it = ::std::iter::IntoIterator::into_iter($0); loop { match ::std::iter::Iterator::next(&mut __it) { ::std::option::Option::None => break, ::std::option::Option::Some($1) => $2 } } }", n.b, n.a, n.c);
+        b.a.name = n.name;
+        return ck_alt(n, b, ty_unit);
+    }
+    if k == N_BREAK {
+        var l *RLoop = ck_loop_find(n.name, n);
+        l.broke = 1;
+        n.info = l;
+        if n.a != nil { ck_to(n.a, l.ty); }
+        else if !rt_unify(l.ty, ty_unit) { rt_error_at(n, "`break` without the loop's value"); }
+        return ty_never;
+    }
+    if k == N_CONT { n.info = ck_loop_find(n.name, n); return ty_never; }
+    if k == N_RET {
+        if n.a != nil { ck_to(n.a, cx.ret); }
+        else if !rt_unify(cx.ret, ty_unit) { rt_error_at(n, "`return` without a value"); }
+        return ty_never;
+    }
+    if k == N_CLOSURE { return ck_closure(n, exp); }
+    rt_refuse_at(n, "expression");
+    return nil;
+}
+func rt_blocklike(n *RN) bool { return n.k == N_IF || n.k == N_MATCH || n.k == N_BLOCK || n.k == N_LOOP; }
+
+// Settle what is left once a whole body is checked.
+func ck_finish() void {
+    rt_solve(false);
+    var i i64 = 0;
+    while i < vec_len(cx.lits) {
+        var t *RT = rt_shallow(vec_get(cx.lits, i));
+        if t.k == K_VAR { if t.n == 1 { rt_bind(t, ty_i32); } if t.n == 2 { rt_bind(t, ty_f64); } rt_solve(false); }
+        i = i + 1;
+    }
+    rt_solve(true);
+    i = 0;
+    while i < vec_len(rt_obs) {
+        var o *ROb = vec_get(rt_obs, i);
+        if o.k == 2 { rt_error_at(o.at, rt_quoted("cannot infer the type of", o.name)); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(cx.closures) {
+        var c *RClo = vec_get(cx.closures, i);
+        var j i64 = 0;
+        while j < vec_len(c.params) { vec_set(c.params, j, rt_zonk(vec_get(c.params, j))); j = j + 1; }
+        c.ret = rt_zonk(c.ret);
+        j = 0;
+        while j < vec_len(c.caps) { var v *RV = vec_get(c.caps, j); v.ty = rt_zonk(v.ty); j = j + 1; }
+        i = i + 1;
+    }
+}
+func rt_zonk(t *RT) *RT {
+    t = rt_shallow(t);
+    if t.args == nil || t.k == K_CLOSURE || rt_ground_now(t) { return t; }
+    var u *RT = rt_mk(t.k);
+    u.n = t.n; u.def = t.def; u.id = t.id; u.info = t.info;
+    u.args = vec_new(2);
+    var i i64 = 0;
+    while i < vec_len(t.args) { vec_push(u.args, rt_zonk(vec_get(t.args, i))); i = i + 1; }
+    return u;
+}
+func rt_ground_now(t *RT) bool {
+    // Already free of variables, bound ones included.
+    if t.k == K_VAR || t.k == K_OPAQUE { return false; }
+    if t.args == nil { return true; }
+    var i i64 = 0;
+    while i < vec_len(t.args) { if !rt_ground_now(vec_get(t.args, i)) { return false; } i = i + 1; }
+    return true;
+}

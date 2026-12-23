@@ -1,0 +1,1095 @@
+// Emit lang's AST for one checked instance at a time.
+//
+// Every value is one word. A scalar is itself, with integers sign- or
+// zero-extended and floats as their bits. A struct, tuple or array is a block of
+// words, and an enum with fields is a block that starts with its variant's
+// number. A reference or Box is the address of the word that holds the value.
+// A pointer to a str or slice is a block of data address and length, and one to
+// a dyn is a block of data address and functions.
+include "example/rt/check.lang"
+
+struct RInst { name *u8; fun *RN; env *REnv; hidden *RT; state i64; }
+struct RLow { out *u8; decls *u8; }
+
+var lx *RLow = nil;
+var rt_decls *u8 = nil;          // finished functions
+var rt_queue *u8 = nil;
+var rt_insts *u8 = nil;          // key -> RInst
+var rt_helpers *u8 = nil;        // key -> host name of a copy or thunk
+var rt_consts *u8 = nil;
+
+func lo_emit(s *u8) void { vec_push(lx.out, s); }
+func lo_id(name *u8) *u8 { return ast_ident(name); }
+func lo_n(v i64) *u8 {
+    // The least i64 has no literal of its own.
+    if v == (cast(i64, 1) << 63) { return ast_sub(ast_int(v + 1), ast_int(1)); }
+    return ast_int(v);
+}
+func lo_declare(name *u8) void { vec_push(lx.decls, ast_var(name, ast_type_i64(), ast_int(0))); }
+func lo_set(name *u8, v *u8) void { lo_emit(ast_assign(ast_ident(name), v)); }
+func lo_tmp(v *u8) *u8 {
+    var name *u8 = rt_host("t");
+    lo_declare(name);
+    lo_set(name, v);
+    return ast_ident(name);
+}
+func lo_do(call *u8) void { lo_emit(ast_expr_stmt(call)); }
+func lo_ld(a *u8) *u8 { return ast_call1("rr_ld", a); }
+func lo_at(a *u8, i i64) *u8 { return ast_call2("rr_at", a, ast_int(i)); }
+func lo_block_begin() *u8 { var saved *u8 = lx.out; lx.out = ast_vec(); return saved; }
+func lo_block_end(saved *u8) *u8 { var b *u8 = ast_block(lx.out); lx.out = saved; return b; }
+
+func rt_unsized(t *RT) bool { t = rt_shallow(t); return t.k == K_STR || t.k == K_SLICE || t.k == K_DYN; }
+func rt_clike(def *RN) bool {
+    if def.k != N_ENUM { return false; }
+    var i i64 = 0;
+    while i < vec_len(def.l) { var v *RN = vec_get(def.l, i); if v.n != 0 { return false; } i = i + 1; }
+    return true;
+}
+func rt_scalar(t *RT) bool {
+    t = rt_shallow(t);
+    return t.k == K_INT || t.k == K_FLOAT || t.k == K_BOOL || t.k == K_CHAR || t.k == K_REF || t.k == K_NEVER || t.k == K_FNPTR ||
+        t.k == K_FNDEF || (t.k == K_ADT && rt_clike(t.def)) || (t.k == K_TUPLE && vec_len(t.args) == 0);
+}
+func rt_kind(t *RT) i64 {
+    t = rt_shallow(t);
+    if t.k == K_INT { return t.n; }
+    if t.k == K_BOOL { return 11; }
+    if t.k == K_CHAR { return 12; }
+    if t.k == K_FLOAT { return t.n; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- instances
+func rt_env_key(sb *StringBuilder, env *REnv) void {
+    if env.self != nil { rt_key_to(sb, env.self, 0); }
+    var i i64 = 0;
+    while i < vec_len(env.types) { sb_char(sb, '|'); rt_key_to(sb, vec_get(env.types, i), 0); i = i + 1; }
+}
+func rt_instance(fun *RN, env *REnv) *RInst {
+    var sb *StringBuilder = sb_new();
+    sb_int(sb, rt_id(fun)); sb_char(sb, ':');
+    rt_env_key(sb, env);
+    var key *u8 = sb_finish(sb);
+    if map_has(rt_insts, key) { return map_get(rt_insts, key); }
+    if fun.c == nil && fun.k == N_FN { rt_refuse_at(fun, rt_quoted("function without a body", fun.name)); }
+    var inst *RInst = calloc(1, 40);
+    rt_hosts = rt_hosts + 1;
+    var nm *StringBuilder = sb_new();
+    sb_str(nm, "rt_"); sb_str(nm, fun.name); sb_char(nm, '_'); sb_int(nm, rt_hosts);
+    inst.name = sb_finish(nm);
+    inst.fun = fun;
+    inst.env = rt_env_copy(env);
+    if inst.env.self != nil { inst.env.self = rt_shallow(inst.env.self); }
+    map_set(rt_insts, key, inst);
+    vec_push(rt_queue, inst);
+    if vec_len(rt_queue) > 20000 { rt_refuse("generic code that instantiates without end"); }
+    return inst;
+}
+func rt_reveal(t *RT) *RT {
+    var c *RCallee = t.info;
+    var env *REnv = c.env;
+    var fun *RN = c.fun;
+    if c.kind == 2 {
+        if !rt_ground(c.self) { return nil; }
+        env = rt_method_env(c.trait, c.targs, fun, c.self, c.env);
+        fun = rt_method_fn;
+    }
+    if env.self != nil && !rt_ground(env.self) { return nil; }
+    var i i64 = 0;
+    while i < vec_len(env.types) { if !rt_ground(vec_get(env.types, i)) { return nil; } i = i + 1; }
+    var inst *RInst = rt_instance(fun, env);
+    if inst.state == 1 { return nil; }
+    if inst.state == 0 { rt_compile(inst); }
+    return inst.hidden;
+}
+func rt_compile(inst *RInst) void {
+    if inst.state != 0 { return; }
+    inst.state = 1;
+    var fun *RN = inst.fun;
+    var inside *u8 = rt_inside; rt_inside = inst.name;
+    var saved_cx *RCtx = cx; var saved_lx *RLow = lx; var saved_obs *u8 = rt_obs; var saved_trail *u8 = rt_trail;
+    var s i64 = rt_last_start; var e i64 = rt_last_end;
+    rt_obs = vec_new(32); rt_trail = vec_new(64);
+    cx = calloc(1, 64);
+    cx.env = inst.env; cx.vars = vec_new(16); cx.loops = vec_new(4); cx.lits = vec_new(16); cx.closures = vec_new(4);
+    cx.env.owner = fun;
+    lx = calloc(1, 16);
+    lx.out = ast_vec(); lx.decls = ast_vec();
+    var params *u8 = ast_vec();
+    var hosts *u8 = vec_new(4);
+    var types *u8 = vec_new(4);
+    var i i64 = 0;
+    if fun.k == N_CONST {
+        cx.ret = rt_type(fun.b, cx.env);
+        ck_to(fun.a, cx.ret);
+        ck_finish();
+        lo_emit(ast_return(lo(fun.a)));
+    } else {
+        if fun.b.k == NT_IMPL { cx.ret = rt_var(0); rt_impl_hint(fun.b, cx.ret); } else { cx.ret = rt_type(fun.b, cx.env); }
+        while i < vec_len(fun.l) {
+            var p *RN = vec_get(fun.l, i);
+            var t *RT = rt_type(p.b, cx.env);
+            ck_pat(p.a, t, 0);
+            var host *u8 = rt_host("p");
+            vec_push(hosts, host); vec_push(types, t);
+            ast_push(params, ast_param(host, ast_type_i64()));
+            i = i + 1;
+        }
+        ck_to(fun.c, cx.ret);
+        ck_finish();
+        inst.hidden = rt_zonk(cx.ret);
+        i = 0;
+        while i < vec_len(fun.l) {
+            var p *RN = vec_get(fun.l, i);
+            lo_pat(p.a, ast_call1("rr_ref", ast_addr(lo_id(vec_get(hosts, i)))), nil);
+            i = i + 1;
+        }
+        lo_emit(ast_return(lo(fun.c)));
+    }
+    lo_function(inst.name, params);
+    inst.state = 2;
+    cx = saved_cx; lx = saved_lx; rt_obs = saved_obs; rt_trail = saved_trail;
+    rt_inside = inside;
+    rt_note(s, e, 0);
+}
+// `-> impl Fn(A) -> B` gives a returned closure its parameter types.
+func rt_impl_hint(n *RN, ret *RT) void {
+    var i i64 = 0;
+    while i < vec_len(n.l) { rt_bound(ret, vec_get(n.l, i), cx.env, n); i = i + 1; }
+}
+func lo_function(name *u8, params *u8) void {
+    var body *u8 = lx.decls;
+    var i i64 = 0;
+    while i < vec_len(lx.out) { ast_push(body, vec_get(lx.out, i)); i = i + 1; }
+    ast_push(rt_decls, ast_func(name, params, ast_type_i64(), ast_block(body)));
+}
+
+// ---------------------------------------------------------------- trait methods
+var rt_method_fn *RN = nil;
+// Choose the body of a trait's function for a known type.
+func rt_method_env(tr *RN, targs *u8, fun *RN, self *RT, call *REnv) *REnv {
+    var t *RT = rt_shallow(self);
+    var env *REnv = rt_select(tr, t, targs, nil);
+    if env == nil {
+        if rt_select_count > 1 { rt_refuse(str_concat(rt_quoted("overlapping impls of", tr.name), rt_quoted(" for", rt_show(t)))); }
+        rt_error(str_concat(rt_quoted("type", rt_show(t)), rt_quoted(" has no impl of", tr.name)));
+    }
+    rt_solve(false);
+    var own *RN = rt_find_item(env.impl, fun.k, fun.name);
+    var first i64 = vec_len(tr.l2);
+    if own == nil {
+        var d *REnv = rt_trait_env(tr, env.targs, t);
+        rt_method_fn = fun;
+        rt_method_generics(d, fun, fun, call, first);
+        return d;
+    }
+    rt_method_fn = own;
+    rt_method_generics(env, own, fun, call, first);
+    return env;
+}
+func rt_method_generics(env *REnv, own *RN, fun *RN, call *REnv, first i64) void {
+    var i i64 = 0;
+    while own.l2 != nil && i < vec_len(own.l2) {
+        var g *RN = vec_get(own.l2, i);
+        rt_env_add(env, g.name, vec_get(call.types, first + i));
+        i = i + 1;
+    }
+}
+func rt_table_fns(tr *RN, out *u8) void {
+    // The functions a dyn of this trait can call, as trait and function pairs.
+    var i i64 = 0;
+    while i < vec_len(tr.l) {
+        var f *RN = vec_get(tr.l, i);
+        if f.k == N_FN && f.flag >= 2 && vec_len(f.l2) == 0 && vec_len(f.l3) == 0 { vec_push(out, tr); vec_push(out, f); }
+        i = i + 1;
+    }
+    var supers *u8 = tr.info;
+    var env *REnv = rt_env(tr.mod);
+    i = 0;
+    while i < vec_len(supers) { var s *RN = rt_trait(vec_get(supers, i), env); if s.n != 1 { rt_table_fns(s, out); } i = i + 1; }
+}
+
+func lo_name_call(name *u8, args *u8) *u8 { return lo_tmp(ast_call_named(name, args)); }
+func lo_callee(c *RCallee, args *u8, at *RN) *u8 {
+    if c.kind == 3 { return lo_make(c.adt, c.fun, args); }
+    if c.kind == 1 { return lo_name_call(rt_inst_name(c.fun, c.env), args); }
+    return lo_trait_call(c.trait, c.targs, c.fun, c.self, c.env, args, at);
+}
+func rt_inst_name(fun *RN, env *REnv) *u8 { var i *RInst = rt_instance(fun, env); return i.name; }
+func lo_trait_call(tr *RN, targs *u8, fun *RN, self *RT, env *REnv, args *u8, at *RN) *u8 {
+    var t *RT = rt_shallow(self);
+    if at != nil { rt_note(at.s, at.e, at.src); }
+    if t.k == K_DYN && rt_extends(t.def, tr) {
+        var fns *u8 = vec_new(8);
+        rt_table_fns(t.def, fns);
+        var i i64 = 0;
+        while i < vec_len(fns) {
+            if vec_get(fns, i) == tr && vec_get(fns, i + 1) == fun {
+                var fat *u8 = vec_get(args, 0);
+                return lo_indirect(lo_ld(lo_at(fat, 1 + i / 2)), lo_ld(fat), args, 1);
+            }
+            i = i + 2;
+        }
+        // A provided method that no table holds runs on the dyn itself.
+        if fun.c != nil && fun.flag >= 2 {
+            var d *REnv = rt_trait_env(tr, targs, t);
+            rt_method_generics(d, fun, fun, env, vec_len(tr.l2));
+            return lo_name_call(rt_inst_name(fun, d), args);
+        }
+        rt_refuse(rt_quoted("dyn call of", fun.name));
+    }
+    if t.k == K_CLOSURE && streq(fun.name, "clone") { return lo_tmp(lo_copy(t, lo_ld(vec_get(args, 0)))); }
+    var e *REnv = rt_method_env(tr, targs, fun, t, env);
+    return lo_name_call(rt_inst_name(rt_method_fn, e), args);
+}
+func lo_indirect(code *u8, data *u8, args *u8, skip i64) *u8 {
+    var all *u8 = ast_vec();
+    ast_push(all, code); ast_push(all, data);
+    var i i64 = skip;
+    while i < vec_len(args) { ast_push(all, vec_get(args, i)); i = i + 1; }
+    var n i64 = vec_len(args) - skip;
+    if n > 6 { rt_refuse("indirect call with more than 6 arguments"); }
+    return lo_name_call(str_concat("rr_call", i64_text(n)), all);
+}
+
+// ---------------------------------------------------------------- values
+func lo_words(vals *u8, first i64) *u8 {
+    // first is a leading variant number, or -1.
+    var n i64 = vec_len(vals);
+    if first >= 0 { n = n + 1; }
+    var b *u8 = lo_tmp(ast_call1("rr_new", ast_int(n)));
+    var at i64 = 0;
+    if first >= 0 { lo_do(ast_call2("rr_st", b, ast_int(first))); at = 1; }
+    var i i64 = 0;
+    while i < vec_len(vals) { lo_do(ast_call2("rr_st", lo_at(b, at + i), vec_get(vals, i))); i = i + 1; }
+    return b;
+}
+func lo_make(adt *RT, shape *RN, vals *u8) *u8 {
+    if shape.k == N_VARIANT {
+        if rt_clike(shape.b) { return ast_int(shape.flag); }
+        if vec_len(vals) == 0 { return ast_call1("rr_unit", ast_int(shape.flag)); }
+        return lo_words(vals, shape.flag);
+    }
+    return lo_words(vals, 0 - 1);
+}
+// A value read from a place whose own copy stays usable.
+func lo_copy(t *RT, v *u8) *u8 {
+    t = rt_shallow(t);
+    if rt_scalar(t) || !rt_is_copy(t) { return v; }
+    if t.k == K_CLOSURE { var c *RClo = t.info; if c.move == 0 { return v; } }
+    return ast_call1(lo_copier(t), v);
+}
+func lo_copier(t *RT) *u8 {
+    var sb *StringBuilder = sb_new();
+    rt_key_to(sb, t, 0);
+    var key *u8 = sb_finish(sb);
+    if map_has(rt_helpers, key) { return map_get(rt_helpers, key); }
+    var name *u8 = rt_host("rt_copy_");
+    map_set(rt_helpers, key, name);
+    var saved *RLow = lx;
+    lx = calloc(1, 16);
+    lx.out = ast_vec(); lx.decls = ast_vec();
+    var from *u8 = lo_id("from");
+    var i i64 = 0;
+    if t.k == K_ARRAY {
+        var len *RT = rt_shallow(rt_arg(t, 1));
+        var b *u8 = lo_tmp(ast_call1("rr_new", ast_int(len.n)));
+        var at *u8 = lo_tmp(ast_int(0));
+        var body *u8 = lo_block_begin();
+        lo_do(ast_call2("rr_st", ast_call2("rr_at", b, at), lo_copy(rt_arg(t, 0), lo_ld(ast_call2("rr_at", from, at)))));
+        lo_emit(ast_assign(at, ast_add(at, ast_int(1))));
+        var loop *u8 = lo_block_end(body);
+        lo_emit(ast_while(ast_lt(at, ast_int(len.n)), loop));
+        lo_emit(ast_return(b));
+    } else if t.k == K_ADT && t.def.k == N_ENUM {
+        while i < vec_len(t.def.l) {
+            var v *RN = vec_get(t.def.l, i);
+            if vec_len(v.l) > 0 {
+                var body *u8 = lo_block_begin();
+                var vals *u8 = vec_new(4);
+                var j i64 = 0;
+                while j < vec_len(v.l) { vec_push(vals, lo_copy(rt_field_type(t, vec_get(v.l, j)), lo_ld(lo_at(from, j + 1)))); j = j + 1; }
+                lo_emit(ast_return(lo_words(vals, i)));
+                var arm *u8 = lo_block_end(body);
+                lo_emit(ast_if_then(ast_eq(lo_ld(from), ast_int(i)), arm));
+            }
+            i = i + 1;
+        }
+        lo_emit(ast_return(from));
+    } else {
+        var vals *u8 = vec_new(4);
+        if t.k == K_TUPLE { while i < vec_len(t.args) { vec_push(vals, lo_copy(rt_arg(t, i), lo_ld(lo_at(from, i)))); i = i + 1; } }
+        else if t.k == K_CLOSURE {
+            var c *RClo = t.info;
+            while i < vec_len(c.caps) {
+                vec_push(vals, ast_call1("rr_cell", lo_copy(rt_cap_type(vec_get(c.caps, i)), lo_ld(lo_ld(lo_at(from, i))))));
+                i = i + 1;
+            }
+        } else { while i < vec_len(t.def.l) { vec_push(vals, lo_copy(rt_field_type(t, vec_get(t.def.l, i)), lo_ld(lo_at(from, i)))); i = i + 1; } }
+        lo_emit(ast_return(lo_words(vals, 0 - 1)));
+    }
+    var params *u8 = ast_vec();
+    ast_push(params, ast_param("from", ast_type_i64()));
+    lo_function(name, params);
+    lx = saved;
+    return name;
+}
+func lo_read(t *RT, addr *u8) *u8 { return lo_tmp(lo_copy(t, lo_ld(addr))); }
+
+// From the address of a t to the address of what it dereferences to.
+func lo_deref(t *RT, addr *u8, at *RN) *u8 {
+    t = rt_shallow(t);
+    if t.k == K_REF { return lo_ld(addr); }
+    if t.k == K_ARRAY { var len *RT = rt_shallow(rt_arg(t, 1)); return ast_call2("rr_pair", lo_ld(addr), ast_int(len.n)); }
+    if t.def.src == 1 {
+        if streq(t.def.name, "String") || streq(t.def.name, "Vec") { return ast_call1("rr_view", lo_ld(addr)); }
+        return lo_ld(addr);
+    }
+    var tr *RN = rt_in(rt_std, "Deref", false);
+    var args *u8 = ast_vec();
+    ast_push(args, addr);
+    var none *u8 = vec_new(1);
+    return lo_trait_call(tr, none, rt_find_item(tr, N_FN, "deref"), t, rt_trait_env(tr, none, t), args, at);
+}
+func lo_steps(steps *u8, addr *u8, at *RN) *u8 {
+    var i i64 = 0;
+    while steps != nil && i < vec_len(steps) { addr = lo_deref(vec_get(steps, i), addr, at); i = i + 1; }
+    return addr;
+}
+func lo_thunk(t *RT) *u8 {
+    // A function that takes the address of a callable of type t, then its arguments.
+    t = rt_shallow(t);
+    var sb *StringBuilder = sb_new();
+    sb_str(sb, "thunk"); rt_key_to(sb, t, 0);
+    var key *u8 = sb_finish(sb);
+    if map_has(rt_helpers, key) { return map_get(rt_helpers, key); }
+    var name *u8 = rt_host("rt_thunk_");
+    map_set(rt_helpers, key, name);
+    var n i64 = 0;
+    if t.k == K_CLOSURE { var c *RClo = t.info; n = vec_len(c.params); }
+    else if t.k == K_FNPTR { n = vec_len(t.args) - 1; }
+    else { var s *RT = rt_fndef_sig(t, nil); n = vec_len(s.args) - 1; }
+    var saved *RLow = lx;
+    lx = calloc(1, 16);
+    lx.out = ast_vec(); lx.decls = ast_vec();
+    var params *u8 = ast_vec();
+    var args *u8 = ast_vec();
+    ast_push(params, ast_param("slot", ast_type_i64()));
+    var i i64 = 0;
+    while i < n {
+        var p *u8 = str_concat("a", i64_text(i));
+        ast_push(params, ast_param(p, ast_type_i64())); ast_push(args, lo_id(p));
+        i = i + 1;
+    }
+    lo_emit(ast_return(lo_call_value(t, lo_ld(lo_id("slot")), args, nil)));
+    lo_function(name, params);
+    lx = saved;
+    return name;
+}
+func lo_call_value(t *RT, v *u8, args *u8, at *RN) *u8 {
+    t = rt_shallow(t);
+    while t.k == K_REF || (t.k == K_ADT && !rt_unsized(rt_arg(t, 0))) {
+        t = rt_shallow(rt_arg(t, 0));
+        if !rt_unsized(t) { v = lo_ld(v); }
+    }
+    if t.k == K_ADT { t = rt_shallow(rt_arg(t, 0)); }
+    if t.k == K_CLOSURE {
+        var c *RClo = t.info;
+        var all *u8 = ast_vec();
+        ast_push(all, v);
+        var i i64 = 0;
+        while i < vec_len(args) { ast_push(all, vec_get(args, i)); i = i + 1; }
+        return lo_name_call(c.fname, all);
+    }
+    if t.k == K_FNDEF { return lo_callee(t.info, args, at); }
+    v = lo_tmp(v);
+    return lo_indirect(lo_ld(lo_at(v, 1)), lo_ld(v), args, 0);
+}
+func lo_fat(cur *RT, target *RT, data *u8, at *RN) *u8 {
+    var vals *u8 = vec_new(4);
+    vec_push(vals, data);
+    if rt_fn_trait(target.def) { vec_push(vals, ast_call1("rr_code", ast_addr(lo_id(lo_thunk(cur))))); return lo_words(vals, 0 - 1); }
+    var fns *u8 = vec_new(8);
+    rt_table_fns(target.def, fns);
+    var i i64 = 0;
+    while i < vec_len(fns) {
+        var tr *RN = vec_get(fns, i); var f *RN = vec_get(fns, i + 1);
+        var targs *u8 = rt_fresh_args(tr);
+        if tr == target.def { targs = rt_dyn_args(target); }
+        var env *REnv = rt_method_env(tr, targs, f, cur, rt_trait_env(tr, targs, cur));
+        vec_push(vals, ast_call1("rr_code", ast_addr(lo_id(rt_inst_name(rt_method_fn, env)))));
+        i = i + 2;
+    }
+    return lo_words(vals, 0 - 1);
+}
+func lo_adjusted(n *RN, v *u8) *u8 {
+    var adj *u8 = n.adj;
+    if adj == nil { return v; }
+    var i i64 = 0;
+    while i < vec_len(adj) {
+        var a *RAdj = vec_get(adj, i);
+        if a.k == 1 { v = lo_tmp(lo_steps(a.steps, v, n)); }
+        else if a.k == 2 { v = lo_fat(rt_shallow(a.from), rt_shallow(a.to), v, n); }
+        else {
+            var vals *u8 = vec_new(2);
+            vec_push(vals, ast_call1("rr_cell", v)); vec_push(vals, ast_call1("rr_code", ast_addr(lo_id(lo_thunk(a.from)))));
+            v = lo_words(vals, 0 - 1);
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------- places
+func lo_is_place(n *RN) bool {
+    if n.alt != nil || n.adj != nil { return false; }
+    if n.k == N_DONE { return lo_is_place(n.a); }
+    if n.k == N_PATH {
+        if n.flag == 5 { return true; }
+        var c *RCallee = n.info;
+        return c.kind == 4 && c.fun.flag == 1;
+    }
+    return n.k == N_FIELDX || n.k == N_INDEX || (n.k == N_UN && streq(n.name, "*"));
+}
+func lo_addr(n *RN) *u8 {
+    if !lo_is_place(n) { return lo_tmp(ast_call1("rr_cell", lo(n))); }
+    if n.k == N_DONE { return lo_addr(n.a); }
+    if n.k == N_PATH {
+        if n.flag != 5 { return lo_const(n.info); }
+        var v *RV = n.v;
+        if v.boxed == 1 { return lo_id(v.host); }
+        return lo_tmp(ast_call1("rr_ref", ast_addr(lo_id(v.host))));
+    }
+    if n.k == N_FIELDX {
+        var base *u8 = lo_steps(n.info, lo_addr(n.a), n);
+        return lo_tmp(lo_at(lo_ld(base), n.n));
+    }
+    if n.k == N_UN {
+        var t *RT = rt_shallow(n.a.ty);
+        if t.k == K_REF || rt_std_adt(t, "Box") || rt_std_adt(t, "Rc") || rt_std_adt(t, "Arc") {
+            // The value of a pointer is the address; a Box itself stays where it is.
+            if lo_is_place(n.a) { return lo_tmp(lo_ld(lo_addr(n.a))); }
+            return lo(n.a);
+        }
+        return lo_tmp(lo_deref(t, lo_addr(n.a), n));
+    }
+    // N_INDEX
+    var steps *u8 = n.info;
+    var base *u8 = lo_steps(steps, lo_addr(n.a), n);
+    var u *RT = n.a.ty;
+    if vec_len(steps) > 0 { u = rt_deref(vec_get(steps, vec_len(steps) - 1), n); }
+    u = rt_shallow(u);
+    if n.n == 3 {
+        base = lo_tmp(base);
+        var args *u8 = ast_vec();
+        ast_push(args, base); ast_push(args, lo(n.b));
+        return lo_callee(n.v, args, n);
+    }
+    if u.k == K_ARRAY {
+        var len *RT = rt_shallow(rt_arg(u, 1));
+        if n.n == 1 {
+            var block *u8 = lo_tmp(lo_ld(base));
+            return lo_tmp(ast_call3("rr_index", block, lo(n.b), ast_int(len.n)));
+        }
+        base = ast_call2("rr_pair", lo_ld(base), ast_int(len.n));
+    }
+    base = lo_tmp(base);
+    if n.n == 1 { return lo_tmp(ast_call2("rr_index_view", base, lo(n.b))); }
+    var r *RT = rt_shallow(n.b.ty);
+    var range *u8 = lo(n.b);
+    var from *u8 = ast_int(0); var to *u8 = ast_int(0 - 1); var width *u8 = ast_int(8);
+    var name *u8 = r.def.name;
+    if streq(name, "Range") || streq(name, "RangeInclusive") || streq(name, "RangeFrom") { from = lo_ld(range); }
+    if streq(name, "Range") { to = lo_ld(lo_at(range, 1)); }
+    if streq(name, "RangeInclusive") { to = ast_call1("rr_after", lo_ld(lo_at(range, 1))); }
+    if streq(name, "RangeTo") { to = lo_ld(range); }
+    if streq(name, "RangeToInclusive") { to = ast_call1("rr_after", lo_ld(range)); }
+    if streq(name, "RangeFrom") || streq(name, "RangeFull") { to = ast_call1("rr_view_len", base); }
+    if u.k == K_STR { width = ast_int(1); }
+    return lo_tmp(ast_call4("rr_range", base, from, to, width));
+}
+extern func strtod(s *u8, end **u8) f64;
+extern func strtof(s *u8, end **u8) f32;
+func lo_float(kind i64, text *u8) *u8 {
+    if kind == 64 { var d f64 = strtod(text, nil); return lo_n(__core_numeric("bitcast", "i64", "f64", d)); }
+    return lo_n(__core_numeric("bitcast", "u32", "f32", strtof(text, nil)));
+}
+func lo_const(c *RCallee) *u8 {
+    // The address of a static's cell, or the value of a constant.
+    var fun *RN = c.fun; var env *REnv = c.env;
+    if c.trait != nil {
+        env = rt_method_env(c.trait, c.targs, fun, c.self, c.env);
+        fun = rt_method_fn;
+    }
+    if fun.a == nil { rt_refuse(rt_quoted("constant without a value", fun.name)); }
+    var name *u8 = rt_inst_name(fun, env);
+    var t *RT = rt_shallow(c.sig);
+    if fun.flag != 1 && !rt_is_copy(t) { return lo_tmp(ast_call0(name)); }
+    var cell *u8 = str_concat(name, "_cell");
+    if !map_has(rt_consts, name) { map_set(rt_consts, name, 1); ast_push(rt_decls, ast_var(cell, ast_type_i64(), ast_int(0))); }
+    var saved *u8 = lo_block_begin();
+    lo_set(cell, ast_call1("rr_cell", ast_call0(name)));
+    lo_emit(ast_if_then_block(ast_eq(lo_id(cell), ast_int(0)), saved));
+    if fun.flag == 1 { return lo_tmp(lo_id(cell)); }
+    return lo_read(t, lo_id(cell));
+}
+func ast_if_then_block(cond *u8, saved *u8) *u8 { var b *u8 = lo_block_end(saved); return ast_if_then(cond, b); }
+
+// ---------------------------------------------------------------- patterns
+func lo_fail(cond *u8, fail *u8) void {
+    if fail == nil { lo_emit(ast_if_then(cond, ast_block1(ast_expr_stmt(ast_call0("rr_unreachable"))))); return; }
+    lo_emit(ast_if_then(cond, ast_block1(ast_break(fail))));
+}
+func lo_bind(v *RV, value *u8) void {
+    if v.used == 0 { v.used = 1; lo_declare(v.host); }
+    if v.boxed == 1 { value = ast_call1("rr_cell", value); }
+    lo_set(v.host, value);
+}
+func lo_equal(t *RT, a *u8, b *u8, at *RN) *u8 {
+    t = rt_shallow(t);
+    if t.k == K_FLOAT { return ast_call4("rr_fcmp", ast_int(t.n), ast_int(0), a, b); }
+    if t.k == K_REF { var i *RT = rt_shallow(rt_arg(t, 0)); if i.k == K_STR { return ast_call2("rr_str_eq", a, b); } }
+    if t.k == K_REF || !rt_scalar(t) { rt_refuse_at(at, rt_quoted("constant pattern of type", rt_show(t))); }
+    return ast_eq(a, b);
+}
+func lo_less(t *RT, a *u8, b *u8) *u8 {
+    t = rt_shallow(t);
+    if t.k == K_FLOAT { return ast_call4("rr_fcmp", ast_int(t.n), ast_int(1), a, b); }
+    if t.k == K_INT && t.n >= 9 { return ast_call2("rr_ult", a, b); }
+    return ast_lt(a, b);
+}
+func lo_pat(p *RN, addr *u8, fail *u8) void {
+    if p.alt != nil { lo_pat(p.alt, addr, fail); return; }
+    if p.k == P_WILD || p.k == P_REST { return; }
+    if p.k == P_ID {
+        addr = lo_tmp(addr);
+        if p.a != nil { lo_pat(p.a, addr, fail); }
+        if p.info == 0 { lo_bind(p.v, lo_copy(p.ty, lo_ld(addr))); } else { lo_bind(p.v, addr); }
+        return;
+    }
+    if p.k == P_OR {
+        addr = lo_tmp(addr);
+        var ok *u8 = lo_tmp(ast_int(0));
+        var i i64 = 0;
+        while i < vec_len(p.l) {
+            var label *u8 = rt_host("alt");
+            var saved *u8 = lo_block_begin();
+            lo_pat(vec_get(p.l, i), addr, label);
+            lo_emit(ast_assign(ok, ast_int(1)));
+            lo_emit(ast_break(label));
+            var body *u8 = lo_block_end(saved);
+            lo_emit(ast_if_then(ast_eq(ok, ast_int(0)), ast_block1(ast_while_labeled(ast_bool(true), body, label))));
+            i = i + 1;
+        }
+        lo_fail(ast_eq(ok, ast_int(0)), fail);
+        return;
+    }
+    if p.k == P_REF { lo_pat(p.a, lo_ld(addr), fail); return; }
+    var i i64 = 0;
+    while i < p.n { addr = lo_ld(addr); i = i + 1; }
+    var t *RT = rt_shallow(p.ty);
+    if p.k == P_LIT { lo_fail(ast_not(lo_equal(t, lo_ld(addr), lo(p.a), p)), fail); return; }
+    if p.k == P_RANGE {
+        var v *u8 = lo_tmp(lo_ld(addr));
+        if p.a != nil { lo_fail(lo_less(t, v, lo(p.a)), fail); }
+        if p.b != nil {
+            if p.flag == 1 { lo_fail(lo_less(t, lo(p.b), v), fail); } else { lo_fail(ast_not(lo_less(t, v, lo(p.b))), fail); }
+        }
+        return;
+    }
+    if p.k == P_TUP {
+        if vec_len(p.l) == 0 { return; }
+        lo_pat_list(p, lo_tmp(lo_ld(addr)), 0, vec_len(t.args), fail);
+        return;
+    }
+    if p.k == P_SLICE {
+        var data *u8 = nil; var len *u8 = nil;
+        if t.k == K_ARRAY { var l *RT = rt_shallow(rt_arg(t, 1)); data = lo_tmp(lo_ld(addr)); len = ast_int(l.n); }
+        else { addr = lo_tmp(addr); data = lo_tmp(lo_ld(addr)); len = lo_tmp(lo_ld(lo_at(addr, 1))); }
+        var rest i64 = ck_rest(p.l);
+        var n i64 = vec_len(p.l);
+        if rest < 0 { lo_fail(ast_ne(len, ast_int(n)), fail); } else { lo_fail(ast_lt(len, ast_int(n - 1)), fail); }
+        i = 0;
+        while i < n {
+            var q *RN = vec_get(p.l, i);
+            if i == rest {
+                if q.k == P_ID { lo_bind(q.v, ast_call2("rr_pair", lo_at(data, i), ast_sub(len, ast_int(n - 1)))); }
+            } else if rest >= 0 && i > rest { lo_pat(q, ast_call2("rr_at", data, ast_sub(len, ast_int(n - i))), fail); }
+            else { lo_pat(q, lo_at(data, i), fail); }
+            i = i + 1;
+        }
+        return;
+    }
+    var c *RCallee = p.v;
+    if c.kind == 4 { lo_fail(ast_not(lo_equal(t, lo_ld(addr), lo_const(c), p)), fail); return; }
+    var first i64 = 0;
+    var block *u8 = lo_tmp(lo_ld(addr));
+    if c.fun.k == N_VARIANT {
+        first = 1;
+        if rt_clike(c.fun.b) { lo_fail(ast_ne(block, ast_int(c.fun.flag)), fail); }
+        else if vec_len(c.fun.b.l) > 1 { lo_fail(ast_ne(lo_ld(block), ast_int(c.fun.flag)), fail); }
+    }
+    if p.k == P_TS { lo_pat_list(p, block, first, vec_len(c.fun.l), fail); return; }
+    if p.k == P_ST {
+        while i < 0 { i = i + 1; }
+        i = 0;
+        while i < vec_len(p.l) { var f *RN = vec_get(p.l, i); lo_pat(f.a, lo_at(block, first + f.n), fail); i = i + 1; }
+    }
+}
+func lo_pat_list(p *RN, block *u8, first i64, m i64, fail *u8) void {
+    var rest i64 = ck_rest(p.l);
+    var n i64 = vec_len(p.l);
+    var i i64 = 0;
+    while i < n {
+        if i != rest {
+            var at i64 = i;
+            if rest >= 0 && i > rest { at = m - (n - i); }
+            lo_pat(vec_get(p.l, i), lo_at(block, first + at), fail);
+        }
+        i = i + 1;
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+func lo_atom(v *u8) *u8 { return lo_tmp(v); }
+func lo_peeled(n *RN) *u8 {
+    var v *u8 = lo(n);
+    var t *RT = rt_shallow(n.ty);
+    while t.k == K_REF { v = lo_ld(v); t = rt_shallow(rt_arg(t, 0)); }
+    return v;
+}
+func lo_args(l *u8, out *u8) *u8 { var i i64 = 0; while i < vec_len(l) { ast_push(out, lo(vec_get(l, i))); i = i + 1; } return out; }
+func lo_stmts_value(n *RN) *u8 { return lo(n); }
+func lo_is_unit(t *RT) bool { t = rt_shallow(t); return t.k == K_NEVER || (t.k == K_TUPLE && vec_len(t.args) == 0); }
+
+func lo_has_let(n *RN) bool {
+    if n.k == N_LETC { return true; }
+    return n.k == N_BIN && streq(n.name, "&&") && (lo_has_let(n.a) || lo_has_let(n.b));
+}
+// Leave through `fail` unless the condition holds; its bindings stay set.
+func lo_cond(n *RN, fail *u8) void {
+    if n.k == N_LETC { lo_pat(n.a, lo_addr(n.b), fail); return; }
+    if n.k == N_BIN && streq(n.name, "&&") && lo_has_let(n) { lo_cond(n.a, fail); lo_cond(n.b, fail); return; }
+    lo_fail(ast_eq(lo(n), ast_int(0)), fail);
+}
+func lo_arith(op *u8, t *RT, a *u8, b *u8) *u8 {
+    t = rt_shallow(t);
+    var kind *u8 = ast_int(rt_kind(t));
+    if t.k == K_FLOAT {
+        var code i64 = 0;
+        if streq(op, "-") { code = 1; } if streq(op, "*") { code = 2; } if streq(op, "/") { code = 3; } if streq(op, "%") { code = 4; }
+        return ast_call4("rr_farith", kind, ast_int(code), a, b);
+    }
+    if streq(op, "&") { return ast_band(a, b); }
+    if streq(op, "|") { return ast_bor(a, b); }
+    if streq(op, "^") { return ast_bxor(a, b); }
+    var name *u8 = "rr_add";
+    if streq(op, "-") { name = "rr_sub"; } if streq(op, "*") { name = "rr_mul"; } if streq(op, "/") { name = "rr_div"; }
+    if streq(op, "%") { name = "rr_rem"; } if streq(op, "<<") { name = "rr_shl"; } if streq(op, ">>") { name = "rr_shr"; }
+    return ast_call3(name, kind, a, b);
+}
+func lo_ref_place(n *RN) *u8 { return lo_addr(n); }
+func lo_binary(n *RN) *u8 {
+    var op *u8 = n.name;
+    if streq(op, "&&") || streq(op, "||") {
+        var r *u8 = lo_tmp(lo(n.a));
+        var saved *u8 = lo_block_begin();
+        lo_emit(ast_assign(r, lo(n.b)));
+        var b *u8 = lo_block_end(saved);
+        if streq(op, "&&") { lo_emit(ast_if_then(ast_ne(r, ast_int(0)), b)); } else { lo_emit(ast_if_then(ast_eq(r, ast_int(0)), b)); }
+        return r;
+    }
+    var compare bool = streq(op, "==") || streq(op, "!=") || streq(op, "<") || streq(op, ">") || streq(op, "<=") || streq(op, ">=");
+    if compare && n.v != nil {
+        var a *u8 = lo_addr(n.a); var b *u8 = lo_addr(n.b);
+        var ta *RT = rt_shallow(n.a.ty); var tb *RT = rt_shallow(n.b.ty);
+        while ta.k == K_REF && tb.k == K_REF {
+            a = lo_ld(a); b = lo_ld(b);
+            ta = rt_shallow(rt_arg(ta, 0)); tb = rt_shallow(rt_arg(tb, 0));
+        }
+        var args *u8 = ast_vec();
+        ast_push(args, a); ast_push(args, b);
+        var r *u8 = lo_callee(n.v, args, n);
+        if streq(op, "==") { return r; }
+        if streq(op, "!=") { return lo_tmp(ast_eq(r, ast_int(0))); }
+        var code i64 = 0;
+        if streq(op, "<=") { code = 1; } if streq(op, ">") { code = 2; } if streq(op, ">=") { code = 3; }
+        return lo_tmp(ast_call2("rr_ordered", ast_int(code), r));
+    }
+    if n.v != nil {
+        var args *u8 = ast_vec();
+        ast_push(args, lo(n.a)); ast_push(args, lo(n.b));
+        return lo_callee(n.v, args, n);
+    }
+    var a *u8 = lo_tmp(lo_peeled(n.a));
+    var b *u8 = lo_tmp(lo_peeled(n.b));
+    var t *RT = ck_peel(n.a.ty);
+    if t.k == K_NEVER { return ast_int(0); }
+    if compare {
+        if streq(op, "==") { if t.k == K_FLOAT { return lo_tmp(ast_call4("rr_fcmp", ast_int(t.n), ast_int(0), a, b)); } return lo_tmp(ast_eq(a, b)); }
+        if streq(op, "!=") { if t.k == K_FLOAT { return lo_tmp(ast_eq(ast_call4("rr_fcmp", ast_int(t.n), ast_int(0), a, b), ast_int(0))); } return lo_tmp(ast_ne(a, b)); }
+        if streq(op, "<") { return lo_tmp(lo_less(t, a, b)); }
+        if streq(op, ">") { return lo_tmp(lo_less(t, b, a)); }
+        if t.k == K_FLOAT {
+            if streq(op, "<=") { return lo_tmp(ast_call4("rr_fcmp", ast_int(t.n), ast_int(2), a, b)); }
+            return lo_tmp(ast_call4("rr_fcmp", ast_int(t.n), ast_int(2), b, a));
+        }
+        if streq(op, "<=") { return lo_tmp(ast_eq(lo_less(t, b, a), ast_int(0))); }
+        return lo_tmp(ast_eq(lo_less(t, a, b), ast_int(0)));
+    }
+    return lo_tmp(lo_arith(op, t, a, b));
+}
+func lo_store(n *RN, v *u8) void {
+    if n.k == N_PATH && n.flag == 5 {
+        var x *RV = n.v;
+        if x.boxed == 0 { if x.used == 0 { x.used = 1; lo_declare(x.host); } lo_set(x.host, v); return; }
+    }
+    lo_do(ast_call2("rr_st", lo_addr(n), v));
+}
+func lo_cast(n *RN) *u8 {
+    var v *u8 = lo(n.a);
+    if n.flag == 9 { return v; }
+    var from *RT = rt_shallow(n.a.ty);
+    var to *RT = rt_shallow(n.ty);
+    if from.k == K_ADT && rt_clike(from.def) && to.k == K_INT {
+        if from.def.flag == 1 {
+            // Written discriminants; each unwritten one follows the last.
+            var tag *u8 = lo_tmp(v);
+            var out *u8 = lo_tmp(ast_int(0));
+            var next i64 = 0;
+            var i i64 = 0;
+            while i < vec_len(from.def.l) {
+                var d *RN = vec_get(from.def.l, i);
+                if d.a != nil {
+                    if d.a.k == N_UN { next = 0 - rt_const_usize(d.a.a, rt_env(from.def.mod)); } else { next = rt_const_usize(d.a, rt_env(from.def.mod)); }
+                }
+                lo_emit(ast_if_then(ast_eq(tag, ast_int(i)), ast_block1(ast_assign(out, ast_int(next)))));
+                next = next + 1;
+                i = i + 1;
+            }
+            v = out;
+        }
+        return lo_tmp(ast_call2("rr_wrap", ast_int(to.n), v));
+    }
+    if from.k == K_FLOAT {
+        if to.k == K_FLOAT { return lo_tmp(ast_call3("rr_fcast", ast_int(from.n), ast_int(to.n), v)); }
+        if to.k == K_INT { return lo_tmp(ast_call3("rr_f2i", ast_int(from.n), ast_int(to.n), v)); }
+    }
+    if from.k == K_INT || from.k == K_BOOL || from.k == K_CHAR {
+        if to.k == K_FLOAT { return lo_tmp(ast_call3("rr_i2f", ast_int(rt_kind(from)), ast_int(to.n), v)); }
+        if to.k == K_INT { return lo_tmp(ast_call2("rr_wrap", ast_int(to.n), v)); }
+        if to.k == K_CHAR { return v; }
+    }
+    if from.k == to.k && rt_try_unify(from, to) { return v; }
+    rt_refuse_at(n, str_concat(rt_quoted("cast from", rt_show(from)), rt_quoted(" to", rt_show(to))));
+    return nil;
+}
+func lo_closure(n *RN) *u8 {
+    var c *RClo = n.info;
+    var saved *RLow = lx;
+    lx = calloc(1, 16);
+    lx.out = ast_vec(); lx.decls = ast_vec();
+    var used *u8 = vec_new(4);
+    var i i64 = 0;
+    while i < vec_len(c.caps) {
+        var v *RV = vec_get(c.caps, i);
+        vec_push(used, v.used);
+        v.used = 1;
+        lo_declare(v.host);
+        lo_set(v.host, lo_ld(lo_at(lo_id("env"), i)));
+        i = i + 1;
+    }
+    var params *u8 = ast_vec();
+    ast_push(params, ast_param("env", ast_type_i64()));
+    i = 0;
+    while i < vec_len(n.l) {
+        var p *RN = vec_get(n.l, i);
+        var host *u8 = rt_host("p");
+        ast_push(params, ast_param(host, ast_type_i64()));
+        lo_pat(p.a, ast_call1("rr_ref", ast_addr(lo_id(host))), nil);
+        i = i + 1;
+    }
+    lo_emit(ast_return(lo(n.a)));
+    lo_function(c.fname, params);
+    lx = saved;
+    var vals *u8 = vec_new(4);
+    i = 0;
+    while i < vec_len(c.caps) {
+        var v *RV = vec_get(c.caps, i);
+        v.used = vec_get(used, i);
+        if c.move == 1 { vec_push(vals, lo_tmp(ast_call1("rr_cell", lo_copy(v.ty, lo_ld(lo_id(v.host)))))); }
+        else { vec_push(vals, lo_id(v.host)); }
+        i = i + 1;
+    }
+    return lo_words(vals, 0 - 1);
+}
+func lo_match(n *RN) *u8 {
+    var r *u8 = lo_tmp(ast_int(0));
+    var place *u8 = lo_tmp(lo_addr(n.a));
+    var done *u8 = rt_host("match");
+    var outer *u8 = lo_block_begin();
+    var i i64 = 0;
+    while i < vec_len(n.l) {
+        var arm *RN = vec_get(n.l, i);
+        var label *u8 = rt_host("arm");
+        var saved *u8 = lo_block_begin();
+        lo_pat(arm.a, place, label);
+        if arm.b != nil { lo_cond(arm.b, label); }
+        lo_emit(ast_assign(r, lo(arm.c)));
+        lo_emit(ast_break(done));
+        var body *u8 = lo_block_end(saved);
+        lo_emit(ast_while_labeled(ast_bool(true), body, label));
+        i = i + 1;
+    }
+    lo_do(ast_call0("rr_unreachable"));
+    lo_emit(ast_break(done));
+    var all *u8 = lo_block_end(outer);
+    lo_emit(ast_while_labeled(ast_bool(true), all, done));
+    return r;
+}
+func lo_if(n *RN) *u8 {
+    var r *u8 = lo_tmp(ast_int(0));
+    if !lo_has_let(n.a) {
+        var c *u8 = lo(n.a);
+        var saved *u8 = lo_block_begin();
+        lo_emit(ast_assign(r, lo(n.b)));
+        var yes *u8 = lo_block_end(saved);
+        if n.c == nil { lo_emit(ast_if_then(ast_ne(c, ast_int(0)), yes)); return r; }
+        saved = lo_block_begin();
+        lo_emit(ast_assign(r, lo(n.c)));
+        var no *u8 = lo_block_end(saved);
+        lo_emit(ast_if(ast_ne(c, ast_int(0)), yes, no));
+        return r;
+    }
+    var done *u8 = rt_host("if");
+    var other *u8 = rt_host("else");
+    var outer *u8 = lo_block_begin();
+    var saved *u8 = lo_block_begin();
+    lo_cond(n.a, other);
+    lo_emit(ast_assign(r, lo(n.b)));
+    lo_emit(ast_break(done));
+    var yes *u8 = lo_block_end(saved);
+    lo_emit(ast_while_labeled(ast_bool(true), yes, other));
+    if n.c != nil { lo_emit(ast_assign(r, lo(n.c))); }
+    lo_emit(ast_break(done));
+    var all *u8 = lo_block_end(outer);
+    lo_emit(ast_while_labeled(ast_bool(true), all, done));
+    return r;
+}
+func lo_block(n *RN) *u8 {
+    var i i64 = 0;
+    while i < vec_len(n.l) {
+        var s *RN = vec_get(n.l, i);
+        i = i + 1;
+        rt_note(s.s, s.e, s.src);
+        if s.k == N_ITEM { continue; }
+        if s.k == N_LET {
+            if s.c == nil {
+                if s.a.k != P_ID { rt_refuse_at(s, "pattern in a `let` without a value"); }
+                lo_bind(s.a.v, ast_int(0));
+                continue;
+            }
+            if s.d != nil {
+                var done *u8 = rt_host("let");
+                var other *u8 = rt_host("else");
+                var place *u8 = lo_tmp(lo_addr(s.c));
+                var outer *u8 = lo_block_begin();
+                var saved *u8 = lo_block_begin();
+                lo_pat(s.a, place, other);
+                lo_emit(ast_break(done));
+                var yes *u8 = lo_block_end(saved);
+                lo_emit(ast_while_labeled(ast_bool(true), yes, other));
+                lo(s.d);
+                lo_emit(ast_break(done));
+                var all *u8 = lo_block_end(outer);
+                lo_emit(ast_while_labeled(ast_bool(true), all, done));
+                continue;
+            }
+            if s.a.k == P_ID && s.a.alt == nil && s.a.info == 0 && s.a.a == nil { lo_bind(s.a.v, lo(s.c)); continue; }
+            if s.a.k == P_WILD { lo(s.c); continue; }
+            lo_pat(s.a, lo_addr(s.c), nil);
+            continue;
+        }
+        lo(s.a);
+    }
+    if n.a == nil { return ast_int(0); }
+    return lo(n.a);
+}
+func lo(n *RN) *u8 {
+    if n.adj == nil { return lo1(n); }
+    return lo_adjusted(n, lo1(n));
+}
+func lo1(n *RN) *u8 {
+    if n.alt != nil { return lo(n.alt); }
+    var k i64 = n.k;
+    if k != N_BLOCK && k != N_DONE { rt_note(n.s, n.e, n.src); }
+    var t *RT = rt_shallow(n.ty);
+    if k == N_DONE { return lo(n.a); }
+    if k == N_INT { return lo_n(n.n); }
+    if k == N_BOOL || k == N_CHAR || k == N_BYTE { return ast_int(n.n); }
+    if k == N_FLOAT { return lo_float(t.n, n.name); }
+    if k == N_STR { return lo_tmp(ast_call2("rr_str", ast_string(n.name), ast_int(n.n))); }
+    if k == N_BSTR { return lo_tmp(ast_call2("rr_bytes", ast_string(n.name), ast_int(n.n))); }
+    if k == N_PATH && n.flag != 5 {
+        var c *RCallee = n.info;
+        if c.kind == 4 { if c.fun.flag == 1 { return lo_read(t, lo_const(c)); } return lo_const(c); }
+        if c.kind == 3 && c.fun.n == 0 { return lo_make(c.adt, c.fun, vec_new(1)); }
+        return ast_int(0);
+    }
+    if k == N_PATH {
+        var v *RV = n.v;
+        if v.boxed == 1 { return lo_read(t, lo_id(v.host)); }
+        if v.mutable == 0 && rt_scalar(t) { return lo_id(v.host); }
+        return lo_tmp(lo_copy(t, lo_id(v.host)));
+    }
+    if lo_is_place1(n) { return lo_read(t, lo_addr_raw(n)); }
+    if k == N_BIN { return lo_binary(n); }
+    if k == N_ASSIGN {
+        if n.flag == 1 { lo(n.b); return ast_int(0); }
+        lo_store(n.a, lo(n.b));
+        return ast_int(0);
+    }
+    if k == N_OPASSIGN {
+        if n.v != nil {
+            var a *u8 = lo_addr(n.a);
+            var args *u8 = ast_vec();
+            ast_push(args, a); ast_push(args, lo(n.b));
+            lo_callee(n.v, args, n);
+            return ast_int(0);
+        }
+        var b *u8 = lo_tmp(lo_peeled(n.b));
+        if n.a.k == N_PATH && n.a.flag == 5 {
+            var v *RV = n.a.v;
+            if v.boxed == 0 { lo_set(v.host, lo_arith(n.name, n.a.ty, lo_id(v.host), b)); return ast_int(0); }
+        }
+        var a *u8 = lo_addr(n.a);
+        lo_do(ast_call2("rr_st", a, lo_arith(n.name, n.a.ty, lo_ld(a), b)));
+        return ast_int(0);
+    }
+    if k == N_UN {
+        if n.v != nil { var args *u8 = ast_vec(); ast_push(args, lo(n.a)); return lo_callee(n.v, args, n); }
+        if streq(n.name, "-") && n.a.k == N_INT { return lo_n(0 - n.a.n); }
+        var v *u8 = lo_peeled(n.a);
+        if t.k == K_BOOL { return lo_tmp(ast_eq(v, ast_int(0))); }
+        if t.k == K_NEVER { return ast_int(0); }
+        if streq(n.name, "-") { return lo_tmp(ast_call2("rr_neg", ast_int(rt_kind(t)), v)); }
+        return lo_tmp(ast_call2("rr_wrap", ast_int(rt_kind(t)), ast_bxor(v, ast_int(0 - 1))));
+    }
+    if k == N_REF { return lo_addr(n.a); }
+    if k == N_CALL {
+        if n.flag == 7 { return lo_intrinsic(n); }
+        if n.v != nil { return lo_callee(n.v, lo_args(n.l, ast_vec()), n); }
+        var f *u8 = lo(n.a);
+        return lo_call_value(n.a.ty, f, lo_args(n.l, ast_vec()), n);
+    }
+    if k == N_MCALL {
+        var m *RMethod = n.v;
+        var args *u8 = ast_vec();
+        if m.by == 0 && vec_len(m.steps) == 0 { ast_push(args, lo(n.a)); }
+        else {
+            var addr *u8 = lo_tmp(lo_steps(m.steps, lo_addr(n.a), n));
+            if m.by == 0 { ast_push(args, lo_read(vec_get(m.callee.sig.args, 0), addr)); } else { ast_push(args, addr); }
+        }
+        return lo_callee(m.callee, lo_args(n.l, args), n);
+    }
+    if k == N_RANGE {
+        var vals *u8 = vec_new(3);
+        if n.a != nil { vec_push(vals, lo(n.a)); }
+        if n.b != nil { vec_push(vals, lo(n.b)); }
+        if n.a != nil && n.b != nil && n.flag == 1 { vec_push(vals, ast_int(0)); }
+        return lo_words(vals, 0 - 1);
+    }
+    if k == N_CAST { return lo_cast(n); }
+    if k == N_TUP { if vec_len(n.l) == 0 { return ast_int(0); } return lo_words(lo_args(n.l, vec_new(4)), 0 - 1); }
+    if k == N_ARR { return lo_words(lo_args(n.l, vec_new(8)), 0 - 1); }
+    if k == N_REP {
+        var len *RT = rt_shallow(rt_arg(t, 1));
+        var v *u8 = lo_tmp(lo(n.a));
+        var b *u8 = lo_tmp(ast_call1("rr_new", ast_int(len.n)));
+        var i *u8 = lo_tmp(ast_int(0));
+        var saved *u8 = lo_block_begin();
+        lo_do(ast_call2("rr_st", ast_call2("rr_at", b, i), lo_copy(rt_arg(t, 0), v)));
+        lo_emit(ast_assign(i, ast_add(i, ast_int(1))));
+        var body *u8 = lo_block_end(saved);
+        lo_emit(ast_while(ast_lt(i, ast_int(len.n)), body));
+        return b;
+    }
+    if k == N_NEW {
+        var c *RCallee = n.v;
+        var vals *u8 = vec_new(4);
+        var i i64 = 0;
+        while i < vec_len(c.fun.l) { vec_push(vals, nil); i = i + 1; }
+        i = 0;
+        while i < vec_len(n.l) { var f *RN = vec_get(n.l, i); vec_set(vals, f.n, lo(f.a)); i = i + 1; }
+        if n.b != nil {
+            var base *u8 = lo_tmp(lo_ld(lo_addr(n.b)));
+            i = 0;
+            while i < vec_len(vals) {
+                if vec_get(vals, i) == nil { vec_set(vals, i, lo_read(rt_field_type(c.adt, vec_get(c.fun.l, i)), lo_at(base, i))); }
+                i = i + 1;
+            }
+        }
+        return lo_make(c.adt, c.fun, vals);
+    }
+    if k == N_BLOCK {
+        if n.name == nil { return lo_block(n); }
+        var l *RLoop = n.info;
+        l.done = lo_tmp(ast_int(0));
+        var saved *u8 = lo_block_begin();
+        lo_emit(ast_assign(l.done, lo_block(n)));
+        lo_emit(ast_break(l.host));
+        var body *u8 = lo_block_end(saved);
+        lo_emit(ast_while_labeled(ast_bool(true), body, l.host));
+        return l.done;
+    }
+    if k == N_IF { return lo_if(n); }
+    if k == N_MATCH { return lo_match(n); }
+    if k == N_WHILE || k == N_LOOP {
+        var l *RLoop = n.info;
+        l.done = lo_tmp(ast_int(0));
+        var saved *u8 = lo_block_begin();
+        if k == N_WHILE { lo_cond(n.a, l.host); }
+        lo(n.b);
+        var body *u8 = lo_block_end(saved);
+        lo_emit(ast_while_labeled(ast_bool(true), body, l.host));
+        return l.done;
+    }
+    if k == N_BREAK {
+        var l *RLoop = n.info;
+        if n.a != nil { var v *u8 = lo(n.a); lo_emit(ast_assign(l.done, v)); }
+        lo_emit(ast_break(l.host));
+        return ast_int(0);
+    }
+    if k == N_CONT { var l *RLoop = n.info; lo_emit(ast_continue(l.host)); return ast_int(0); }
+    if k == N_RET {
+        if n.a != nil { lo_emit(ast_return(lo(n.a))); } else { lo_emit(ast_return(ast_int(0))); }
+        return ast_int(0);
+    }
+    if k == N_CLOSURE { return lo_closure(n); }
+    rt_refuse_at(n, "expression");
+    return nil;
+}
+func lo_is_place1(n *RN) bool { return n.k == N_FIELDX || n.k == N_INDEX || (n.k == N_UN && streq(n.name, "*")); }
+func lo_addr_raw(n *RN) *u8 {
+    // The place under a node whose own value is about to be coerced.
+    var adj *u8 = n.adj;
+    n.adj = nil;
+    var a *u8 = lo_addr(n);
+    n.adj = adj;
+    return a;
+}
+func lo_intrinsic(n *RN) *u8 {
+    var seg *RN = vec_get(n.a.l, 0);
+    if streq(seg.name, "__kind") { return ast_int(rt_kind(n.info)); }
+    if streq(seg.name, "__tag") {
+        var a *RN = vec_get(n.l, 0);
+        var t *RT = ck_peel(a.ty);
+        var v *u8 = lo_ld(lo(a));
+        if rt_clike(t.def) { return v; }
+        return lo_ld(v);
+    }
+    var name *u8 = str_concat("rr", seg.name + 1);
+    var r *u8 = lo_name_call(name, lo_args(n.l, ast_vec()));
+    return r;
+}

@@ -1,0 +1,330 @@
+// Tokens and syntax nodes for Anthropic's Rattle.
+include "std/ast.lang"
+include "std/reader_diagnostics.lang"
+
+extern func strtoull(s *u8, end **u8, base i32) u64;
+
+var T_EOF i64 = 0;
+var T_ID i64 = 1;
+var T_INT i64 = 2;
+var T_FLOAT i64 = 3;
+var T_STR i64 = 4;
+var T_CHAR i64 = 5;
+var T_LIFE i64 = 6;
+var T_P i64 = 7;
+var T_BSTR i64 = 8;
+var T_BYTE i64 = 9;
+var T_SPLICE i64 = 10;
+
+struct RTok { k i64; s i64; e i64; t *u8; n i64; x *u8; src i64; glued i64; node i64; }
+
+// One node type serves items, types, patterns and expressions. The checker
+// writes ty, v, alt and adj again for every instance of a generic function.
+struct RN {
+    k i64; s i64; e i64; src i64;
+    name *u8; x *u8;
+    a *RN; b *RN; c *RN; d *RN;
+    l *u8; l2 *u8; l3 *u8;
+    n i64; flag i64;
+    ty *u8; v *u8; alt *RN; adj *u8; info *u8; mod *u8;
+}
+
+var rt_source *u8 = nil;
+var rt_last_start i64 = 0;
+var rt_last_end i64 = 0;
+var rt_part *u8 = nil;
+
+// Text from the prelude or an expansion has no place in the guest file, so a
+// refusal there points at the last guest construct that was being compiled.
+var rt_lib_start i64 = 0;
+var rt_inside *u8 = "";
+var rt_lib_text *u8 = "";
+func rt_note(s i64, e i64, src i64) void {
+    if src == 0 { rt_last_start = s; rt_last_end = e; } else { rt_lib_start = s; }
+}
+// RT_TRACE=1 also names the library text a message came from, for work on the reader.
+func rt_trace() void {
+    if getenv("RT_TRACE") == nil { return; }
+    eprint("trace: byte "); eprint(i64_text(rt_lib_start)); eprint(" of library or expansion text, inside "); eprintln(rt_inside);
+    if strlen(rt_lib_text) < 4000 { eprintln(rt_lib_text); }
+}
+func rt_refuse(what *u8) void {
+    rt_trace();
+    reader_error("rt-refused", str_concat("unsupported construct: ", what), "rt", rt_source, rt_last_start, rt_last_end);
+    exit(1);
+}
+func rt_error(what *u8) void {
+    rt_trace();
+    reader_error("rt-error", what, "rt", rt_source, rt_last_start, rt_last_end);
+    exit(1);
+}
+func rt_refuse_at(n *RN, what *u8) void {
+    if n != nil { rt_note(n.s, n.e, n.src); }
+    rt_refuse(what);
+}
+func rt_error_at(n *RN, what *u8) void {
+    if n != nil { rt_note(n.s, n.e, n.src); }
+    rt_error(what);
+}
+func rt_cat3(a *u8, b *u8, c *u8) *u8 { return str_concat(str_concat(a, b), c); }
+func rt_quoted(a *u8, b *u8) *u8 { return rt_cat3(str_concat(a, " `"), b, "`"); }
+
+func rt_new(k i64, s i64, e i64, src i64) *RN {
+    var n *RN = calloc(1, 21 * 8);
+    n.k = k; n.s = s; n.e = e; n.src = src;
+    return n;
+}
+
+func rt_slice(text *u8, s i64, e i64) *u8 {
+    var out *u8 = alloc(e - s + 1);
+    memcpy(out, text + s, e - s);
+    *(out + e - s) = 0;
+    return out;
+}
+func rt_idstart(c u8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+func rt_digit(c u8) bool { return c >= '0' && c <= '9'; }
+func rt_idchar(c u8) bool { return rt_idstart(c) || rt_digit(c); }
+
+func rt_put_utf8(sb *StringBuilder, c i64) i64 {
+    if c < 128 { sb_char(sb, c); return 1; }
+    if c < 2048 { sb_char(sb, 192 + (c >> 6)); sb_char(sb, 128 + (c & 63)); return 2; }
+    if c < 65536 {
+        sb_char(sb, 224 + (c >> 12)); sb_char(sb, 128 + ((c >> 6) & 63)); sb_char(sb, 128 + (c & 63));
+        return 3;
+    }
+    sb_char(sb, 240 + (c >> 18)); sb_char(sb, 128 + ((c >> 12) & 63));
+    sb_char(sb, 128 + ((c >> 6) & 63)); sb_char(sb, 128 + (c & 63));
+    return 4;
+}
+func rt_utf8_len(c u8) i64 {
+    if c < 128 { return 1; }
+    if c >= 240 { return 4; }
+    if c >= 224 { return 3; }
+    return 2;
+}
+func rt_utf8_at(p *u8) i64 {
+    var c i64 = *p;
+    if c < 128 { return c; }
+    var b i64 = *(p + 1);
+    if c < 224 { return ((c & 31) << 6) | (b & 63); }
+    var d i64 = *(p + 2);
+    if c < 240 { return ((c & 15) << 12) | ((b & 63) << 6) | (d & 63); }
+    var f i64 = *(p + 3);
+    return ((c & 7) << 18) | ((b & 63) << 12) | ((d & 63) << 6) | (f & 63);
+}
+func rt_hex(c u8) i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return 99;
+}
+
+var rt_esc_next i64 = 0;
+func rt_escape(text *u8, i i64) i64 {
+    var c u8 = *(text + i);
+    rt_esc_next = i + 1;
+    if c == 'n' { return 10; }
+    if c == 't' { return 9; }
+    if c == 'r' { return 13; }
+    if c == '0' { return 0; }
+    if c == '\\' { return 92; }
+    if c == '\'' { return 39; }
+    if c == 34 { return 34; }
+    if c == 'x' {
+        rt_esc_next = i + 3;
+        return rt_hex(*(text + i + 1)) * 16 + rt_hex(*(text + i + 2));
+    }
+    if c == 'u' {
+        var v i64 = 0;
+        var j i64 = i + 2;
+        while *(text + j) != '}' && *(text + j) != 0 {
+            if *(text + j) != '_' { v = v * 16 + rt_hex(*(text + j)); }
+            j = j + 1;
+        }
+        rt_esc_next = j + 1;
+        return v;
+    }
+    rt_note(i - 1, i + 1, 0);
+    rt_error("unknown escape in a literal");
+    return 0;
+}
+
+func rt_puncts() *u8 {
+    var v *u8 = vec_new(32);
+    vec_push(v, "<<="); vec_push(v, ">>="); vec_push(v, "..."); vec_push(v, "..=");
+    vec_push(v, "::"); vec_push(v, "->"); vec_push(v, "=>"); vec_push(v, "==");
+    vec_push(v, "!="); vec_push(v, "<="); vec_push(v, ">="); vec_push(v, "&&");
+    vec_push(v, "||"); vec_push(v, "+="); vec_push(v, "-="); vec_push(v, "*=");
+    vec_push(v, "/="); vec_push(v, "%="); vec_push(v, "^="); vec_push(v, "&=");
+    vec_push(v, "|="); vec_push(v, "<<"); vec_push(v, ">>"); vec_push(v, "..");
+    return v;
+}
+var rt_punct_list *u8 = nil;
+
+func rt_starts(text *u8, i i64, p *u8) bool {
+    var j i64 = 0;
+    while *(p + j) != 0 {
+        if *(text + i + j) != *(p + j) { return false; }
+        j = j + 1;
+    }
+    return true;
+}
+
+func rt_lex(text *u8, src i64) *u8 {
+    if src == 1 { rt_lib_text = text; }
+    if rt_punct_list == nil { rt_punct_list = rt_puncts(); }
+    var out *u8 = vec_new(256);
+    var i i64 = 0;
+    var before i64 = 0 - 1;
+    while true {
+        var c u8 = *(text + i);
+        if c == ' ' || c == 10 || c == 9 || c == 13 { i = i + 1; continue; }
+        if c == '/' && *(text + i + 1) == '/' {
+            while *(text + i) != 0 && *(text + i) != 10 { i = i + 1; }
+            continue;
+        }
+        if c == '/' && *(text + i + 1) == '*' {
+            var depth i64 = 1;
+            i = i + 2;
+            while depth > 0 && *(text + i) != 0 {
+                if rt_starts(text, i, "*/") { depth = depth - 1; i = i + 2; }
+                else if rt_starts(text, i, "/*") { depth = depth + 1; i = i + 2; }
+                else { i = i + 1; }
+            }
+            continue;
+        }
+        var t *RTok = calloc(1, 9 * 8);
+        t.s = i; t.src = src;
+        if before == i { t.glued = 1; }
+        vec_push(out, t);
+        if c == 0 { t.k = T_EOF; t.e = i; t.t = "end of file"; return out; }
+        if c == '$' && rt_digit(*(text + i + 1)) && src != 0 {
+            var v i64 = 0;
+            i = i + 1;
+            while rt_digit(*(text + i)) { v = v * 10 + (*(text + i) - '0'); i = i + 1; }
+            t.k = T_SPLICE; t.n = v; t.t = "$";
+        } else if (c == 'r' && (*(text + i + 1) == 34 || (*(text + i + 1) == '#' && (*(text + i + 2) == 34 || *(text + i + 2) == '#')))) ||
+                  (c == 'b' && *(text + i + 1) == 'r' && *(text + i + 2) == 34) {
+            t.k = T_STR;
+            if c == 'b' { t.k = T_BSTR; i = i + 1; }
+            i = i + 1;
+            var hashes i64 = 0;
+            while *(text + i) == '#' { hashes = hashes + 1; i = i + 1; }
+            i = i + 1;
+            var from i64 = i;
+            while *(text + i) != 0 {
+                if *(text + i) == 34 {
+                    var h i64 = 0;
+                    while h < hashes && *(text + i + 1 + h) == '#' { h = h + 1; }
+                    if h == hashes { break; }
+                }
+                i = i + 1;
+            }
+            t.t = rt_slice(text, from, i); t.n = i - from;
+            i = i + 1 + hashes;
+        } else if c == 34 || (c == 'b' && *(text + i + 1) == 34) {
+            t.k = T_STR;
+            if c == 'b' { t.k = T_BSTR; i = i + 1; }
+            i = i + 1;
+            var sb *StringBuilder = sb_new();
+            var len i64 = 0;
+            while *(text + i) != 34 {
+                if *(text + i) == 0 { rt_note(t.s, i, src); rt_error("unterminated string"); }
+                if *(text + i) == '\\' {
+                    if *(text + i + 1) == 10 {
+                        i = i + 2;
+                        while *(text + i) == ' ' || *(text + i) == 10 || *(text + i) == 9 || *(text + i) == 13 { i = i + 1; }
+                        continue;
+                    }
+                    var ev i64 = rt_escape(text, i + 1);
+                    i = rt_esc_next;
+                    if t.k == T_BSTR { sb_char(sb, ev); len = len + 1; }
+                    else { len = len + rt_put_utf8(sb, ev); }
+                    if ev == 0 { t.x = "nul"; }
+                } else { sb_char(sb, *(text + i)); len = len + 1; i = i + 1; }
+            }
+            i = i + 1;
+            t.t = sb_finish(sb); t.n = len;
+        } else if c == '\'' || (c == 'b' && *(text + i + 1) == '\'') {
+            var isbyte bool = c == 'b';
+            if isbyte { i = i + 1; }
+            i = i + 1;
+            var len i64 = rt_utf8_len(*(text + i));
+            if *(text + i) == '\\' {
+                t.n = rt_escape(text, i + 1);
+                i = rt_esc_next + 1;
+                t.k = T_CHAR; t.t = "char";
+            } else if *(text + i + len) == '\'' {
+                t.n = rt_utf8_at(text + i);
+                i = i + len + 1;
+                t.k = T_CHAR; t.t = "char";
+            } else {
+                var from i64 = i;
+                while rt_idchar(*(text + i)) { i = i + 1; }
+                t.k = T_LIFE; t.t = rt_slice(text, from, i);
+            }
+            if isbyte { t.k = T_BYTE; }
+        } else if rt_idstart(c) {
+            if c == 'r' && *(text + i + 1) == '#' { i = i + 2; t.x = "raw"; }
+            var from i64 = i;
+            while rt_idchar(*(text + i)) { i = i + 1; }
+            t.k = T_ID; t.t = rt_slice(text, from, i);
+        } else if rt_digit(c) {
+            var base i64 = 10;
+            t.k = T_INT;
+            if c == '0' && *(text + i + 1) == 'x' { base = 16; i = i + 2; }
+            else if c == '0' && *(text + i + 1) == 'b' { base = 2; i = i + 2; }
+            else if c == '0' && *(text + i + 1) == 'o' { base = 8; i = i + 2; }
+            var sb *StringBuilder = sb_new();
+            while true {
+                var d u8 = *(text + i);
+                if d == '_' { i = i + 1; continue; }
+                if rt_digit(d) || (base == 16 && rt_hex(d) < 16) { sb_char(sb, d); i = i + 1; continue; }
+                break;
+            }
+            if base == 10 && *(text + i) == '.' && *(text + i + 1) != '.' && !rt_idstart(*(text + i + 1)) {
+                t.k = T_FLOAT;
+                sb_char(sb, '.');
+                i = i + 1;
+                while rt_digit(*(text + i)) || *(text + i) == '_' {
+                    if *(text + i) != '_' { sb_char(sb, *(text + i)); }
+                    i = i + 1;
+                }
+            }
+            if base == 10 && (*(text + i) == 'e' || *(text + i) == 'E') {
+                t.k = T_FLOAT;
+                sb_char(sb, 'e');
+                i = i + 1;
+                while rt_digit(*(text + i)) || *(text + i) == '-' || *(text + i) == '+' || *(text + i) == '_' {
+                    if *(text + i) != '_' { sb_char(sb, *(text + i)); }
+                    i = i + 1;
+                }
+            }
+            t.t = sb_finish(sb);
+            if t.k == T_INT {
+                if strlen(t.t) > 20 && base == 10 { rt_note(t.s, i, src); rt_refuse("integer literal over 64 bits"); }
+                t.n = cast(i64, strtoull(t.t, nil, cast(i32, base)));
+            }
+            var from i64 = i;
+            while rt_idchar(*(text + i)) { i = i + 1; }
+            if i > from {
+                t.x = rt_slice(text, from, i);
+                if *t.x == 'f' { t.k = T_FLOAT; }
+            }
+        } else {
+            t.k = T_P;
+            var j i64 = 0;
+            while j < vec_len(rt_punct_list) {
+                if rt_starts(text, i, vec_get(rt_punct_list, j)) { t.t = vec_get(rt_punct_list, j); break; }
+                j = j + 1;
+            }
+            if t.t == nil { t.t = rt_slice(text, i, i + rt_utf8_len(c)); }
+            i = i + strlen(t.t);
+        }
+        t.e = i;
+        before = i;
+    }
+    return out;
+}

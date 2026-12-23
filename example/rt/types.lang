@@ -1,0 +1,1000 @@
+// Types, names, unification and trait selection.
+include "example/rt/syntax.lang"
+
+var K_VAR i64 = 0; var K_INT i64 = 1; var K_FLOAT i64 = 2; var K_BOOL i64 = 3;
+var K_CHAR i64 = 4; var K_STR i64 = 5; var K_NEVER i64 = 6; var K_TUPLE i64 = 7;
+var K_REF i64 = 8; var K_SLICE i64 = 9; var K_ARRAY i64 = 10; var K_ADT i64 = 11;
+var K_FNPTR i64 = 12; var K_FNDEF i64 = 13; var K_CLOSURE i64 = 14; var K_DYN i64 = 15;
+var K_LEN i64 = 16; var K_OPAQUE i64 = 17; var K_CLASS i64 = 18;
+
+// K_VAR: n is 1 for an integer literal and 2 for a float literal.
+// K_INT: n indexes rt_int_name. K_REF: n is 1 for &mut. K_LEN: n is the value.
+// K_FNPTR: the last argument is the result. K_DYN: def is the trait.
+struct RT { k i64; n i64; def *RN; args *u8; link *RT; id i64; info *u8; }
+
+struct RMod { name *u8; parent *RMod; types *u8; values *u8; globs *u8; anon i64; std i64; }
+
+// Generic names in scope of an item, with the types that they stand for.
+struct REnv { names *u8; types *u8; self *RT; mod *RMod; impl *RN; trait *RN; targs *u8; owner *RN; }
+
+// Something to settle once inference knows more. k is 1 for a bound and 2 for a projection.
+struct ROb { k i64; ty *RT; trait *RN; args *u8; name *u8; out *RT; seg *RN; env *REnv; at *RN; done i64; }
+
+struct RClo { id i64; node *RN; params *u8; ret *RT; caps *u8; fname *u8; depth i64; move i64; env *REnv; outer *RClo; }
+
+var rt_trail *u8 = nil;
+var rt_obs *u8 = nil;
+var rt_ids i64 = 0;
+var rt_std *RMod = nil;
+var rt_root *RMod = nil;
+var rt_impls *u8 = nil;          // every impl of a trait
+var rt_inherent *u8 = nil;
+var rt_depth i64 = 0;
+
+var ty_unit *RT = nil; var ty_bool *RT = nil; var ty_char *RT = nil; var ty_str *RT = nil;
+var ty_never *RT = nil; var ty_f64 *RT = nil; var ty_f32 *RT = nil; var ty_usize *RT = nil;
+var ty_u8 *RT = nil; var ty_i32 *RT = nil; var ty_i64 *RT = nil;
+var rt_ints *u8 = nil;
+
+func rt_int_name(n i64) *u8 {
+    if n == 1 { return "i8"; } if n == 2 { return "i16"; } if n == 3 { return "i32"; }
+    if n == 4 { return "i64"; } if n == 5 { return "isize"; } if n == 6 { return "u8"; }
+    if n == 7 { return "u16"; } if n == 8 { return "u32"; } if n == 9 { return "u64"; }
+    return "usize";
+}
+func rt_mk(k i64) *RT { var t *RT = calloc(1, 56); t.k = k; return t; }
+func rt_var(class i64) *RT { var t *RT = rt_mk(K_VAR); t.n = class; rt_ids = rt_ids + 1; t.id = rt_ids; return t; }
+func rt_mk1(k i64, a *RT) *RT { var t *RT = rt_mk(k); t.args = vec_new(1); vec_push(t.args, a); return t; }
+func rt_ref(a *RT, mutable i64) *RT { var t *RT = rt_mk1(K_REF, a); t.n = mutable; return t; }
+func rt_arg(t *RT, i i64) *RT { return vec_get(t.args, i); }
+func rt_len(n i64) *RT { var t *RT = rt_mk(K_LEN); t.n = n; return t; }
+func rt_tuple(args *u8) *RT { var t *RT = rt_mk(K_TUPLE); t.args = args; return t; }
+func rt_adt(def *RN, args *u8) *RT { var t *RT = rt_mk(K_ADT); t.def = def; t.args = args; return t; }
+
+func rt_init_types() void {
+    rt_trail = vec_new(64); rt_obs = vec_new(64); rt_impls = vec_new(64); rt_inherent = vec_new(64);
+    rt_ints = vec_new(12);
+    var i i64 = 0;
+    while i <= 10 { var t *RT = rt_mk(K_INT); t.n = i; vec_push(rt_ints, t); i = i + 1; }
+    ty_i32 = vec_get(rt_ints, 3); ty_i64 = vec_get(rt_ints, 4); ty_u8 = vec_get(rt_ints, 6); ty_usize = vec_get(rt_ints, 10);
+    ty_unit = rt_tuple(vec_new(1));
+    ty_bool = rt_mk(K_BOOL); ty_char = rt_mk(K_CHAR); ty_str = rt_mk(K_STR); ty_never = rt_mk(K_NEVER);
+    ty_f64 = rt_mk(K_FLOAT); ty_f64.n = 64; ty_f32 = rt_mk(K_FLOAT); ty_f32.n = 32;
+}
+
+// ---------------------------------------------------------------- inference variables
+func rt_shallow(t *RT) *RT {
+    while true {
+        if t.k == K_VAR && t.link != nil { t = t.link; continue; }
+        if t.k == K_OPAQUE {
+            if t.link != nil { t = t.link; continue; }
+            var hidden *RT = rt_reveal(t);
+            if hidden == nil { return t; }
+            t.link = hidden; t = hidden; continue;
+        }
+        return t;
+    }
+    return t;
+}
+func rt_bind(v *RT, t *RT) void { v.link = t; vec_push(rt_trail, v); }
+func rt_undo(mark i64) void {
+    while vec_len(rt_trail) > mark { var v *RT = vec_pop(rt_trail); v.link = nil; }
+}
+func rt_unify_all(a *u8, b *u8) bool {
+    var i i64 = 0;
+    var n i64 = 0;
+    if a != nil { n = vec_len(a); }
+    var m i64 = 0;
+    if b != nil { m = vec_len(b); }
+    if n != m { return false; }
+    while i < n { if !rt_unify(vec_get(a, i), vec_get(b, i)) { return false; } i = i + 1; }
+    return true;
+}
+func rt_unify(a *RT, b *RT) bool {
+    a = rt_shallow(a); b = rt_shallow(b);
+    if a == b { return true; }
+    if a.k == K_CLASS { var s *RT = a; a = b; b = s; }
+    if b.k == K_CLASS {
+        if a.k == K_CLASS { return a.n == b.n; }
+        if b.n == 1 { return a.k == K_INT || (a.k == K_VAR && a.n == 1); }
+        if b.n == 2 { return a.k == K_FLOAT || (a.k == K_VAR && a.n == 2); }
+        return false;
+    }
+    if a.k == K_VAR && b.k == K_VAR {
+        if a.n == 0 { rt_bind(a, b); return true; }
+        if b.n == 0 || a.n == b.n { rt_bind(b, a); return true; }
+        return false;
+    }
+    if b.k == K_VAR { var s *RT = a; a = b; b = s; }
+    if a.k == K_VAR {
+        if a.n == 1 && b.k != K_INT { return false; }
+        if a.n == 2 && b.k != K_FLOAT { return false; }
+        rt_bind(a, b);
+        return true;
+    }
+    if a.k != b.k { return false; }
+    if a.k == K_INT || a.k == K_FLOAT || a.k == K_LEN { return a.n == b.n; }
+    if a.k == K_REF && a.n != b.n { return false; }
+    if a.k == K_ADT || a.k == K_DYN || a.k == K_FNDEF { if a.def != b.def { return false; } }
+    if a.k == K_CLOSURE { return a.info == b.info; }
+    return rt_unify_all(a.args, b.args);
+}
+func rt_try_unify(a *RT, b *RT) bool {
+    var mark i64 = vec_len(rt_trail);
+    if rt_unify(a, b) { return true; }
+    rt_undo(mark);
+    return false;
+}
+
+func rt_show_to(sb *StringBuilder, t *RT, depth i64) void {
+    t = rt_shallow(t);
+    if depth > 40 { rt_refuse("type nested more than 40 deep"); }
+    if t.k == K_VAR { if t.n == 1 { sb_str(sb, "i32"); } else if t.n == 2 { sb_str(sb, "f64"); } else { sb_str(sb, "_"); } return; }
+    if t.k == K_INT { sb_str(sb, rt_int_name(t.n)); return; }
+    if t.k == K_FLOAT { sb_char(sb, 'f'); sb_int(sb, t.n); return; }
+    if t.k == K_BOOL { sb_str(sb, "bool"); return; }
+    if t.k == K_CHAR { sb_str(sb, "char"); return; }
+    if t.k == K_STR { sb_str(sb, "str"); return; }
+    if t.k == K_NEVER { sb_str(sb, "!"); return; }
+    if t.k == K_LEN { sb_int(sb, t.n); return; }
+    if t.k == K_CLASS { sb_str(sb, "number"); return; }
+    if t.k == K_OPAQUE { sb_str(sb, "impl Trait"); return; }
+    if t.k == K_REF { if t.n == 1 { sb_str(sb, "&mut "); } else { sb_str(sb, "&"); } rt_show_to(sb, rt_arg(t, 0), depth + 1); return; }
+    if t.k == K_ARRAY { sb_str(sb, "["); rt_show_to(sb, rt_arg(t, 0), depth + 1); sb_str(sb, "; "); rt_show_to(sb, rt_arg(t, 1), depth + 1); sb_str(sb, "]"); return; }
+    if t.k == K_SLICE { sb_str(sb, "["); rt_show_to(sb, rt_arg(t, 0), depth + 1); sb_str(sb, "]"); return; }
+    var open *u8 = "<"; var close *u8 = ">";
+    if t.k == K_TUPLE { open = "("; close = ")"; }
+    if t.k == K_ADT { sb_str(sb, t.def.name); if t.def.src == 0 && t.def.n >= 0 { } }
+    if t.k == K_DYN { sb_str(sb, "dyn "); sb_str(sb, t.def.name); }
+    if t.k == K_FNPTR { sb_str(sb, "fn"); open = "("; close = ")"; }
+    if t.k == K_FNDEF { sb_str(sb, "fn "); sb_str(sb, t.def.name); }
+    if t.k == K_CLOSURE { sb_str(sb, "closure"); var c *RClo = t.info; sb_int(sb, c.id); return; }
+    var n i64 = 0;
+    if t.args != nil { n = vec_len(t.args); }
+    if n == 0 && t.k != K_TUPLE { return; }
+    sb_str(sb, open);
+    var i i64 = 0;
+    while i < n { if i > 0 { sb_str(sb, ", "); } rt_show_to(sb, vec_get(t.args, i), depth + 1); i = i + 1; }
+    if t.k == K_TUPLE && n == 1 { sb_str(sb, ","); }
+    sb_str(sb, close);
+}
+func rt_show(t *RT) *u8 { var sb *StringBuilder = sb_new(); rt_show_to(sb, t, 0); return sb_finish(sb); }
+
+// A name that tells apart types with the same spelling, for instances.
+func rt_key_to(sb *StringBuilder, t *RT, depth i64) void {
+    t = rt_shallow(t);
+    if depth > 40 { rt_refuse("type nested more than 40 deep"); }
+    sb_int(sb, t.k); sb_char(sb, '.'); sb_int(sb, t.n);
+    if t.def != nil { sb_char(sb, 'd'); sb_int(sb, rt_id(t.def)); }
+    if t.k == K_CLOSURE { var c *RClo = t.info; sb_char(sb, 'c'); sb_int(sb, c.id); }
+    if t.args != nil {
+        sb_char(sb, '(');
+        var i i64 = 0;
+        while i < vec_len(t.args) { rt_key_to(sb, vec_get(t.args, i), depth + 1); sb_char(sb, ','); i = i + 1; }
+        sb_char(sb, ')');
+    }
+}
+func rt_id(n *RN) i64 {
+    // Items keep their number in e's place of an unused field, assigned on demand.
+    if n.adj == nil { rt_ids = rt_ids + 1; n.adj = rt_ids; }
+    return n.adj;
+}
+func rt_ground(t *RT) bool {
+    t = rt_shallow(t);
+    if t.k == K_VAR || t.k == K_OPAQUE { return false; }
+    if t.args == nil || t.k == K_CLOSURE { return true; }
+    var i i64 = 0;
+    while i < vec_len(t.args) { if !rt_ground(vec_get(t.args, i)) { return false; } i = i + 1; }
+    return true;
+}
+
+// ---------------------------------------------------------------- modules and names
+func rt_mod(name *u8, parent *RMod) *RMod {
+    var m *RMod = calloc(1, 56);
+    m.name = name; m.parent = parent;
+    m.types = map_new(); m.values = map_new(); m.globs = vec_new(2);
+    if parent != nil { m.std = parent.std; }
+    return m;
+}
+func rt_declare(m *RMod, items *u8) void {
+    var i i64 = 0;
+    while i < vec_len(items) {
+        var n *RN = vec_get(items, i);
+        i = i + 1;
+        n.mod = m;
+        if n.k == N_FN || n.k == N_CONST { map_set(m.values, n.name, n); }
+        else if n.k == N_STRUCT || n.k == N_ENUM || n.k == N_TRAIT || n.k == N_TYPE {
+            if map_has(m.types, n.name) { var o *RN = map_get(m.types, n.name); if o.k != N_USE { rt_error_at(n, rt_quoted("two definitions of", n.name)); } }
+            map_set(m.types, n.name, n);
+            if n.k == N_STRUCT && n.n != 2 { map_set(m.values, n.name, n); }
+            if n.k == N_ENUM {
+                var j i64 = 0;
+                while j < vec_len(n.l) { var v *RN = vec_get(n.l, j); v.b = n; v.flag = j; v.mod = m; j = j + 1; }
+            }
+            if n.k == N_TRAIT {
+                var j i64 = 0;
+                while j < vec_len(n.l) { var v *RN = vec_get(n.l, j); v.mod = m; j = j + 1; }
+            }
+        } else if n.k == N_MOD {
+            var sub *RMod = rt_mod(n.name, m);
+            n.info = sub;
+            map_set(m.types, n.name, n);
+            rt_declare(sub, n.l);
+        } else if n.k == N_USE {
+            if n.flag == 1 { vec_push(m.globs, n); }
+            else if !streq(n.name, "_") {
+                if !map_has(m.types, n.name) { map_set(m.types, n.name, n); }
+                if !map_has(m.values, n.name) { map_set(m.values, n.name, n); }
+            }
+        } else if n.k == N_IMPL {
+            var j i64 = 0;
+            while j < vec_len(n.l) { var v *RN = vec_get(n.l, j); v.mod = m; j = j + 1; }
+            if n.a == nil { vec_push(rt_inherent, n); } else { vec_push(rt_impls, n); }
+        }
+    }
+}
+func rt_variant(e *RN, name *u8) *RN {
+    var i i64 = 0;
+    while i < vec_len(e.l) { var v *RN = vec_get(e.l, i); if streq(v.name, name) { return v; } i = i + 1; }
+    return nil;
+}
+// Step into item n by name. values selects the value namespace.
+func rt_member(n *RN, name *u8, values bool) *RN {
+    if n.k == N_MOD {
+        var m *RMod = n.info;
+        var found *RN = rt_in(m, name, values);
+        if found == nil && m.std == 1 { found = rt_in(rt_std, name, values); }
+        return found;
+    }
+    if n.k == N_ENUM { return rt_variant(n, name); }
+    return nil;
+}
+func rt_use(u *RN, values bool) *RN {
+    if u.alt != nil && !values { if u.alt == u { return nil; } return u.alt; }
+    if u.c != nil && values { if u.c == u { return nil; } return u.c; }
+    if values { u.c = u; } else { u.alt = u; }       // marks a cycle
+    var found *RN = rt_walk(u.mod, u.l, 0, vec_len(u.l), values, u);
+    if found == nil { return nil; }
+    if values { u.c = found; } else { u.alt = found; }
+    return found;
+}
+func rt_in(m *RMod, name *u8, values bool) *RN {
+    var table *u8 = m.types;
+    if values { table = m.values; }
+    if map_has(table, name) {
+        var n *RN = map_get(table, name);
+        if n.k != N_USE { return n; }
+        n = rt_use(n, values);
+        if n != nil { return n; }
+    }
+    var i i64 = 0;
+    while i < vec_len(m.globs) {
+        var g *RN = vec_get(m.globs, i);
+        if g.info == nil {
+            g.info = g;
+            var target *RN = rt_walk(g.mod, g.l, 0, vec_len(g.l), false, g);
+            g.info = target;
+        }
+        if g.info != nil && g.info != g {
+            var found *RN = rt_member(g.info, name, values);
+            if found != nil { return found; }
+        }
+        i = i + 1;
+    }
+    return nil;
+}
+func rt_lookup(m *RMod, name *u8, values bool) *RN {
+    while m != nil {
+        var n *RN = rt_in(m, name, values);
+        if n != nil { return n; }
+        if m.anon == 0 { break; }
+        m = m.parent;
+    }
+    if m != nil && m.std == 1 { return rt_in(rt_std, name, values); }
+    return rt_in(rt_std, name, values);
+}
+var rt_std_node *RN = nil;
+var rt_root_node *RN = nil;
+func rt_mod_node(m *RMod) *RN { var n *RN = rt_new(N_MOD, 0, 0, 1); n.name = m.name; n.info = m; return n; }
+func rt_seg_name(segs *u8, i i64, use bool) *u8 {
+    if use { return vec_get(segs, i); }
+    var s *RN = vec_get(segs, i);
+    return s.name;
+}
+// Resolve segments [i, end) of a `use`, whose segments are plain names.
+func rt_walk(m *RMod, segs *u8, i i64, end i64, values bool, at *RN) *RN {
+    return rt_resolve(m, segs, i, end, values, at, true);
+}
+func rt_resolve(m *RMod, segs *u8, i i64, end i64, values bool, at *RN, use bool) *RN {
+    var name *u8 = rt_seg_name(segs, i, use);
+    var cur *RN = nil;
+    while m.anon == 1 && (streq(name, "self") || streq(name, "super")) { m = m.parent; }
+    if streq(name, "std") || streq(name, "core") || streq(name, "alloc") { cur = rt_std_node; }
+    else if streq(name, "crate") { cur = rt_root_node; if m.std == 1 { cur = rt_std_node; } }
+    else if streq(name, "self") { cur = rt_mod_node(m); }
+    else if streq(name, "super") { cur = rt_mod_node(m.parent); }
+    else if at.flag == 1 && !use { cur = nil; }
+    else { cur = rt_lookup(m, name, values && i + 1 == end); }
+    if cur == nil { return nil; }
+    i = i + 1;
+    while i < end {
+        name = rt_seg_name(segs, i, use);
+        if streq(name, "super") { var up *RMod = cur.info; cur = rt_mod_node(up.parent); i = i + 1; continue; }
+        var next *RN = rt_member(cur, name, values && i + 1 == end);
+        if next == nil {
+            // std's module tree is flat here, so an unknown inner module is passed over.
+            var inside *RMod = cur.info;
+            if cur.k == N_MOD && inside.std == 1 && i + 1 < end { i = i + 1; continue; }
+            if cur.k == N_MOD && inside.std == 1 && !values && use && rt_std_modules(name) { return rt_std_node; }
+            return nil;
+        }
+        cur = next;
+        i = i + 1;
+    }
+    return cur;
+}
+func rt_std_modules(name *u8) bool {
+    return streq(name, "cmp") || streq(name, "ops") || streq(name, "collections") || streq(name, "str") || streq(name, "string") ||
+        streq(name, "iter") || streq(name, "num") || streq(name, "rc") || streq(name, "cell") || streq(name, "vec") || streq(name, "slice") ||
+        streq(name, "f64") || streq(name, "f32") || streq(name, "consts") || streq(name, "char") || streq(name, "array") || streq(name, "boxed") ||
+        streq(name, "option") || streq(name, "result") || streq(name, "convert") || streq(name, "borrow") || streq(name, "hash");
+}
+
+// ---------------------------------------------------------------- environments
+func rt_env(m *RMod) *REnv {
+    var e *REnv = calloc(1, 64);
+    e.names = vec_new(4); e.types = vec_new(4); e.mod = m;
+    return e;
+}
+func rt_env_add(e *REnv, name *u8, t *RT) void { vec_push(e.names, name); vec_push(e.types, t); }
+func rt_env_find(e *REnv, name *u8) *RT {
+    var i i64 = vec_len(e.names) - 1;
+    while i >= 0 { if streq(vec_get(e.names, i), name) { return vec_get(e.types, i); } i = i - 1; }
+    return nil;
+}
+func rt_env_copy(e *REnv) *REnv {
+    var c *REnv = rt_env(e.mod);
+    c.self = e.self; c.impl = e.impl; c.trait = e.trait; c.targs = e.targs; c.owner = e.owner;
+    var i i64 = 0;
+    while i < vec_len(e.names) { rt_env_add(c, vec_get(e.names, i), vec_get(e.types, i)); i = i + 1; }
+    return c;
+}
+
+// ---------------------------------------------------------------- types from syntax
+func rt_prim(name *u8) *RT {
+    var i i64 = 1;
+    while i <= 10 { if streq(name, rt_int_name(i)) { return vec_get(rt_ints, i); } i = i + 1; }
+    if streq(name, "bool") { return ty_bool; }
+    if streq(name, "char") { return ty_char; }
+    if streq(name, "str") { return ty_str; }
+    if streq(name, "f64") { return ty_f64; }
+    if streq(name, "f32") { return ty_f32; }
+    if streq(name, "i128") || streq(name, "u128") { rt_refuse(rt_quoted("type", name)); }
+    if streq(name, "__Int") { var t *RT = rt_mk(K_CLASS); t.n = 1; return t; }
+    if streq(name, "__Float") { var t *RT = rt_mk(K_CLASS); t.n = 2; return t; }
+    return nil;
+}
+func rt_const_usize(n *RN, env *REnv) i64 {
+    if n.k == N_INT { return n.n; }
+    if n.k == N_CAST { return rt_const_usize(n.a, env); }
+    if n.k == N_BLOCK && vec_len(n.l) == 0 && n.a != nil { return rt_const_usize(n.a, env); }
+    if n.k == N_BIN {
+        var a i64 = rt_const_usize(n.a, env); var b i64 = rt_const_usize(n.b, env);
+        if streq(n.name, "+") { return a + b; }
+        if streq(n.name, "-") { return a - b; }
+        if streq(n.name, "*") { return a * b; }
+        if streq(n.name, "/") && b != 0 { return a / b; }
+        if streq(n.name, "%") && b != 0 { return a % b; }
+    }
+    if n.k == N_PATH {
+        if vec_len(n.l) == 1 {
+            var t *RT = rt_env_find(env, rt_seg_name(n.l, 0, false));
+            if t != nil { t = rt_shallow(t); if t.k == K_LEN { return t.n; } }
+        }
+        var c *RN = rt_resolve(env.mod, n.l, 0, vec_len(n.l), true, n, false);
+        if c != nil && c.k == N_CONST { return rt_const_usize(c.a, rt_env(c.mod)); }
+    }
+    rt_refuse_at(n, "computed array length");
+    return 0;
+}
+func rt_len_type(n *RN, env *REnv) *RT {
+    if n.k == N_PATH && vec_len(n.l) == 1 {
+        var t *RT = rt_env_find(env, rt_seg_name(n.l, 0, false));
+        if t != nil { return t; }
+        if streq(rt_seg_name(n.l, 0, false), "_") { return rt_var(0); }
+    }
+    return rt_len(rt_const_usize(n, env));
+}
+func rt_generic_args(def *RN, seg *RN, env *REnv) *u8 {
+    // Types for def's parameters: written, defaulted or to be inferred.
+    var out *u8 = vec_new(2);
+    var inner *REnv = rt_env(def.mod);
+    var i i64 = 0;
+    var given i64 = 0;
+    if seg != nil && seg.l != nil { given = vec_len(seg.l); }
+    if given > vec_len(def.l2) { rt_error_at(seg, "too many type arguments"); }
+    while i < vec_len(def.l2) {
+        var g *RN = vec_get(def.l2, i);
+        var t *RT = nil;
+        if i < given {
+            var a *RN = vec_get(seg.l, i);
+            if a.k == N_REP { t = rt_len_type(a.a, env); }
+            else if g.flag == 1 && a.k == NT_PATH {
+                var p *RN = rt_new(N_PATH, a.s, a.e, a.src);
+                p.l = a.l; t = rt_len_type(p, env);
+            } else { t = rt_type(a, env); }
+        } else if g.a != nil { t = rt_type(g.a, inner); }
+        else { t = rt_var(0); }
+        rt_env_add(inner, g.name, t);
+        vec_push(out, t);
+        i = i + 1;
+    }
+    return out;
+}
+// The trait that bounds a parameter named `name` and has an associated type `assoc`.
+func rt_scan_bounds(l *u8, assoc *u8, env *REnv) *RN {
+    var i i64 = 0;
+    while l != nil && i < vec_len(l) {
+        var b *RN = vec_get(l, i);
+        var tr *RN = rt_trait(b, env);
+        if tr != nil { tr = rt_assoc_owner(tr, assoc); if tr != nil { return tr; } }
+        i = i + 1;
+    }
+    return nil;
+}
+func rt_assoc_owner(tr *RN, assoc *u8) *RN {
+    if rt_find_item(tr, N_TYPE, assoc) != nil { return tr; }
+    var i i64 = 0;
+    var supers *u8 = tr.info;
+    var env *REnv = rt_env(tr.mod);
+    while i < vec_len(supers) {
+        var s *RN = rt_trait(vec_get(supers, i), env);
+        if s != nil { s = rt_assoc_owner(s, assoc); if s != nil { return s; } }
+        i = i + 1;
+    }
+    return nil;
+}
+func rt_bound_trait(owner *RN, name *u8, assoc *u8, env *REnv) *RN {
+    if owner == nil { return nil; }
+    var i i64 = 0;
+    while owner.l2 != nil && i < vec_len(owner.l2) {
+        var g *RN = vec_get(owner.l2, i);
+        if g.k == N_GEN && streq(g.name, name) { var t *RN = rt_scan_bounds(g.l, assoc, env); if t != nil { return t; } }
+        i = i + 1;
+    }
+    i = 0;
+    while owner.l3 != nil && i < vec_len(owner.l3) {
+        var p *RN = vec_get(owner.l3, i);
+        if p.k == N_PRED && p.a.k == NT_PATH && vec_len(p.a.l) == 1 && streq(rt_seg_name(p.a.l, 0, false), name) {
+            var t *RN = rt_scan_bounds(p.l, assoc, env);
+            if t != nil { return t; }
+        }
+        i = i + 1;
+    }
+    return nil;
+}
+func rt_find_item(owner *RN, k i64, name *u8) *RN {
+    var i i64 = 0;
+    while i < vec_len(owner.l) {
+        var n *RN = vec_get(owner.l, i);
+        if n.k == k && streq(n.name, name) { return n; }
+        i = i + 1;
+    }
+    return nil;
+}
+func rt_type(n *RN, env *REnv) *RT {
+    if n.k == NT_REF { return rt_ref(rt_type(n.a, env), n.flag); }
+    if n.k == NT_TUPLE {
+        var args *u8 = vec_new(4);
+        var i i64 = 0;
+        while i < vec_len(n.l) { vec_push(args, rt_type(vec_get(n.l, i), env)); i = i + 1; }
+        return rt_tuple(args);
+    }
+    if n.k == NT_SLICE { return rt_mk1(K_SLICE, rt_type(n.a, env)); }
+    if n.k == NT_ARRAY { var t *RT = rt_mk1(K_ARRAY, rt_type(n.a, env)); vec_push(t.args, rt_len_type(n.b, env)); return t; }
+    if n.k == NT_NEVER { return ty_never; }
+    if n.k == NT_INFER { return rt_var(0); }
+    if n.k == NT_FN {
+        var t *RT = rt_mk(K_FNPTR);
+        t.args = vec_new(4);
+        var i i64 = 0;
+        while i < vec_len(n.l) { vec_push(t.args, rt_type(vec_get(n.l, i), env)); i = i + 1; }
+        vec_push(t.args, rt_type(n.b, env));
+        return t;
+    }
+    if n.k == NT_DYN {
+        // Marker traits beside the main one say nothing that matters here.
+        var i i64 = 0;
+        while i < vec_len(n.l) {
+            var b *RN = vec_get(n.l, i);
+            var tr *RN = rt_trait(b, env);
+            if tr == nil { rt_error_at(b, "unknown trait"); }
+            if tr.n != 1 { return rt_dyn(tr, b, env); }
+            i = i + 1;
+        }
+        rt_refuse_at(n, "dyn of a marker trait");
+    }
+    if n.k == NT_IMPL { rt_refuse_at(n, "`impl Trait` in this position"); }
+    if n.k != NT_PATH { rt_refuse_at(n, "type"); }
+    var count i64 = vec_len(n.l);
+    var seg *RN = vec_get(n.l, 0);
+    if n.a != nil {
+        var base *RT = rt_type(n.a, env);
+        if n.b == nil { return rt_project(base, nil, nil, seg.name, n); }
+        var tr *RN = rt_trait(n.b, env);
+        if tr == nil { rt_error_at(n.b, "unknown trait"); }
+        return rt_project(base, tr, rt_trait_args(tr, n.b, env, base), seg.name, n);
+    }
+    var second *RN = nil;
+    if count == 2 { second = vec_get(n.l, 1); }
+    if streq(seg.name, "Self") {
+        if env.self == nil { rt_error_at(n, "`Self` outside an impl"); }
+        if count == 1 { return env.self; }
+        if env.impl != nil {
+            var item *RN = rt_find_item(env.impl, N_TYPE, second.name);
+            if item != nil { return rt_type(item.b, env); }
+        }
+        if env.trait != nil { return rt_project(env.self, rt_assoc_owner(env.trait, second.name), nil, second.name, n); }
+        return rt_project(env.self, nil, nil, second.name, n);
+    }
+    var bound *RT = rt_env_find(env, seg.name);
+    if bound != nil {
+        if count == 1 { return bound; }
+        var tr *RN = rt_bound_trait(env.owner, seg.name, second.name, env);
+        if tr == nil { tr = rt_bound_trait(env.impl, seg.name, second.name, env); }
+        if tr == nil { tr = rt_bound_trait(env.trait, seg.name, second.name, env); }
+        return rt_project(bound, tr, nil, second.name, n);
+    }
+    var def *RN = rt_resolve(env.mod, n.l, 0, count, false, n, false);
+    if def == nil && count == 1 {
+        var p *RT = rt_prim(seg.name);
+        if p != nil { return p; }
+    }
+    if def == nil && count > 1 {
+        // An alias's or an enum's associated type is rare enough to leave out.
+        rt_refuse_at(n, rt_quoted("std or associated type", rt_seg_name(n.l, count - 1, false)));
+    }
+    if def == nil { rt_refuse_at(n, rt_quoted("type", seg.name)); }
+    var last *RN = vec_get(n.l, count - 1);
+    if def.k == N_STRUCT || def.k == N_ENUM { return rt_adt(def, rt_generic_args(def, last, env)); }
+    if def.k == N_TYPE {
+        var inner *REnv = rt_env(def.mod);
+        var args *u8 = rt_generic_args(def, last, env);
+        var i i64 = 0;
+        while i < vec_len(args) { var g *RN = vec_get(def.l2, i); rt_env_add(inner, g.name, vec_get(args, i)); i = i + 1; }
+        return rt_type(def.b, inner);
+    }
+    if def.k == N_TRAIT { rt_refuse_at(n, "trait used as a type without `dyn`"); }
+    rt_error_at(n, rt_quoted("not a type:", last.name));
+    return nil;
+}
+func rt_dyn(tr *RN, b *RN, env *REnv) *RT {
+    var t *RT = rt_mk(K_DYN);
+    var seg *RN = vec_get(b.l, vec_len(b.l) - 1);
+    t.def = tr;
+    if seg.flag == 1 {
+        t.args = vec_new(2);
+        vec_push(t.args, rt_type(seg.a, env)); vec_push(t.args, rt_type(seg.b, env));
+        return t;
+    }
+    t.args = rt_trait_args(tr, b, env, t);
+    if seg.l2 != nil {
+        // Bindings follow the arguments in the order of the trait's associated types.
+        var i i64 = 0;
+        while i < vec_len(tr.l) {
+            var item *RN = vec_get(tr.l, i);
+            i = i + 1;
+            if item.k != N_TYPE { continue; }
+            var j i64 = 0;
+            while j < vec_len(seg.l2) { var a *RN = vec_get(seg.l2, j); if streq(a.name, item.name) { vec_push(t.args, rt_type(a.b, env)); } j = j + 1; }
+        }
+    }
+    return t;
+}
+func rt_dyn_assoc(t *RT, name *u8) *RT {
+    var at i64 = vec_len(t.def.l2);
+    var i i64 = 0;
+    while i < vec_len(t.def.l) {
+        var item *RN = vec_get(t.def.l, i);
+        if item.k == N_TYPE { if streq(item.name, name) && at < vec_len(t.args) { return vec_get(t.args, at); } at = at + 1; }
+        i = i + 1;
+    }
+    return nil;
+}
+
+// ---------------------------------------------------------------- traits
+func rt_fn_trait(tr *RN) bool { return tr.src == 1 && (streq(tr.name, "Fn") || streq(tr.name, "FnMut") || streq(tr.name, "FnOnce")); }
+func rt_trait(b *RN, env *REnv) *RN {
+    // Markers are traits declared in the prelude with n set to 1 by rt_mark_traits.
+    if b.alt != nil { return b.alt; }
+    var tr *RN = rt_resolve(env.mod, b.l, 0, vec_len(b.l), false, b, false);
+    if tr == nil { rt_refuse_at(b, rt_quoted("trait", rt_seg_name(b.l, vec_len(b.l) - 1, false))); }
+    if tr.k != N_TRAIT { rt_error_at(b, rt_quoted("not a trait:", tr.name)); }
+    b.alt = tr;
+    return tr;
+}
+func rt_trait_args(tr *RN, b *RN, env *REnv, self *RT) *u8 {
+    var seg *RN = vec_get(b.l, vec_len(b.l) - 1);
+    var out *u8 = vec_new(2);
+    var inner *REnv = rt_env(tr.mod);
+    inner.self = self;
+    var i i64 = 0;
+    while i < vec_len(tr.l2) {
+        var g *RN = vec_get(tr.l2, i);
+        var t *RT = nil;
+        if seg.l != nil && i < vec_len(seg.l) { t = rt_type(vec_get(seg.l, i), env); }
+        else if g.a != nil { t = rt_type(g.a, inner); }
+        else { t = rt_var(0); }
+        rt_env_add(inner, g.name, t);
+        vec_push(out, t);
+        i = i + 1;
+    }
+    return out;
+}
+func rt_trait_env(tr *RN, targs *u8, self *RT) *REnv {
+    var e *REnv = rt_env(tr.mod);
+    e.self = self; e.trait = tr; e.targs = targs;
+    var i i64 = 0;
+    while i < vec_len(tr.l2) { var g *RN = vec_get(tr.l2, i); rt_env_add(e, g.name, vec_get(targs, i)); i = i + 1; }
+    return e;
+}
+func rt_fresh_args(tr *RN) *u8 {
+    var out *u8 = vec_new(2);
+    var i i64 = 0;
+    while i < vec_len(tr.l2) { vec_push(out, rt_var(0)); i = i + 1; }
+    return out;
+}
+// Whether trait a is b or has it among its supertraits.
+func rt_extends(a *RN, b *RN) bool {
+    if a == b { return true; }
+    var supers *u8 = a.info;
+    var env *REnv = rt_env(a.mod);
+    var i i64 = 0;
+    while i < vec_len(supers) { if rt_extends(rt_trait(vec_get(supers, i), env), b) { return true; } i = i + 1; }
+    return false;
+}
+func rt_ob(k i64, ty *RT, tr *RN, args *u8) *ROb {
+    var o *ROb = calloc(1, 80);
+    o.k = k; o.ty = ty; o.trait = tr; o.args = args;
+    return o;
+}
+func rt_bound(ty *RT, b *RN, env *REnv, at *RN) void {
+    var tr *RN = rt_trait(b, env);
+    var o *ROb = rt_ob(1, ty, tr, nil);
+    o.seg = vec_get(b.l, vec_len(b.l) - 1);
+    if o.seg.flag != 1 { o.args = rt_trait_args(tr, b, env, ty); }
+    o.env = env; o.at = at;
+    vec_push(rt_obs, o);
+}
+func rt_bounds_of(owner *RN, env *REnv, at *RN) void {
+    var i i64 = 0; var j i64 = 0;
+    while owner.l2 != nil && i < vec_len(owner.l2) {
+        var g *RN = vec_get(owner.l2, i);
+        j = 0;
+        while g.l != nil && j < vec_len(g.l) { rt_bound(rt_env_find(env, g.name), vec_get(g.l, j), env, at); j = j + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while owner.l3 != nil && i < vec_len(owner.l3) {
+        var p *RN = vec_get(owner.l3, i);
+        var t *RT = rt_type(p.a, env);
+        j = 0;
+        while j < vec_len(p.l) { rt_bound(t, vec_get(p.l, j), env, at); j = j + 1; }
+        i = i + 1;
+    }
+}
+
+func rt_is_copy(t *RT) bool {
+    t = rt_shallow(t);
+    if t.k == K_VAR { return t.n != 0; }
+    if t.k == K_INT || t.k == K_FLOAT || t.k == K_BOOL || t.k == K_CHAR || t.k == K_NEVER || t.k == K_FNPTR || t.k == K_FNDEF || t.k == K_LEN { return true; }
+    if t.k == K_REF { return t.n == 0; }
+    if t.k == K_TUPLE || t.k == K_ARRAY {
+        var i i64 = 0;
+        while i < vec_len(t.args) { if !rt_is_copy(vec_get(t.args, i)) { return false; } i = i + 1; }
+        return true;
+    }
+    if t.k == K_ADT { return rt_holds(t, rt_copy_trait(), vec_new(1)) == 1; }
+    if t.k == K_CLOSURE {
+        var c *RClo = t.info;
+        if c.move == 0 { return true; }       // its captures are shared cells
+        var i i64 = 0;
+        while i < vec_len(c.caps) { if !rt_is_copy(rt_cap_type(vec_get(c.caps, i))) { return false; } i = i + 1; }
+        return true;
+    }
+    return false;
+}
+var rt_copy_node *RN = nil;
+func rt_copy_trait() *RN { if rt_copy_node == nil { rt_copy_node = rt_in(rt_std, "Copy", false); } return rt_copy_node; }
+
+// The impl's header may name the self type's head, which is cheap to compare first.
+func rt_impl_may(impl *RN, t *RT) bool {
+    var h *RN = impl.b;
+    if t.k == K_VAR { return true; }
+    if h.k == NT_REF { return t.k == K_REF && t.n == h.flag; }
+    if h.k == NT_TUPLE { return t.k == K_TUPLE && vec_len(t.args) == vec_len(h.l); }
+    if h.k == NT_SLICE { return t.k == K_SLICE; }
+    if h.k == NT_ARRAY { return t.k == K_ARRAY; }
+    if h.k == NT_DYN { return t.k == K_DYN; }
+    if h.k == NT_NEVER { return t.k == K_NEVER; }
+    if h.k == NT_FN { return t.k == K_FNPTR; }
+    if h.k != NT_PATH || h.a != nil { return true; }
+    if h.info == nil {
+        // 1 for a parameter, 2 for a primitive, else the definition.
+        h.info = 1;
+        var name *u8 = rt_seg_name(h.l, 0, false);
+        var generic bool = false;
+        var i i64 = 0;
+        while i < vec_len(impl.l2) { var g *RN = vec_get(impl.l2, i); if streq(g.name, name) { generic = true; } i = i + 1; }
+        if !generic {
+            var def *RN = rt_resolve(impl.mod, h.l, 0, vec_len(h.l), false, h, false);
+            if def == nil { h.info = 2; } else if def.k == N_STRUCT || def.k == N_ENUM { h.info = def; }
+        }
+    }
+    if h.info == 1 { return true; }
+    if h.info == 2 { return t.k != K_ADT && t.k != K_REF && t.k != K_TUPLE && t.k != K_ARRAY && t.k != K_SLICE && t.k != K_CLOSURE; }
+    return t.k == K_ADT && t.def == h.info;
+}
+// Match an impl to a type. Returns its environment, with bindings left on the trail.
+// strict is 2 when a bound that is still open should count as a match.
+var rt_maybe i64 = 0;
+func rt_match(impl *RN, self *RT, targs *u8, commit bool, at *RN) *REnv {
+    self = rt_shallow(self);
+    if !rt_impl_may(impl, self) { return nil; }
+    var env *REnv = rt_env(impl.mod);
+    env.impl = impl;
+    var i i64 = 0;
+    while i < vec_len(impl.l2) { var g *RN = vec_get(impl.l2, i); rt_env_add(env, g.name, rt_var(0)); i = i + 1; }
+    env.self = rt_type(impl.b, env);
+    if !rt_unify(env.self, self) { return nil; }
+    if env.self.k == K_CLASS { env.self = self; }
+    if impl.a != nil {
+        env.trait = rt_trait(impl.a, env);
+        env.targs = rt_trait_args(env.trait, impl.a, env, env.self);
+        if targs != nil && !rt_unify_all(env.targs, targs) { return nil; }
+    }
+    if commit { rt_bounds_of(impl, env, at); return env; }
+    var j i64 = 0;
+    i = 0;
+    while i < vec_len(impl.l2) {
+        var g *RN = vec_get(impl.l2, i);
+        j = 0;
+        while g.l != nil && j < vec_len(g.l) {
+            var h i64 = rt_holds_bound(rt_env_find(env, g.name), vec_get(g.l, j), env);
+            if h == 0 { return nil; }
+            if h == 2 { rt_maybe = 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while impl.l3 != nil && i < vec_len(impl.l3) {
+        var p *RN = vec_get(impl.l3, i);
+        var t *RT = rt_type(p.a, env);
+        j = 0;
+        while j < vec_len(p.l) {
+            var h i64 = rt_holds_bound(t, vec_get(p.l, j), env);
+            if h == 0 { return nil; }
+            if h == 2 { rt_maybe = 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return env;
+}
+func rt_holds_bound(t *RT, b *RN, env *REnv) i64 {
+    var tr *RN = rt_trait(b, env);
+    if rt_fn_trait(tr) { return rt_holds(t, tr, nil); }
+    return rt_holds(t, tr, rt_trait_args(tr, b, env, t));
+}
+func rt_callable(t *RT) *RT {
+    // What a call of t runs: a closure, function or dyn Fn, through pointers.
+    t = rt_shallow(t);
+    while true {
+        if t.k == K_REF { t = rt_shallow(rt_arg(t, 0)); continue; }
+        if t.k == K_ADT && t.def.src == 1 && (streq(t.def.name, "Box") || streq(t.def.name, "Rc") || streq(t.def.name, "Arc")) { t = rt_shallow(rt_arg(t, 0)); continue; }
+        break;
+    }
+    if t.k == K_CLOSURE || t.k == K_FNDEF || t.k == K_FNPTR { return t; }
+    if t.k == K_DYN && rt_fn_trait(t.def) { return t; }
+    return nil;
+}
+// 0 for no, 1 for yes and 2 for not known yet.
+func rt_holds(t *RT, tr *RN, targs *u8) i64 {
+    t = rt_shallow(t);
+    if tr.n == 1 { return 1; }
+    if tr.src == 1 {
+        if rt_fn_trait(tr) { if t.k == K_VAR { return 2; } if rt_callable(t) != nil { return 1; } return 0; }
+        if streq(tr.name, "Copy") && t.k != K_ADT { if t.k == K_VAR && t.n == 0 { return 2; } if rt_is_copy(t) { return 1; } return 0; }
+        if streq(tr.name, "Clone") && t.k == K_CLOSURE { if rt_is_copy(t) { return 1; } return 0; }
+        if streq(tr.name, "__IsInt") { if t.k == K_INT || (t.k == K_VAR && t.n == 1) { return 1; } if t.k == K_VAR && t.n == 0 { return 2; } return 0; }
+    }
+    if t.k == K_VAR && t.n == 0 { return 2; }
+    if t.k == K_DYN && rt_extends(t.def, tr) { return 1; }
+    if rt_depth > 24 { return 2; }
+    rt_depth = rt_depth + 1;
+    var best i64 = 0;
+    var i i64 = 0;
+    var impls *u8 = rt_impls_of(tr);
+    var saved i64 = rt_maybe;
+    while i < vec_len(impls) && best != 1 {
+        var mark i64 = vec_len(rt_trail);
+        var obs i64 = vec_len(rt_obs);
+        rt_maybe = 0;
+        var env *REnv = rt_match(vec_get(impls, i), t, targs, false, nil);
+        rt_undo(mark);
+        while vec_len(rt_obs) > obs { vec_pop(rt_obs); }
+        if env != nil { if rt_maybe == 1 { best = 2; } else { best = 1; } }
+        i = i + 1;
+    }
+    rt_maybe = saved;
+    rt_depth = rt_depth - 1;
+    return best;
+}
+var rt_impl_index *u8 = nil;
+func rt_impls_of(tr *RN) *u8 {
+    if tr.v != nil { return tr.v; }
+    var out *u8 = vec_new(8);
+    var i i64 = 0;
+    while i < vec_len(rt_impls) {
+        var impl *RN = vec_get(rt_impls, i);
+        if impl.info == nil { impl.info = rt_trait(impl.a, rt_env(impl.mod)); }
+        if impl.info == tr { vec_push(out, impl); }
+        i = i + 1;
+    }
+    tr.v = out;
+    return out;
+}
+// Select the one impl that fits. Commits its bindings and returns its environment.
+// rt_select_count says how many fitted when the result is nil.
+var rt_select_count i64 = 0;
+func rt_select(tr *RN, t *RT, targs *u8, at *RN) *REnv {
+    var impls *u8 = rt_impls_of(tr);
+    var i i64 = 0;
+    var found *RN = nil;
+    rt_select_count = 0;
+    while i < vec_len(impls) {
+        var impl *RN = vec_get(impls, i);
+        var mark i64 = vec_len(rt_trail);
+        var obs i64 = vec_len(rt_obs);
+        var saved i64 = rt_maybe;
+        rt_maybe = 0;
+        var env *REnv = rt_match(impl, t, targs, false, nil);
+        rt_undo(mark);
+        rt_maybe = saved;
+        while vec_len(rt_obs) > obs { vec_pop(rt_obs); }
+        if env != nil { found = impl; rt_select_count = rt_select_count + 1; }
+        i = i + 1;
+    }
+    if rt_select_count != 1 { return nil; }
+    return rt_match(found, t, targs, true, at);
+}
+
+func rt_assoc_now(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {
+    if base.k == K_DYN && rt_extends(base.def, tr) {
+        var t *RT = rt_dyn_assoc(base, name);
+        if t == nil { rt_refuse_at(at, "dyn trait whose associated type is not named"); }
+        return t;
+    }
+    var env *REnv = rt_select(tr, base, targs, at);
+    if env == nil {
+        if rt_select_count > 1 { return nil; }
+        rt_error_at(at, str_concat(str_concat(rt_quoted("type", rt_show(base)), rt_quoted(" has no impl of", tr.name)), ""));
+    }
+    var item *RN = rt_find_item(env.impl, N_TYPE, name);
+    if item == nil { rt_error_at(at, rt_quoted("missing associated type", name)); }
+    return rt_type(item.b, env);
+}
+func rt_project(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {
+    base = rt_shallow(base);
+    if tr == nil {
+        // `T::Name` with no bound in sight: take the only trait that gives this type one.
+        var i i64 = 0;
+        while i < vec_len(rt_impls) && tr == nil && base.k != K_VAR {
+            var impl *RN = vec_get(rt_impls, i);
+            if rt_find_item(impl, N_TYPE, name) != nil {
+                if impl.info == nil { impl.info = rt_trait(impl.a, rt_env(impl.mod)); }
+                if rt_holds(base, impl.info, nil) == 1 { tr = impl.info; }
+            }
+            i = i + 1;
+        }
+        if tr == nil { rt_refuse_at(at, rt_quoted("associated type", name)); }
+    }
+    if targs == nil { targs = rt_fresh_args(tr); }
+    if base.k != K_VAR && base.k != K_OPAQUE {
+        var now *RT = rt_assoc_now(base, tr, targs, name, at);
+        if now != nil { return now; }
+    }
+    var o *ROb = rt_ob(2, base, tr, targs);
+    o.name = name; o.at = at; o.out = rt_var(0);
+    vec_push(rt_obs, o);
+    return o.out;
+}
+
+// ---------------------------------------------------------------- pending facts
+func rt_mismatch(at *RN, want *RT, got *RT) void {
+    rt_error_at(at, str_concat(rt_quoted("type mismatch: expected", rt_show(want)), rt_quoted(" but found", rt_show(got))));
+}
+// The parameter tuple and result of something callable, as fresh types that match it.
+func rt_signature(c *RT, params *RT, ret *RT, at *RN) void {
+    if c.k == K_DYN {
+        if !rt_unify(params, rt_arg(c, 0)) { rt_mismatch(at, params, rt_arg(c, 0)); }
+        if !rt_unify(ret, rt_arg(c, 1)) { rt_mismatch(at, ret, rt_arg(c, 1)); }
+        return;
+    }
+    var args *u8 = vec_new(4);
+    var i i64 = 0;
+    var out *RT = nil;
+    if c.k == K_CLOSURE {
+        var clo *RClo = c.info;
+        args = clo.params; out = clo.ret;
+    } else {
+        var f *RT = c;
+        if c.k == K_FNDEF { f = rt_fndef_sig(c, at); }
+        while i + 1 < vec_len(f.args) { vec_push(args, vec_get(f.args, i)); i = i + 1; }
+        out = vec_get(f.args, i);
+    }
+    var t *RT = rt_tuple(args);
+    if !rt_unify(params, t) { rt_mismatch(at, params, t); }
+    out = rt_shallow(out);
+    if out.k == K_NEVER { return; }
+    if !rt_unify(ret, out) { rt_mismatch(at, ret, out); }
+}
+func rt_solve1(o *ROb, final bool) bool {
+    var t *RT = rt_shallow(o.ty);
+    if o.k == 2 {
+        if t.k == K_VAR || t.k == K_OPAQUE { return false; }
+        var r *RT = rt_assoc_now(t, o.trait, o.args, o.name, o.at);
+        if r == nil { return false; }
+        if !rt_unify(o.out, r) { rt_mismatch(o.at, o.out, r); }
+        return true;
+    }
+    if o.trait.n == 1 { return true; }
+    if t.k == K_OPAQUE { return false; }
+    if rt_fn_trait(o.trait) {
+        var c *RT = rt_callable(t);
+        if c == nil { if t.k == K_VAR { return false; } rt_error_at(o.at, rt_quoted("not callable:", rt_show(t))); }
+        if c.k == K_FNPTR && o.seg == nil { return true; }
+        rt_signature(c, rt_type(o.seg.a, o.env), rt_type(o.seg.b, o.env), o.at);
+        return true;
+    }
+    if t.k == K_VAR && (t.n == 0 || !final) { return false; }
+    if o.seg != nil && o.seg.l2 != nil {
+        var i i64 = 0;
+        while i < vec_len(o.seg.l2) {
+            var a *RN = vec_get(o.seg.l2, i);
+            var got *RT = rt_project(t, rt_assoc_owner(o.trait, a.name), nil, a.name, o.at);
+            var want *RT = rt_type(a.b, o.env);
+            if !rt_unify(want, got) { rt_mismatch(o.at, want, got); }
+            i = i + 1;
+        }
+        o.seg = nil;
+    }
+    if t.k == K_DYN && rt_extends(t.def, o.trait) { return true; }
+    if o.trait.src == 1 && (streq(o.trait.name, "Copy") || streq(o.trait.name, "__IsInt") || (streq(o.trait.name, "Clone") && t.k == K_CLOSURE)) { return true; }
+    var env *REnv = rt_select(o.trait, t, o.args, o.at);
+    if env != nil { return true; }
+    if rt_select_count == 0 {
+        rt_error_at(o.at, str_concat(rt_quoted("type", rt_show(t)), rt_quoted(" has no impl of", o.trait.name)));
+    }
+    return false;
+}
+func rt_solve(final bool) void {
+    var progress bool = true;
+    while progress {
+        progress = false;
+        var i i64 = 0;
+        while i < vec_len(rt_obs) {
+            var o *ROb = vec_get(rt_obs, i);
+            if o.done == 0 {
+                o.done = 1;
+                if rt_solve1(o, final) { progress = true; } else { o.done = 0; }
+            }
+            i = i + 1;
+        }
+        var kept *u8 = vec_new(16);
+        i = 0;
+        while i < vec_len(rt_obs) { var o *ROb = vec_get(rt_obs, i); if o.done == 0 { vec_push(kept, o); } i = i + 1; }
+        rt_obs = kept;
+    }
+}

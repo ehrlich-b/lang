@@ -1,0 +1,611 @@
+// The runtime behind Anthropic's Rattle programs. Every value is one i64 word;
+// lower.lang describes the shapes. Memory is never freed.
+include "std/core.lang"
+include "std/emit.lang"
+
+extern func strtod(s *u8, end **u8) f64;
+extern func strtof(s *u8, end **u8) f32;
+extern func strfromd(out *u8, n i64, format *u8, v f64) i32;
+
+// ---------------------------------------------------------------- memory
+var rr_free i64 = 0;
+var rr_end i64 = 0;
+func rr_bytes_new(n i64) i64 {
+    n = (n + 7) & (0 - 8);
+    if rr_end - rr_free < n {
+        var size i64 = 4194304;
+        if n > size { size = n; }
+        var p *u8 = malloc(size);
+        if p == nil { rr_fail("out of memory"); }
+        rr_free = p; rr_end = rr_free + size;
+    }
+    var at i64 = rr_free;
+    rr_free = rr_free + n;
+    return at;
+}
+func rr_new(n i64) i64 { return rr_bytes_new(n * 8); }
+func rr_ld(a i64) i64 { var p *i64 = a; return *p; }
+func rr_st(a i64, v i64) i64 { var p *i64 = a; *p = v; return 0; }
+func rr_ldb(a i64) i64 { var p *u8 = a; return *p; }
+func rr_stb(a i64, v i64) void { var p *u8 = a; *p = v; }
+func rr_at(a i64, i i64) i64 { return a + i * 8; }
+func rr_id(v i64) i64 { return v; }
+func rr_ref(p *i64) i64 { return p; }
+func rr_cell(v i64) i64 { var a i64 = rr_new(1); rr_st(a, v); return a; }
+func rr_pair(data i64, len i64) i64 { var a i64 = rr_new(2); rr_st(a, data); rr_st(a + 8, len); return a; }
+var rr_units i64 = 0;
+func rr_unit(tag i64) i64 {
+    if tag > 255 { return rr_cell(tag); }
+    if rr_units == 0 { rr_units = rr_new(256); var i i64 = 0; while i < 256 { rr_st(rr_at(rr_units, i), i); i = i + 1; } }
+    return rr_at(rr_units, tag);
+}
+func rr_regrow(from i64, len i64, cap i64) i64 {
+    var to i64 = rr_new(cap);
+    memcpy(to, from, len * 8);
+    return to;
+}
+func rr_view(block i64) i64 { return rr_pair(rr_ld(block), rr_ld(block + 8)); }
+func rr_view_len(view i64) i64 { return rr_ld(view + 8); }
+
+// ---------------------------------------------------------------- output and failure
+var rr_out_data i64 = 0;
+var rr_out_len i64 = 0;
+func rr_write(fd i64, at i64, n i64) void {
+    while n > 0 {
+        var done i64 = write(fd, at, n);
+        if done <= 0 { return; }
+        at = at + done; n = n - done;
+    }
+}
+func rr_flush() void { rr_write(1, rr_out_data, rr_out_len); rr_out_len = 0; }
+func rr_send(fd i64, at i64, n i64) void {
+    if fd != 1 { rr_write(fd, at, n); return; }
+    if rr_out_data == 0 { rr_out_data = rr_bytes_new(65536); }
+    if rr_out_len + n > 65536 { rr_flush(); }
+    if n > 65536 { rr_write(1, at, n); return; }
+    memcpy(rr_out_data + rr_out_len, at, n);
+    rr_out_len = rr_out_len + n;
+}
+func rr_out(fd i64, s i64) i64 { rr_send(fd, rr_ld(s), rr_ld(s + 8)); return 0; }
+func rr_out_bytes(fd i64, s i64) i64 {
+    var n i64 = rr_ld(s + 8);
+    var b i64 = rr_bytes_new(n);
+    var i i64 = 0;
+    while i < n { rr_stb(b + i, rr_ld(rr_at(rr_ld(s), i))); i = i + 1; }
+    rr_send(fd, b, n);
+    return 0;
+}
+func rr_text(s *u8) i64 { return rr_pair(s, strlen(s)); }
+// A panic ends the program with an illegal instruction, as Anthropic's compiler does.
+func rr_abort(s i64) i64 {
+    rr_flush();
+    rr_out(2, rr_text("panicked: ")); rr_out(2, s); rr_out(2, rr_text("\n"));
+    __core_numeric("trap", "void", "void");
+    return 0;
+}
+func rr_fail(s *u8) void { rr_abort(rr_text(s)); }
+func rr_unreachable() i64 { rr_fail("no match arm applied"); return 0; }
+func rr_exit(code i64) i64 { rr_flush(); exit(code & 255); return 0; }
+// A library case outside the subset that only shows while running.
+func rr_refuse(s i64) i64 {
+    rr_flush();
+    rr_out(2, rr_text("unsupported construct: ")); rr_out(2, s); rr_out(2, rr_text("\n"));
+    exit(120);
+    return 0;
+}
+
+// ---------------------------------------------------------------- calls through a pointer
+func rr_code(f *u8) i64 { return f; }
+func rr_call0(code i64, d i64) i64 { var f fn(i64) i64 = code; return f(d); }
+func rr_call1(code i64, d i64, a i64) i64 { var f fn(i64, i64) i64 = code; return f(d, a); }
+func rr_call2(code i64, d i64, a i64, b i64) i64 { var f fn(i64, i64, i64) i64 = code; return f(d, a, b); }
+func rr_call3(code i64, d i64, a i64, b i64, c i64) i64 { var f fn(i64, i64, i64, i64) i64 = code; return f(d, a, b, c); }
+func rr_call4(code i64, d i64, a i64, b i64, c i64, e i64) i64 { var f fn(i64, i64, i64, i64, i64) i64 = code; return f(d, a, b, c, e); }
+func rr_call5(code i64, d i64, a i64, b i64, c i64, e i64, g i64) i64 { var f fn(i64, i64, i64, i64, i64, i64) i64 = code; return f(d, a, b, c, e, g); }
+func rr_call6(code i64, d i64, a i64, b i64, c i64, e i64, g i64, h i64) i64 { var f fn(i64, i64, i64, i64, i64, i64, i64) i64 = code; return f(d, a, b, c, e, g, h); }
+
+// ---------------------------------------------------------------- slices and strings
+func rr_ult(a i64, b i64) i64 { var top i64 = 1 << 63; if (a ^ top) < (b ^ top) { return 1; } return 0; }
+func rr_index(block i64, i i64, len i64) i64 {
+    if rr_ult(i, len) == 0 { rr_fail("index out of bounds"); }
+    return block + i * 8;
+}
+func rr_index_view(view i64, i i64) i64 { return rr_index(rr_ld(view), i, rr_ld(view + 8)); }
+func rr_edge(data i64, len i64, i i64) i64 {
+    if i == 0 || i == len { return 1; }
+    if rr_ult(i, len) == 0 { return 0; }
+    if (rr_ldb(data + i) & 192) == 128 { return 0; }
+    return 1;
+}
+func rr_boundary(s i64, i i64) i64 { return rr_edge(rr_ld(s), rr_ld(s + 8), i); }
+func rr_range(view i64, from i64, to i64, width i64) i64 {
+    var data i64 = rr_ld(view); var len i64 = rr_ld(view + 8);
+    if rr_ult(len, to) == 1 || rr_ult(to, from) == 1 { rr_fail("range out of bounds"); }
+    if width == 1 { if rr_edge(data, len, from) == 0 || rr_edge(data, len, to) == 0 { rr_fail("byte index is not a char boundary"); } }
+    return rr_pair(data + from * width, to - from);
+}
+func rr_after(v i64) i64 {
+    if v == 0 - 1 { rr_fail("attempted to index slice up to maximum usize"); }
+    return v + 1;
+}
+func rr_str(s *u8, n i64) i64 { return rr_pair(s, n); }
+func rr_bytes(s *u8, n i64) i64 { return rr_cell(rr_spread(s, n)); }
+func rr_spread(at i64, n i64) i64 {
+    var b i64 = rr_new(n);
+    var i i64 = 0;
+    while i < n { rr_st(b + i * 8, rr_ldb(at + i)); i = i + 1; }
+    return b;
+}
+// as_bytes in a loop would copy the text each time, so the last few views stay.
+var rr_seen i64 = 0;
+var rr_seen_at i64 = 0;
+func rr_str_bytes(s i64) i64 {
+    var at i64 = rr_ld(s); var n i64 = rr_ld(s + 8);
+    if rr_seen == 0 { rr_seen = calloc(24, 8); }
+    var i i64 = 0;
+    while i < 8 {
+        var e i64 = rr_seen + i * 24;
+        if rr_ld(e) == at && rr_ld(e + 8) == n {
+            var b i64 = rr_ld(e + 16); var j i64 = 0;
+            while j < n && rr_ld(b + j * 8) == rr_ldb(at + j) { j = j + 1; }
+            if j == n && b != 0 { return rr_pair(b, n); }
+        }
+        i = i + 1;
+    }
+    var slot i64 = rr_seen + (rr_seen_at & 7) * 24;
+    rr_seen_at = rr_seen_at + 1;
+    rr_st(slot, at); rr_st(slot + 8, n); rr_st(slot + 16, rr_spread(at, n));
+    return rr_pair(rr_ld(slot + 16), n);
+}
+func rr_str_cmp(a i64, b i64) i64 {
+    var x i64 = rr_ld(a); var y i64 = rr_ld(b); var n i64 = rr_ld(a + 8); var m i64 = rr_ld(b + 8);
+    var i i64 = 0;
+    while i < n && i < m {
+        var d i64 = rr_ldb(x + i) - rr_ldb(y + i);
+        if d != 0 { return d; }
+        i = i + 1;
+    }
+    return n - m;
+}
+func rr_str_eq(a i64, b i64) i64 {
+    if rr_ld(a + 8) != rr_ld(b + 8) { return 0; }
+    if rr_str_cmp(a, b) == 0 { return 1; }
+    return 0;
+}
+func rr_search(s i64, p i64, from i64) i64 {
+    var x i64 = rr_ld(s); var y i64 = rr_ld(p); var n i64 = rr_ld(s + 8); var m i64 = rr_ld(p + 8);
+    while from + m <= n {
+        var i i64 = 0;
+        while i < m && rr_ldb(x + from + i) == rr_ldb(y + i) { i = i + 1; }
+        if i == m { return from; }
+        from = from + 1;
+    }
+    return 0 - 1;
+}
+func rr_ends(s i64, p i64) i64 {
+    var at i64 = rr_ld(s + 8) - rr_ld(p + 8);
+    if rr_search(s, p, at) == at { return 1; }
+    return 0;
+}
+func rr_append_raw(slot i64, at i64, n i64) void {
+    var s i64 = rr_ld(slot);
+    var len i64 = rr_ld(s + 8); var cap i64 = rr_ld(s + 16);
+    if len + n > cap {
+        cap = cap * 2;
+        if cap < 16 { cap = 16; }
+        if cap < len + n { cap = len + n; }
+        var to i64 = rr_bytes_new(cap);
+        memcpy(to, rr_ld(s), len);
+        rr_st(s, to); rr_st(s + 16, cap);
+    }
+    memcpy(rr_ld(s) + len, at, n);
+    rr_st(s + 8, len + n);
+}
+func rr_append(slot i64, t i64) i64 { rr_append_raw(slot, rr_ld(t), rr_ld(t + 8)); return 0; }
+var rr_utf i64 = 0;
+func rr_push_char(slot i64, c i64) i64 {
+    if rr_utf == 0 { rr_utf = rr_new(1); }
+    var n i64 = 1;
+    if c < 128 { rr_stb(rr_utf, c); }
+    else if c < 2048 { rr_stb(rr_utf, 192 | (c >> 6)); rr_stb(rr_utf + 1, 128 | (c & 63)); n = 2; }
+    else if c < 65536 { rr_stb(rr_utf, 224 | (c >> 12)); rr_stb(rr_utf + 1, 128 | ((c >> 6) & 63)); rr_stb(rr_utf + 2, 128 | (c & 63)); n = 3; }
+    else { rr_stb(rr_utf, 240 | (c >> 18)); rr_stb(rr_utf + 1, 128 | ((c >> 12) & 63)); rr_stb(rr_utf + 2, 128 | ((c >> 6) & 63)); rr_stb(rr_utf + 3, 128 | (c & 63)); n = 4; }
+    rr_append_raw(slot, rr_utf, n);
+    return 0;
+}
+func rr_char_at(at i64) i64 {
+    var a i64 = rr_ldb(at);
+    if a < 128 { return a; }
+    var b i64 = rr_ldb(at + 1) & 63;
+    if a < 224 { return ((a & 31) << 6) | b; }
+    var c i64 = rr_ldb(at + 2) & 63;
+    if a < 240 { return ((a & 15) << 12) | (b << 6) | c; }
+    return ((a & 7) << 18) | (b << 12) | (c << 6) | (rr_ldb(at + 3) & 63);
+}
+func rr_char_before(at i64) i64 { at = at - 1; while (rr_ldb(at) & 192) == 128 { at = at - 1; } return at; }
+// Letters of common scripts, box drawing and symbols print as themselves in {:?}.
+func rr_plain(c i64) i64 {
+    if c >= 161 && c < 768 && c != 173 { return 1; }
+    if (c >= 913 && c < 938) || (c >= 945 && c < 1152) { return 1; }
+    if (c >= 8208 && c < 8232) || (c >= 8592 && c < 9216) || (c >= 9472 && c < 9984) { return 1; }
+    if (c >= 12353 && c < 12439) || (c >= 19968 && c < 40959) || (c >= 127744 && c < 128592) { return 1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- integers
+// Kinds: 1 i8, 2 i16, 3 i32, 4 i64, 5 isize, 6 u8, 7 u16, 8 u32, 9 u64, 10 usize.
+func rr_int_bits(k i64) i64 {
+    if k == 1 || k == 6 { return 8; }
+    if k == 2 || k == 7 { return 16; }
+    if k == 3 || k == 8 { return 32; }
+    return 64;
+}
+func rr_int_min(k i64) i64 { if k > 5 { return 0; } return (0 - 1) << (rr_int_bits(k) - 1); }
+func rr_int_max(k i64) i64 {
+    var b i64 = rr_int_bits(k);
+    if k > 5 { if b == 64 { return 0 - 1; } return (1 << b) - 1; }
+    return ((1 << (b - 2)) - 1) * 2 + 1;
+}
+func rr_wrap(k i64, v i64) i64 {
+    if k == 1 { return (v << 56) >> 56; }
+    if k == 2 { return (v << 48) >> 48; }
+    if k == 3 { return (v << 32) >> 32; }
+    if k == 6 { return v & 255; }
+    if k == 7 { return v & 65535; }
+    if k == 8 || k == 12 { return v & 4294967295; }
+    return v;
+}
+func rr_mulhi(a i64, b i64) i64 {
+    // The high word of an unsigned product.
+    var al i64 = a & 4294967295; var ah i64 = (a >> 32) & 4294967295;
+    var bl i64 = b & 4294967295; var bh i64 = (b >> 32) & 4294967295;
+    var low i64 = ((al * bl) >> 32) & 4294967295;
+    var m1 i64 = ah * bl + low;
+    var m2 i64 = al * bh + (m1 & 4294967295);
+    return ah * bh + ((m1 >> 32) & 4294967295) + ((m2 >> 32) & 4294967295);
+}
+// Whether op 0 +, 1 -, 2 * or 3 / leaves the range of kind k.
+func rr_over(op i64, k i64, a i64, b i64) i64 {
+    if op == 3 { if k <= 5 && b == 0 - 1 && a == rr_int_min(k) { return 1; } return 0; }
+    if rr_int_bits(k) < 64 {
+        var r i64 = a + b;
+        if op == 1 { r = a - b; }
+        if op == 2 {
+            if k == 8 { if a != 0 && b > 4294967295 / a { return 1; } return 0; }
+            r = a * b;
+        }
+        if rr_wrap(k, r) != r { return 1; }
+        return 0;
+    }
+    if k > 5 {
+        if op == 0 { return rr_ult(a + b, a); }
+        if op == 1 { return rr_ult(a, b); }
+        if rr_mulhi(a, b) != 0 { return 1; }
+        return 0;
+    }
+    if op == 0 { if ((a ^ (a + b)) & (b ^ (a + b))) < 0 { return 1; } return 0; }
+    if op == 1 { if ((a ^ b) & (a ^ (a - b))) < 0 { return 1; } return 0; }
+    if a == 0 || b == 0 { return 0; }
+    if a > 0 - 2147483648 && a < 2147483648 && b > 0 - 2147483648 && b < 2147483648 { return 0; }
+    if (a == 0 - 1 && b == rr_int_min(4)) || (b == 0 - 1 && a == rr_int_min(4)) { return 1; }
+    if b == 0 - 1 { return 0; }
+    if (a * b) / b != a { return 1; }
+    return 0;
+}
+func rr_wadd(k i64, a i64, b i64) i64 { return rr_wrap(k, a + b); }
+func rr_wsub(k i64, a i64, b i64) i64 { return rr_wrap(k, a - b); }
+func rr_wmul(k i64, a i64, b i64) i64 { return rr_wrap(k, a * b); }
+func rr_add(k i64, a i64, b i64) i64 { if rr_over(0, k, a, b) == 1 { rr_fail("attempt to add with overflow"); } return a + b; }
+func rr_sub(k i64, a i64, b i64) i64 { if rr_over(1, k, a, b) == 1 { rr_fail("attempt to subtract with overflow"); } return a - b; }
+func rr_mul(k i64, a i64, b i64) i64 { if rr_over(2, k, a, b) == 1 { rr_fail("attempt to multiply with overflow"); } return a * b; }
+func rr_div(k i64, a i64, b i64) i64 {
+    if b == 0 { rr_fail("attempt to divide by zero"); }
+    if rr_over(3, k, a, b) == 1 { rr_fail("attempt to divide with overflow"); }
+    if k >= 9 { return __core_numeric("div", "u64", "u64", a, b); }
+    return a / b;
+}
+func rr_rem(k i64, a i64, b i64) i64 {
+    if b == 0 { rr_fail("attempt to calculate the remainder with a divisor of zero"); }
+    if rr_over(3, k, a, b) == 1 { rr_fail("attempt to calculate the remainder with overflow"); }
+    if k >= 9 { return __core_numeric("rem", "u64", "u64", a, b); }
+    return a % b;
+}
+func rr_lshr(v i64, n i64) i64 { return __core_numeric("shr", "u64", "u64", v, n); }
+func rr_shl(k i64, a i64, n i64) i64 {
+    if rr_ult(n, rr_int_bits(k)) == 0 { rr_fail("attempt to shift left with overflow"); }
+    return rr_wrap(k, a << n);
+}
+func rr_shr(k i64, a i64, n i64) i64 {
+    if rr_ult(n, rr_int_bits(k)) == 0 { rr_fail("attempt to shift right with overflow"); }
+    if k >= 9 { return rr_lshr(a, n); }
+    return a >> n;
+}
+func rr_neg(k i64, v i64) i64 {
+    if k == 64 { return v ^ (1 << 63); }
+    if k == 32 { return v ^ 2147483648; }
+    if rr_over(1, k, 0, v) == 1 { rr_fail("attempt to negate with overflow"); }
+    return 0 - v;
+}
+func rr_low(k i64, v i64) i64 { var b i64 = rr_int_bits(k); if b == 64 { return v; } return v & ((1 << b) - 1); }
+func rr_popcount(k i64, v i64) i64 { v = rr_low(k, v); var n i64 = 0; while v != 0 { v = v & (v - 1); n = n + 1; } return n; }
+func rr_leading(k i64, v i64) i64 { v = rr_low(k, v); var n i64 = rr_int_bits(k); while v != 0 { v = rr_lshr(v, 1); n = n - 1; } return n; }
+func rr_trailing(k i64, v i64) i64 { v = rr_low(k, v); if v == 0 { return rr_int_bits(k); } var n i64 = 0; while (v & 1) == 0 { v = rr_lshr(v, 1); n = n + 1; } return n; }
+func rr_rotate(k i64, v i64, n i64) i64 {
+    if n == 0 { return v; }
+    v = rr_low(k, v);
+    return rr_wrap(k, (v << n) | rr_lshr(v, rr_int_bits(k) - n));
+}
+func rr_fits(from i64, to i64, v i64) i64 {
+    if from >= 9 && v < 0 { if to >= 9 { return 1; } return 0; }
+    if to >= 9 { if v < 0 { return 0; } return 1; }
+    if rr_wrap(to, v) == v { return 1; }
+    return 0;
+}
+func rr_ordered(code i64, o i64) i64 {
+    // o is an Option<Ordering>: a block of variant 1 and 0, 1 or 2.
+    if rr_ld(o) == 0 { return 0; }
+    var c i64 = rr_ld(o + 8);
+    if (code == 0 && c == 0) || (code == 1 && c != 2) || (code == 2 && c == 2) || (code == 3 && c != 0) { return 1; }
+    return 0;
+}
+func rr_string(at i64, n i64) i64 { var s i64 = rr_new(3); rr_st(s, at); rr_st(s + 8, n); rr_st(s + 16, n); return s; }
+func rr_digits_of(v i64, radix i64) i64 {
+    var b i64 = rr_new(8); var at i64 = 64;
+    while true {
+        var d i64 = __core_numeric("rem", "u64", "u64", v, radix);
+        v = __core_numeric("div", "u64", "u64", v, radix);
+        at = at - 1;
+        if d < 10 { rr_stb(b + at, 48 + d); } else { rr_stb(b + at, 87 + d); }
+        if v == 0 { break; }
+    }
+    return rr_string(b + at, 64 - at);
+}
+func rr_digits(v i64, radix i64, k i64) i64 { if k < 9 && v < 0 { v = 0 - v; } return rr_digits_of(v, radix); }
+func rr_radix(v i64, radix i64, k i64) i64 { return rr_digits_of(rr_low(k, v), radix); }
+// 0 good, 1 empty, 2 a bad digit, 3 too large, 4 too small.
+func rr_parse_int(s i64, radix i64, k i64, out i64) i64 {
+    var at i64 = rr_ld(s); var n i64 = rr_ld(s + 8); var i i64 = 0; var minus i64 = 0;
+    if n == 0 { return 1; }
+    var c i64 = rr_ldb(at);
+    if c == '+' || (c == '-' && k <= 5) { if n == 1 { return 2; } if c == '-' { minus = 1; } i = 1; }
+    var v i64 = 0;
+    while i < n {
+        c = rr_ldb(at + i);
+        var d i64 = 99;
+        if c >= '0' && c <= '9' { d = c - '0'; }
+        if c >= 'a' && c <= 'z' { d = c - 87; }
+        if c >= 'A' && c <= 'Z' { d = c - 55; }
+        if d >= radix { return 2; }
+        if rr_over(2, k, v, radix) == 1 { return 3 + minus; }
+        v = rr_wrap(k, v * radix);
+        if rr_over(minus, k, v, d) == 1 { return 3 + minus; }
+        if minus == 1 { v = v - d; } else { v = v + d; }
+        i = i + 1;
+    }
+    rr_st(out, v);
+    return 0;
+}
+
+// ---------------------------------------------------------------- floats, as their bits
+func rr_f(v i64) f64 { return __core_numeric("bitcast", "f64", "i64", v); }
+func rr_b(v f64) i64 { return __core_numeric("bitcast", "i64", "f64", v); }
+func rr_wide(k i64, v i64) i64 {
+    // The f64 bits of a float of kind k.
+    if k == 64 { return v; }
+    var y f64 = __core_numeric("convert", "f64", "f32", __core_numeric("bitcast", "f32", "u32", v));
+    return rr_b(y);
+}
+func rr_fround(k i64, v i64) i64 {
+    if k == 64 { return v; }
+    var x f64 = rr_f(v);
+    return __core_numeric("bitcast", "u32", "f32", __core_numeric("convert", "f32", "f64", x));
+}
+func rr_fcast(from i64, to i64, v i64) i64 { return rr_fround(to, rr_wide(from, v)); }
+func rr_float(k i64, s *u8) i64 { if k == 64 { return rr_b(strtod(s, nil)); } return __core_numeric("bitcast", "u32", "f32", strtof(s, nil)); }
+func rr_frem(a i64, b i64) i64 {
+    // The exact remainder, by shifting and subtracting whole significands.
+    var top i64 = 1 << 63;
+    var sign i64 = a & top;
+    a = a ^ sign; b = b & (top - 1);
+    var inf i64 = 9218868437227405312;
+    if a >= inf || b > inf || b == 0 { return 9221120237041090560; }
+    if a < b { return a | sign; }
+    var one i64 = 1 << 52;
+    var ea i64 = a >> 52; var eb i64 = b >> 52;
+    var ma i64 = a & (one - 1); var mb i64 = b & (one - 1);
+    if ea == 0 { ea = 1; } else { ma = ma | one; }
+    if eb == 0 { eb = 1; } else { mb = mb | one; }
+    while ea > eb {
+        if ma >= mb { ma = ma - mb; }
+        ma = ma << 1; ea = ea - 1;
+    }
+    if ma >= mb { ma = ma - mb; }
+    if ma == 0 { return sign; }
+    while ma < one && ea > 1 { ma = ma << 1; ea = ea - 1; }
+    if ma >= one { return sign | (ea << 52) | (ma - one); }
+    return sign | ma;
+}
+func rr_farith(k i64, op i64, a i64, b i64) i64 {
+    // f64 holds every f32 result of these exactly enough to round once more.
+    a = rr_wide(k, a); b = rr_wide(k, b);
+    if op == 4 { return rr_fround(k, rr_frem(a, b)); }
+    var x f64 = rr_f(a); var y f64 = rr_f(b); var z f64 = x;
+    if op == 0 { z = __core_numeric("add", "f64", "f64", x, y); }
+    if op == 1 { z = __core_numeric("sub", "f64", "f64", x, y); }
+    if op == 2 { z = __core_numeric("mul", "f64", "f64", x, y); }
+    if op == 3 { z = __core_numeric("div", "f64", "f64", x, y); }
+    return rr_fround(k, rr_b(z));
+}
+func rr_fcmp_wide(op i64, a i64, b i64) i64 {
+    var x f64 = rr_f(a); var y f64 = rr_f(b);
+    if op == 0 { return __core_numeric("eq", "i64", "f64", x, y); }
+    if op == 1 { return __core_numeric("lt", "i64", "f64", x, y); }
+    return __core_numeric("le", "i64", "f64", x, y);
+}
+func rr_fcmp(k i64, op i64, a i64, b i64) i64 { return rr_fcmp_wide(op, rr_wide(k, a), rr_wide(k, b)); }
+func rr_fsign(k i64, v i64) i64 { return rr_lshr(v, k - 1); }
+func rr_trunc(v i64) i64 {
+    var e i64 = ((v >> 52) & 2047) - 1023;
+    if e >= 52 { return v; }
+    if e < 0 { return v & (1 << 63); }
+    return v & ((0 - 1) << (52 - e));
+}
+func rr_f2i(from i64, to i64, v i64) i64 {
+    v = rr_wide(from, v);
+    var minus i64 = 0;
+    if v < 0 { minus = 1; }
+    var e i64 = ((v >> 52) & 2047) - 1023;
+    var m i64 = (v & 4503599627370495) | 4503599627370496;
+    if e == 1024 && m != 4503599627370496 { return 0; }
+    if e < 0 { return 0; }
+    if minus == 1 && to > 5 { return 0; }
+    if e >= 64 { if minus == 1 { return rr_int_min(to); } return rr_int_max(to); }
+    if e >= 52 { m = m << (e - 52); } else { m = m >> (52 - e); }
+    // m is an unsigned magnitude.
+    var max i64 = rr_int_max(to);
+    if minus == 1 { if rr_ult(max, m) == 1 { return rr_int_min(to); } return 0 - m; }
+    if rr_ult(max, m) == 1 { return max; }
+    return m;
+}
+func rr_i2f(from i64, to i64, v i64) i64 {
+    if to == 32 {
+        if from >= 9 && from <= 10 { return __core_numeric("bitcast", "u32", "f32", __core_numeric("convert", "f32", "u64", v)); }
+        return __core_numeric("bitcast", "u32", "f32", __core_numeric("convert", "f32", "i64", v));
+    }
+    var x f64 = __core_numeric("convert", "f64", "i64", 0);
+    if from >= 9 && from <= 10 { x = __core_numeric("convert", "f64", "u64", v); } else { x = __core_numeric("convert", "f64", "i64", v); }
+    return rr_b(x);
+}
+func rr_sqrt(v i64) i64 {
+    // One result bit at a time, then round to nearest. A tie cannot happen.
+    var inf i64 = 9218868437227405312;
+    if v == 0 || v == (1 << 63) || v == inf { return v; }
+    if v < 0 || v > inf { return 9221120237041090560; }
+    var one i64 = 1 << 52;
+    var e i64 = v >> 52; var m i64 = v & (one - 1);
+    if e == 0 { e = 1; while m < one { m = m << 1; e = e - 1; } } else { m = m | one; }
+    e = e - 1023;
+    if (e & 1) != 0 { m = m << 1; e = e - 1; }
+    // sqrt(m) with m in [1, 4) scaled by 2^52: 54 bits of root.
+    var q i64 = 0; var s i64 = 0; var r i64 = one << 1;
+    m = m << 1;
+    var n i64 = 0;
+    while n < 54 {
+        var t i64 = s + r;
+        if t <= m { s = t + r; m = m - t; q = q + r; }
+        m = m << 1;
+        r = r >> 1;
+        n = n + 1;
+    }
+    q = (q + 1) >> 1;
+    return (((e >> 1) + 1022) << 52) + q;
+}
+func rr_fmath(k i64, op i64, v i64) i64 {
+    if op == 5 { return v & rr_lshr(0 - 1, 65 - k); }
+    var w i64 = rr_wide(k, v);
+    if op == 0 { return rr_fround(k, rr_sqrt(w)); }
+    if w != w || ((w >> 52) & 2047) == 2047 { return v; }
+    var t i64 = rr_trunc(w);
+    var up i64 = 0;
+    if op == 1 && w < 0 && t != w { up = 1; }
+    if op == 2 && w >= 0 && t != w { up = 1; }
+    if op == 4 && t != w {
+        // Half goes away from zero.
+        var x f64 = rr_f(w); var y f64 = rr_f(t);
+        var d i64 = rr_b(__core_numeric("sub", "f64", "f64", x, y)) & rr_lshr(0 - 1, 1);
+        if d >= 4602678819172646912 { up = 1; }
+    }
+    if up == 1 {
+        var unit i64 = 4607182418800017408 | (w & (1 << 63));
+        var x f64 = rr_f(t); var y f64 = rr_f(unit);
+        t = rr_b(__core_numeric("add", "f64", "f64", x, y));
+    }
+    return rr_fround(k, t);
+}
+func rr_show(k i64, v i64, format *u8, b i64) i64 {
+    // An f32 has the same digits once widened.
+    strfromd(b, 1100, format, rr_f(rr_wide(k, v)));
+    return strlen(b);
+}
+func rr_format(kind i64, prec i64) *u8 {
+    var sb *StringBuilder = sb_new();
+    sb_str(sb, "%."); sb_int(sb, prec); sb_char(sb, kind);
+    return sb_finish(sb);
+}
+// Digits of |v|: the shortest that read back, or prec places after the point.
+func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
+    v = v & rr_lshr(0 - 1, 65 - k);
+    var w i64 = rr_wide(k, v);
+    var inf i64 = 9218868437227405312;
+    if w == inf { return rr_string("inf", 3); }
+    if w > inf { return rr_string("NaN", 3); }
+    var b i64 = rr_bytes_new(1100 + prec + 1);
+    if prec >= 0 {
+        var f *u8 = rr_format('f', prec);
+        if prec > 700 { rr_refuse(rr_text("float precision past 700")); }
+        return rr_string(b, rr_show(k, v, f, b));
+    }
+    if v == 0 { if debug == 1 { return rr_string("0.0", 3); } return rr_string("0", 1); }
+    var p i64 = 0; var n i64 = 0;
+    while p < 17 {
+        n = rr_show(k, v, rr_format('e', p), b);
+        if rr_float(k, b) == v { break; }
+        p = p + 1;
+    }
+    // d.ddde+xx becomes digits and the place of the point.
+    var digits i64 = rr_bytes_new(32); var m i64 = 0; var i i64 = 0;
+    while rr_ldb(b + i) != 'e' { if rr_ldb(b + i) != '.' { rr_stb(digits + m, rr_ldb(b + i)); m = m + 1; } i = i + 1; }
+    i = i + 1;
+    var minus i64 = 0;
+    if rr_ldb(b + i) == '-' { minus = 1; }
+    i = i + 1;
+    var e i64 = 0;
+    while i < n { e = e * 10 + rr_ldb(b + i) - '0'; i = i + 1; }
+    if minus == 1 { e = 0 - e; }
+    while m > 1 && rr_ldb(digits + m - 1) == '0' { m = m - 1; }
+    var sb *StringBuilder = sb_new();
+    if debug == 1 && (e < 0 - 5 || e >= 16) {
+        sb_char(sb, rr_ldb(digits));
+        if m > 1 { sb_char(sb, '.'); }
+        i = 1;
+        while i < m { sb_char(sb, rr_ldb(digits + i)); i = i + 1; }
+        sb_char(sb, 'e'); sb_int(sb, e);
+    } else {
+        i = 0;
+        if e < 0 { sb_str(sb, "0."); var z i64 = e + 1; while z < 0 { sb_char(sb, '0'); z = z + 1; } }
+        while i < m || i <= e {
+            if i == e + 1 && e >= 0 { sb_char(sb, '.'); }
+            if i < m { sb_char(sb, rr_ldb(digits + i)); } else { sb_char(sb, '0'); }
+            i = i + 1;
+        }
+        if debug == 1 && e >= 0 && m <= e + 1 { sb_str(sb, ".0"); }
+    }
+    var out *u8 = sb_finish(sb);
+    return rr_string(out, strlen(out));
+}
+func rr_same_word(at i64, n i64, w *u8) bool {
+    if strlen(w) != n { return false; }
+    var i i64 = 0;
+    while i < n { if (rr_ldb(at + i) | 32) != rr_ldb(w + i) { return false; } i = i + 1; }
+    return true;
+}
+func rr_parse_float(s i64, k i64, out i64) i64 {
+    var at i64 = rr_ld(s); var n i64 = rr_ld(s + 8);
+    var text i64 = rr_bytes_new(n + 1);
+    memcpy(text, at, n); rr_stb(text + n, 0);
+    var i i64 = 0; var digits i64 = 0;
+    if n > 0 && (rr_ldb(text) == '+' || rr_ldb(text) == '-') { i = 1; }
+    if rr_same_word(text + i, n - i, "inf") || rr_same_word(text + i, n - i, "infinity") || rr_same_word(text + i, n - i, "nan") { rr_st(out, rr_float(k, text)); return 1; }
+    while rr_ldb(text + i) >= '0' && rr_ldb(text + i) <= '9' { i = i + 1; digits = digits + 1; }
+    if rr_ldb(text + i) == '.' { i = i + 1; while rr_ldb(text + i) >= '0' && rr_ldb(text + i) <= '9' { i = i + 1; digits = digits + 1; } }
+    if digits == 0 { return 0; }
+    if (rr_ldb(text + i) | 32) == 'e' {
+        i = i + 1; digits = 0;
+        if rr_ldb(text + i) == '+' || rr_ldb(text + i) == '-' { i = i + 1; }
+        while rr_ldb(text + i) >= '0' && rr_ldb(text + i) <= '9' { i = i + 1; digits = digits + 1; }
+        if digits == 0 { return 0; }
+    }
+    if i != n { return 0; }
+    rr_st(out, rr_float(k, text));
+    return 1;
+}
