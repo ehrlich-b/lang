@@ -72,14 +72,6 @@ func rt_std_type(name *u8, a *RT) *RT {
     if d == nil { rt_error(rt_quoted("the prelude lacks", name)); }
     return rt_adt(d, args);
 }
-func rt_mentions_dyn(t *RT, depth i64) bool {
-    t = rt_shallow(t);
-    if t.k == K_DYN || depth > 6 { return true; }
-    if t.args == nil { return false; }
-    var i i64 = 0;
-    while i < vec_len(t.args) { if rt_mentions_dyn(vec_get(t.args, i), depth + 1) { return true; } i = i + 1; }
-    return false;
-}
 
 // ---------------------------------------------------------------- variables
 func ck_bind(name *u8, ty *RT, mutable i64) *RV {
@@ -434,7 +426,7 @@ func ck_in_trait(tr *RN, self *RT, targs *u8, seg *RN, at *RN) *RCallee {
 func ck_expect(ret *RT, exp *RT) void {
     if exp == nil { return; }
     var e *RT = rt_shallow(exp);
-    if e.k == K_VAR || e.k == K_NEVER || rt_mentions_dyn(e, 0) { return; }
+    if e.k == K_VAR || e.k == K_NEVER { return; }
     var r *RT = rt_shallow(ret);
     if r.k == K_OPAQUE { return; }
     if r.k == K_REF && e.k == K_REF {
@@ -442,7 +434,15 @@ func ck_expect(ret *RT, exp *RT) void {
         var a *RT = rt_shallow(rt_arg(r, 0)); var b *RT = rt_shallow(rt_arg(e, 0));
         if a.k == K_VAR || b.k == K_STR || b.k == K_SLICE { return; }
     }
-    rt_try_unify(ret, exp);
+    var mark i64 = vec_len(rt_trail);
+    if !rt_unify(ret, exp) { rt_undo(mark); return; }
+    // Box::new(x) wanted as Box<dyn T> keeps x's own type until it is coerced.
+    var i i64 = mark;
+    while i < vec_len(rt_trail) {
+        var v *RT = vec_get(rt_trail, i);
+        if rt_unsized(v) { rt_undo(mark); return; }
+        i = i + 1;
+    }
 }
 func ck_is_closure(n *RN) bool { return n.k == N_CLOSURE; }
 func ck_args(args *u8, params *u8, skip i64, at *RN) void {
@@ -542,19 +542,69 @@ func ck_probe_inherent(u *RT, name *u8, flag i64, at *RN, targs *u8) *RCallee {
     }
     return nil;
 }
+func ck_bounded(l *u8, u *RT, tr *RN) bool {
+    // Whether a generic parameter that stands for u names tr in its bounds.
+    var i i64 = 0;
+    while l != nil && i < vec_len(l) {
+        var g *RN = vec_get(l, i);
+        var t *RT = nil;
+        if g.name != nil { t = rt_env_find(cx.env, g.name); }
+        i = i + 1;
+        if t == nil || g.l == nil || !streq(rt_show(t), rt_show(u)) { continue; }
+        var j i64 = 0;
+        while j < vec_len(g.l) { if rt_extends(rt_trait(vec_get(g.l, j), cx.env), tr) { return true; } j = j + 1; }
+    }
+    return false;
+}
+func ck_in_scope(tr *RN) bool {
+    // Traits a module names itself or imports, and those every module sees.
+    var m *RMod = cx.env.mod;
+    if tr.src == 1 {
+        var n *u8 = tr.name;
+        if streq(n, "Iterator") || streq(n, "IntoIterator") || streq(n, "Clone") || streq(n, "PartialEq") || streq(n, "PartialOrd") || streq(n, "Ord") ||
+           streq(n, "ToString") || streq(n, "ToOwned") || streq(n, "Into") || streq(n, "From") || streq(n, "TryInto") || streq(n, "AsRef") ||
+           streq(n, "DoubleEndedIterator") || streq(n, "ExactSizeIterator") || streq(n, "Extend") || streq(n, "Default") { return true; }
+    }
+    while m != nil {
+        if rt_in(m, tr.name, false) == tr { return true; }
+        if m.anon == 0 { break; }
+        m = m.parent;
+    }
+    return false;
+}
 func ck_probe_trait(u *RT, name *u8, flag i64, at *RN, targs *u8) *RCallee {
     if !map_has(rt_traits_by, name) { return nil; }
     var v *u8 = map_get(rt_traits_by, name);
-    var i i64 = vec_len(v) - 2;
-    while i >= 0 {
+    var held *u8 = vec_new(4);
+    var i i64 = 0;
+    while i < vec_len(v) {
         var tr *RN = vec_get(v, i); var f *RN = vec_get(v, i + 1);
-        i = i - 2;
+        i = i + 2;
         if f.k != N_FN || f.flag != flag { continue; }
-        var args *u8 = rt_fresh_args(tr);
-        if rt_holds(u, tr, args) == 0 { continue; }
-        return ck_trait_callee(tr, f, u, args, targs, at);
+        if rt_holds(u, tr, rt_fresh_args(tr)) != 0 { vec_push(held, tr); vec_push(held, f); }
     }
-    return nil;
+    if vec_len(held) == 0 { return nil; }
+    var pass i64 = 0;
+    while vec_len(held) > 2 && pass < 2 {
+        var kept *u8 = vec_new(4);
+        i = 0;
+        while i < vec_len(held) {
+            var tr *RN = vec_get(held, i);
+            var yes bool = false;
+            if pass == 1 { yes = ck_in_scope(tr); }
+            else {
+                if cx.env.owner != nil { yes = ck_bounded(cx.env.owner.l2, u, tr); }
+                if !yes && cx.env.impl != nil { yes = ck_bounded(cx.env.impl.l2, u, tr); }
+            }
+            if yes { vec_push(kept, tr); vec_push(kept, vec_get(held, i + 1)); }
+            i = i + 2;
+        }
+        if vec_len(kept) > 0 { held = kept; }
+        pass = pass + 1;
+    }
+    if vec_len(held) > 2 { rt_refuse_at(at, str_concat(rt_quoted("method", name), " that more than one trait provides")); }
+    var tr *RN = vec_get(held, 0);
+    return ck_trait_callee(tr, vec_get(held, 1), u, rt_fresh_args(tr), targs, at);
 }
 func ck_method(c *RCallee, steps *u8, by i64) *RMethod {
     if c == nil { return nil; }
@@ -625,7 +675,8 @@ func ck_mcall(n *RN, exp *RT) *RT {
 // ---------------------------------------------------------------- patterns
 func ck_pat_shape(p *RN, ty *RT) *RT {
     // Resolve a path in a pattern to a constructor and tie it to the type.
-    var c *RCallee = ck_path_callee(p.a);
+    var c *RCallee = nil;
+    if p.k == P_ST { c = ck_shape(p.a); } else { c = ck_path_callee(p.a); }
     p.v = c;
     if c.kind == 4 {
         if !rt_unify(ty, c.sig) { rt_mismatch(p, ty, c.sig); }
@@ -1087,18 +1138,18 @@ func ck_closure(n *RN, exp *RT) *RT {
     n.info = c;
     return t;
 }
+func ck_shape(p *RN) *RCallee {
+    // The constructor a path before `{` names. A braced struct is only in the type namespace.
+    var seg *RN = vec_get(p.l, vec_len(p.l) - 1);
+    if vec_len(p.l) == 1 && streq(seg.name, "Self") { return ck_ctor(cx.env.self, cx.env.self.def); }
+    var def *RN = rt_resolve(cx.env.mod, p.l, 0, vec_len(p.l), false, p, false);
+    if def != nil && def.k == N_STRUCT { return ck_ctor(rt_adt(def, rt_generic_args(def, seg, cx.env)), def); }
+    if def != nil && def.k == N_VARIANT { return ck_ctor(rt_adt(def.b, rt_generic_args(def.b, seg, cx.env)), def); }
+    if def != nil && def.k == N_TYPE { var t *RT = rt_shallow(ck_prefix_type(p, vec_len(p.l))); return ck_ctor(t, t.def); }
+    return ck_path_callee(p);
+}
 func ck_new(n *RN, exp *RT) *RT {
-    var c *RCallee = nil;
-    var seg *RN = vec_get(n.a.l, vec_len(n.a.l) - 1);
-    // A braced struct is only in the type namespace.
-    if vec_len(n.a.l) == 1 && streq(seg.name, "Self") { c = ck_ctor(cx.env.self, cx.env.self.def); }
-    else {
-        var def *RN = rt_resolve(cx.env.mod, n.a.l, 0, vec_len(n.a.l), false, n.a, false);
-        if def != nil && def.k == N_STRUCT { c = ck_ctor(rt_adt(def, rt_generic_args(def, seg, cx.env)), def); }
-        else if def != nil && def.k == N_VARIANT { c = ck_ctor(rt_adt(def.b, rt_generic_args(def.b, seg, cx.env)), def); }
-        else if def != nil && def.k == N_TYPE { var t *RT = rt_shallow(ck_prefix_type(n.a, vec_len(n.a.l))); c = ck_ctor(t, t.def); }
-        else { c = ck_path_callee(n.a); }
-    }
+    var c *RCallee = ck_shape(n.a);
     if c.kind != 3 { rt_error_at(n, "not a struct"); }
     n.v = c;
     ck_expect(c.adt, exp);
@@ -1176,7 +1227,11 @@ func ck1(n *RN, exp *RT) *RT {
                 return v.ty;
             }
         }
-        if n.flag == 5 { n.flag = 0; }
+        if n.flag >= 5 { n.flag = 0; }
+        if n.a == nil && vec_len(n.l) == 1 {
+            var g *RT = rt_env_find(cx.env, seg.name);
+            if g != nil { g = rt_shallow(g); if g.k == K_LEN { n.flag = 6; n.n = g.n; return ty_usize; } }
+        }
         var c *RCallee = ck_path_callee(n);
         n.info = c;
         if c.kind == 4 { return c.sig; }

@@ -940,10 +940,16 @@ func rt_signature(c *RT, params *RT, ret *RT, at *RN) void {
     if out.k == K_NEVER { return; }
     if !rt_unify(ret, out) { rt_mismatch(at, ret, out); }
 }
+// A literal takes the one type that has the impl, as in `v.get(0)`.
+func rt_class_choice(o *ROb, t *RT) bool {
+    if o.trait.src == 1 && streq(o.trait.name, "Copy") { return false; }
+    return rt_select(o.trait, t, o.args, o.at) != nil;
+}
 func rt_solve1(o *ROb, final bool) bool {
     var t *RT = rt_shallow(o.ty);
     if o.k == 2 {
-        if t.k == K_VAR || t.k == K_OPAQUE { return false; }
+        if (t.k == K_VAR && t.n == 0) || t.k == K_OPAQUE { return false; }
+        if t.k == K_VAR && !final && !rt_class_choice(o, t) { return false; }
         var r *RT = rt_assoc_now(t, o.trait, o.args, o.name, o.at);
         if r == nil { return false; }
         if !rt_unify(o.out, r) { rt_mismatch(o.at, o.out, r); }
@@ -958,7 +964,7 @@ func rt_solve1(o *ROb, final bool) bool {
         rt_signature(c, rt_type(o.seg.a, o.env), rt_type(o.seg.b, o.env), o.at);
         return true;
     }
-    if t.k == K_VAR && (t.n == 0 || !final) { return false; }
+    if t.k == K_VAR && (t.n == 0 || (!final && !rt_class_choice(o, t))) { return false; }
     if o.seg != nil && o.seg.l2 != nil {
         var i i64 = 0;
         while i < vec_len(o.seg.l2) {

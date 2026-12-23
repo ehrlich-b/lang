@@ -311,14 +311,14 @@ impl<T> Box<T> {
     pub fn into_inner(boxed: Box<T>) -> T { *boxed }
 }
 impl<T: Clone> Clone for Box<T> { fn clone(&self) -> Box<T> { Box::new((**self).clone()) } }
-impl<T: ?Sized + Debug> Debug for Box<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { (**self).fmt(f) } }
-impl<T: ?Sized + Display> Display for Box<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { (**self).fmt(f) } }
+impl<T: ?Sized + Debug> Debug for Box<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&**self, f) } }
+impl<T: ?Sized + Display> Display for Box<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(&**self, f) } }
 impl<I: ?Sized + Iterator> Iterator for Box<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { (**self).next() } }
 impl<T> From<T> for Box<T> { fn from(value: T) -> Box<T> { Box::new(value) } }
 pub trait Error: Debug + Display { fn source(&self) -> Option<&dyn Error> { None } }
 #[derive(Clone)]
 struct TextError { text: String }
-impl Debug for TextError { fn fmt(&self, f: &mut Formatter) -> fmt::Result { self.text.fmt(f) } }
+impl Debug for TextError { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&self.text, f) } }
 impl Display for TextError { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.pad(&self.text) } }
 impl Error for TextError {}
 impl<E: Error> From<E> for Box<dyn Error> { fn from(value: E) -> Box<dyn Error> { Box::new(value) } }
@@ -328,8 +328,8 @@ impl From<String> for Box<dyn Error> { fn from(value: String) -> Box<dyn Error> 
 pub struct Rc<T> { cell: i64 }
 impl<T> Rc<T> { pub fn new(value: T) -> Rc<T> { __cell(value) } pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool { __ld::<i64>(a) == __ld::<i64>(b) } }
 impl<T> Clone for Rc<T> { fn clone(&self) -> Rc<T> { __ld(self) } }
-impl<T: Debug> Debug for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { (**self).fmt(f) } }
-impl<T: Display> Display for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { (**self).fmt(f) } }
+impl<T: Debug> Debug for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&**self, f) } }
+impl<T: Display> Display for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(&**self, f) } }
 impl<T: PartialEq> PartialEq for Rc<T> { fn eq(&self, other: &Rc<T>) -> bool { **self == **other } }
 pub struct Cell<T> { value: T }
 impl<T> Cell<T> {
@@ -614,13 +614,13 @@ impl DebugParts {
         self.count += 1;
     }
     fn __value<T: ?Sized + Debug>(&mut self, value: &T) {
-        if self.f.alternate() { let mut inner = self.f.__nest(); value.fmt(&mut inner); let s = inner.buf; self.f.__indented(&s); self.f.buf.push_str(",\n"); }
-        else { value.fmt(self.f); }
+        if self.f.alternate() { let mut inner = self.f.__nest(); Debug::fmt(value, &mut inner); let s = inner.buf; self.f.__indented(&s); self.f.buf.push_str(",\n"); }
+        else { Debug::fmt(value, self.f); }
     }
     pub fn entry<T: ?Sized + Debug>(mut self, value: &T) -> DebugParts { self.__begin(); self.__value(value); self }
     pub fn entries<T: Debug, I: IntoIterator<Item = T>>(mut self, items: I) -> DebugParts { for item in items { self.__begin(); self.__value(&item); } self }
     pub fn __pairs<K: Debug, V: Debug>(mut self, items: &Vec<(K, V)>) -> DebugParts {
-        for (k, v) in items { self.__begin(); if self.f.alternate() { let mut inner = self.f.__nest(); k.fmt(&mut inner); let s = inner.buf; self.f.__indented(&s); } else { k.fmt(self.f); } self.f.buf.push_str(": "); self.__value(v); }
+        for (k, v) in items { self.__begin(); if self.f.alternate() { let mut inner = self.f.__nest(); Debug::fmt(k, &mut inner); let s = inner.buf; self.f.__indented(&s); } else { Debug::fmt(k, self.f); } self.f.buf.push_str(": "); self.__value(v); }
         self
     }
     pub fn finish(self) -> fmt::Result {
@@ -671,7 +671,7 @@ impl Debug for __Float { fn fmt(&self, f: &mut Formatter) -> fmt::Result { let s
 impl<T: Debug> Debug for [T] { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.debug_list().entries(self.iter()).finish() } }
 impl<T: Debug, const N: usize> Debug for [T; N] { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.debug_list().entries(self.iter()).finish() } }
 impl<T: Debug> Debug for Vec<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.debug_list().entries(self.iter()).finish() } }
-impl<T: ?Sized + Display> ToString for T { fn to_string(&self) -> String { let mut f = Formatter::__new(); let r = self.fmt(&mut f); f.__ok(r); f.buf } }
+impl<T: ?Sized + Display> ToString for T { fn to_string(&self) -> String { let mut f = Formatter::__new(); let r = Display::fmt(self, &mut f); f.__ok(r); f.buf } }
 pub fn format(a: Arguments) -> String { a.text }
 
 pub struct String { ptr: i64, len: usize, cap: usize }
@@ -1145,8 +1145,8 @@ impl Step for char { fn __after(&self) -> char { let c = *self as i64; if c == 0
 #[derive(Clone, Copy, PartialEq)] pub struct RangeTo<T> { pub end: T }
 #[derive(Clone, Copy, PartialEq)] pub struct RangeToInclusive<T> { pub end: T }
 #[derive(Clone, Copy, PartialEq)] pub struct RangeFull;
-impl<T: Debug> Debug for Range<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { self.start.fmt(f); f.write_str(".."); self.end.fmt(f) } }
-impl<T: Debug> Debug for RangeInclusive<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { self.start.fmt(f); f.write_str("..="); self.end.fmt(f) } }
+impl<T: Debug> Debug for Range<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&self.start, f); f.write_str(".."); Debug::fmt(&self.end, f) } }
+impl<T: Debug> Debug for RangeInclusive<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&self.start, f); f.write_str("..="); Debug::fmt(&self.end, f) } }
 impl<T: PartialOrd> Range<T> { pub fn contains(&self, x: &T) -> bool { *x >= self.start && *x < self.end } pub fn is_empty(&self) -> bool { !(self.start < self.end) } }
 impl<T: PartialOrd> RangeInclusive<T> { pub fn contains(&self, x: &T) -> bool { *x >= self.start && *x <= self.end } pub fn is_empty(&self) -> bool { self.done || !(self.start <= self.end) } }
 impl<T> RangeInclusive<T> { pub fn start(&self) -> &T { &self.start } pub fn end(&self) -> &T { &self.end } pub fn new(start: T, end: T) -> RangeInclusive<T> { RangeInclusive { start, end, done: false } } }
@@ -1186,7 +1186,7 @@ impl<T> VecDeque<T> {
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { self.__view().contains(x) } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { items: self.__view().to_vec(), head: 0 } } }
-impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { self.__view().fmt(f) } }
+impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(self.__view(), f) } }
 impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { self.get(i).expect("Out of bounds access") } }
 impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> { VecDeque { items: iter.into_iter().collect(), head: 0 } } }
 impl<T> Extend<T> for VecDeque<T> { fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { for x in iter { self.items.push(x); } } }

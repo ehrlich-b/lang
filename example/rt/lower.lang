@@ -447,6 +447,7 @@ func lo_is_place(n *RN) bool {
     if n.k == N_DONE { return lo_is_place(n.a); }
     if n.k == N_PATH {
         if n.flag == 5 { return true; }
+        if n.flag == 6 { return false; }
         var c *RCallee = n.info;
         return c.kind == 4 && c.fun.flag == 1;
     }
@@ -931,6 +932,7 @@ func lo1(n *RN) *u8 {
     if k == N_FLOAT { return lo_float(t.n, n.name); }
     if k == N_STR { return lo_tmp(ast_call2("rr_str", ast_string(n.name), ast_int(n.n))); }
     if k == N_BSTR { return lo_tmp(ast_call2("rr_bytes", ast_string(n.name), ast_int(n.n))); }
+    if k == N_PATH && n.flag == 6 { return lo_n(n.n); }
     if k == N_PATH && n.flag != 5 {
         var c *RCallee = n.info;
         if c.kind == 4 { if c.fun.flag == 1 { return lo_read(t, lo_const(c)); } return lo_const(c); }
