@@ -117,7 +117,7 @@ To build a local archive, run this command in a clean, committed Linux x86-64
 checkout.
 
 ```sh
-nice -n 10 python3 scripts/package_sdk.py --output ../release
+nice -n 10 python3 scripts/package_sdk.py --output ../sdk-build
 ```
 
 Packaging requires Python 3.11+, Git, GNU make, Clang and the system C development
@@ -129,13 +129,17 @@ checkout, bootstrap seed, reader cache or dependency downloads. The packaged
 `src/` files are compiler-builder resources; creating a reader does not rebuild
 the Lang compiler.
 
+The packager prints the paths to the SDK archive and its SHA-256 receipt.
+To share the SDK, copy those two files into a separate release directory.
+Leave the build log and the `sdk-build-*/` source checkout in `../sdk-build`.
+Packaging does not upload, tag or publish anything.
+
 The default version is `0.1.0+<12-digit commit>`. Use `--version` to assign a
-release version. The adjacent `.receipt.json` identifies the full commit, tool versions,
-file sizes and SHA-256 hashes, archive bytes and SHA-256. `sdk.json` inside the
-archive describes its inputs. Two runs with the same commit and toolchain produce
-byte-identical archives; output directories must be fresh. Build logs and source
-build directories remain beside the output for inspection. Packaging does not
-upload, tag or publish anything.
+release version. The `.receipt.json` records the full commit, tool versions,
+file sizes and SHA-256 hashes, including the archive size and hash. Inside the
+archive, `sdk.json` describes the inputs. Two runs with the same commit and
+toolchain produce byte-identical archives. Use a fresh output directory for
+each run.
 
 ## Archive-only verification
 
