@@ -41,31 +41,44 @@ func main() void {
 
 Functions, structs, pointers, algebraic effects. See [LANG.md](./LANG.md).
 
-## First run: local SDK archive
+## Build your first reader with the Linux SDK
 
-Start with the versioned archive produced by
-`python3 scripts/package_sdk.py --output ../release`. There is no public download
-yet; use the local `../release/lang-<version>-x86_64-linux.tar.xz` path.
-You need Linux x86-64 with compatible glibc, `/bin/sh`, XZ-capable tar, Clang and
-the system C development toolchain, including `ld` on PATH (Debian/Ubuntu:
-`clang build-essential binutils xz-utils`).
-See [SDK prerequisites and receipts](docs/SDK.md) for versions and host requirements.
+The [public reader guide](https://lang.ehrlich.dev/readers.html) walks you
+through building a native compiler for a language that accepts `answer 42`.
+You need Linux x86-64 with glibc 2.41 or newer, `/bin/sh`, `curl`, `sha256sum`,
+XZ-capable `tar`, Clang 19 on PATH as `clang`, and the system C toolchain
+including `ld`. Start in an empty directory.
 
-```bash
-tar -xJf ../release/lang-<version>-x86_64-linux.tar.xz
-export SDK="$PWD/lang-<version>-x86_64-linux"
-export PATH="$SDK/bin:$PATH"
-mkdir my-language
-cd my-language
-lang new reader tiny
-lang compiler tiny tiny.lang -o tinyc
-./tinyc answer.tiny -o answer.ll
-clang -O2 answer.ll -o answer
-./answer
-echo $?  # 42
+```sh
+set -eu
+curl --fail --location --output lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz \
+  'https://lang.ehrlich.dev/releases/lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz'
+printf '%s  %s\n' 'd6bf842b212f6f72a14d97ff19d370c8640f4449d4abfc16bbcf7855fbf7280d' \
+  'lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz' | sha256sum --check -
+tar -xJf lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz
+export SDK="$PWD/lang-0.1.0+10f1a4dd46ae-x86_64-linux"
+mkdir 'my first reader'
+cd 'my first reader'
 ```
 
-### Second path: build from source
+Save [the complete reader](docs/SDK.md#write-the-reader) as `tiny.lang` in
+`my first reader`. Then build and run it in the same shell.
+
+```sh
+printf 'answer 42\n' > answer.tiny
+"$SDK/bin/lang" compiler tiny tiny.lang -o tinyc
+./tinyc answer.tiny -o answer.ll
+clang -O2 answer.ll -o answer
+status=0
+./answer || status=$?
+printf 'answer returned %s\n' "$status"
+test "$status" -eq 42
+```
+
+The last line should read `answer returned 42`. The [SDK guide](docs/SDK.md)
+also shows how to try a syntax error and package the SDK from source.
+
+## Build from source
 
 For compiler development, install Git, make, Python 3 and Clang, then:
 

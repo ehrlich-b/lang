@@ -1,7 +1,120 @@
-# Local native SDK
+# Linux x86-64 SDK
 
-There is no public download yet. A maintainer creates a local archive from a
-clean, committed Linux x86-64 checkout:
+The [public reader guide](https://lang.ehrlich.dev/readers.html) includes a
+prebuilt SDK. With it you can turn a reader into a native compiler without Git,
+make, Python or a Lang checkout.
+
+## Download and verify the SDK
+
+Use Linux x86-64 with glibc 2.41 or newer, `/bin/sh`, `curl`, `sha256sum`,
+XZ-capable `tar`, Clang and the system C development toolchain (headers, libc,
+startup objects and `ld`). This build uses Clang 19.1.7. On Debian or Ubuntu,
+install `clang-19 build-essential binutils xz-utils curl` and put Clang 19 on
+PATH as `clang`. Leave `LANG_ROOT` unset so the SDK uses its own resources.
+
+Start in an empty directory. Check the SHA-256 before extracting the archive
+and keep the extracted directory intact.
+
+```sh
+set -eu
+curl --fail --location --output lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz \
+  'https://lang.ehrlich.dev/releases/lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz'
+printf '%s  %s\n' 'd6bf842b212f6f72a14d97ff19d370c8640f4449d4abfc16bbcf7855fbf7280d' \
+  'lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz' | sha256sum --check -
+tar -xJf lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz
+export SDK="$PWD/lang-0.1.0+10f1a4dd46ae-x86_64-linux"
+mkdir 'my first reader'
+cd 'my first reader'
+```
+
+## Write the reader
+
+Save this as `tiny.lang` in `my first reader`. The reader accepts the word
+`answer` followed by a number and rejects extra tokens.
+
+```lang
+include "std/tok.lang"
+include "std/ast.lang"
+
+reader tiny(text *u8) *u8 {
+    var tokens *Tokenizer = tok_new(text);
+    if tok_kind(tokens) != TOK_IDENT || !streq(tok_text(tokens), "answer") {
+        tok_note_expected(tokens, "answer");
+        tok_print_error(tokens, "tiny");
+        return nil;
+    }
+    tok_next(tokens);
+    if tok_kind(tokens) != TOK_NUMBER {
+        tok_note_expected(tokens, "number");
+        tok_print_error(tokens, "tiny");
+        return nil;
+    }
+
+    var value *u8 = tok_text(tokens);
+    tok_next(tokens);
+    if !tok_expect_end(tokens) {
+        tok_print_error(tokens, "tiny");
+        return nil;
+    }
+
+    return ast_main_i64(ast_number(value));
+}
+```
+
+## Build and run the compiler
+
+In the same shell, compile the reader into `tinyc`. It emits LLVM IR for the
+sample program, which Clang links into an executable.
+
+```sh
+printf 'answer 42\n' > answer.tiny
+"$SDK/bin/lang" compiler tiny tiny.lang -o tinyc
+./tinyc answer.tiny -o answer.ll
+clang -O2 answer.ll -o answer
+status=0
+./answer || status=$?
+printf 'answer returned %s\n' "$status"
+test "$status" -eq 42
+```
+
+Expect `answer returned 42`. The program returns the number as its exit status.
+Clang may also print a target-triple warning.
+
+## Try a syntax error
+
+The next command should fail with `malformed.tiny:1:8: expected number`.
+With `set -e` this ends the script, so run it last.
+
+```sh
+printf 'answer nope\n' > malformed.tiny
+./tinyc malformed.tiny -o malformed.ll
+```
+
+## Further examples
+
+To start a new reader in another empty directory, run
+`"$SDK/bin/lang" new reader tiny`. For the commands below, add the compiler
+to PATH with `export PATH="$SDK/bin:$PATH"`. To select a different Clang
+executable for SDK builds, set `LANG_CLANG` to its absolute path.
+
+The SDK checks for Clang and `ld` before expanding readers. If either is
+missing, it prints installation advice. The `new`, `help`, `version` and
+`doctor` commands need no Clang. Use `ldd "$SDK/libexec/lang"` to inspect
+the compiler's shared library dependencies.
+
+For the larger Tariff DSL, copy `examples/dsl-compare/lang/tariff.lang` and the
+fixtures from the SDK, compile the frontend with `lang tariff.lang -o tariff.ll`,
+then `clang -O2 tariff.ll -o tariff`. That frontend emits shared AST. Lower it with
+`lang --from-ast program.ast --ast-source program.tariff -o program.ll`.
+Link `program.ll` with the supplied `harness.c` using `clang -O2`.
+The comparison runner's `--sdk` arm measures this same pipeline and excludes
+archive building and extraction as tool provisioning, just like parser installs.
+The [comparison](compare-yacc-antlr.md) retains the source-build arm alongside it.
+
+## Package the SDK from source
+
+To build a local archive, run this command in a clean, committed Linux x86-64
+checkout.
 
 ```sh
 nice -n 10 python3 scripts/package_sdk.py --output ../release
@@ -16,59 +129,13 @@ checkout, bootstrap seed, reader cache or dependency downloads. The packaged
 `src/` files are compiler-builder resources; creating a reader does not rebuild
 the Lang compiler.
 
-The default version is `0.1.0+<12-digit commit>`; `--version` may assign a release
-version. The adjacent `.receipt.json` identifies the full commit, tool versions,
+The default version is `0.1.0+<12-digit commit>`. Use `--version` to assign a
+release version. The adjacent `.receipt.json` identifies the full commit, tool versions,
 file sizes and SHA-256 hashes, archive bytes and SHA-256. `sdk.json` inside the
 archive describes its inputs. Two runs with the same commit and toolchain produce
 byte-identical archives; output directories must be fresh. Build logs and source
 build directories remain beside the output for inspection. Packaging does not
 upload, tag or publish anything.
-
-## First language from the archive
-
-Users need Linux x86-64 with glibc, `/bin/sh`, Clang, and the system C development
-toolchain. Unpacking needs an XZ-capable tar. Building and running programs with
-the SDK requires no Python, make, Git, bootstrap seed or Lang checkout. This is a
-native build for the producer's glibc/toolchain baseline. Inspect `ldd libexec/lang`
-on the extracted SDK and use an equal or newer glibc (the recorded build uses
-Debian glibc 2.41). On Debian/Ubuntu, provision `clang build-essential xz-utils`
-with your administrator before starting. Clang 19.1.7 and 23.1.5 are exercised;
-other versions are unverified. Clang must be executable on PATH, or select its
-absolute executable with `LANG_CLANG`. The system linker `ld` must also be
-executable on PATH (Debian/Ubuntu: `binutils`, included by `build-essential`).
-Keep the extracted directory intact;
-`bin/lang` locates resources relative to itself. Work in a separate empty directory.
-
-```sh
-# Substitute the actual version printed by the packaging command.
-tar -xJf /absolute/path/release/lang-<version>-x86_64-linux.tar.xz
-export SDK="$PWD/lang-<version>-x86_64-linux"
-export PATH="$SDK/bin:$PATH"
-mkdir my-language
-cd my-language
-lang new reader tiny
-lang compiler tiny tiny.lang -o tinyc
-./tinyc answer.tiny -o answer.ll
-clang -O2 answer.ll -o answer
-./answer
-echo $?  # 42
-```
-
-The starter accepts `answer NUMBER`; edit `tiny.lang` to evolve it. The minted
-compiler embeds the reader and native backend. It can emit LLVM without Clang;
-linking LLVM into an executable requires Clang and the system C toolchain.
-SDK build commands check for Clang and `ld` before expanding readers, and report
-one plain prerequisite message with installation advice if either is missing. `new`,
-`help`, `version` and `doctor` need no Clang. `LANG_ROOT` is an optional resource
-override; leave it unset for the archive journey.
-
-For the larger Tariff DSL, copy `examples/dsl-compare/lang/tariff.lang` and the
-fixtures from the SDK, compile the frontend with `lang tariff.lang -o tariff.ll`, then `clang -O2 tariff.ll -o tariff`. That frontend emits shared AST;
-`lang --from-ast program.ast --ast-source program.tariff -o program.ll` lowers it.
-Link `program.ll` with the supplied `harness.c` using `clang -O2`.
-The comparison runner's `--sdk` arm measures this same pipeline and excludes
-archive building and extraction as tool provisioning, just like parser installs.
-The [comparison](compare-yacc-antlr.md) retains the source-build arm alongside it.
 
 ## Archive-only verification
 
