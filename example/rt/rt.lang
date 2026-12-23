@@ -14,7 +14,7 @@ func rt_parse(text *u8, src i64) *u8 {
 func rt_mark_traits() void {
     var names *u8 = vec_new(8);
     vec_push(names, "Sized"); vec_push(names, "Send"); vec_push(names, "Sync"); vec_push(names, "Unpin"); vec_push(names, "Eq");
-    vec_push(names, "Hash");
+    vec_push(names, "Hash"); vec_push(names, "Drop");
     var i i64 = 0;
     while i < vec_len(names) { var t *RN = rt_in(rt_std, vec_get(names, i), false); t.n = 1; i = i + 1; }
 }

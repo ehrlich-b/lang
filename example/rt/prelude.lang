@@ -278,9 +278,11 @@ impl<T: Default, E> Result<T, E> { pub fn unwrap_or_default(self) -> T { match s
 
 pub mod panicking {
     pub fn __panic(message: &str) -> ! { __abort(message) }
+    pub fn abort(message: &str) -> ! { __abort(message) }
 }
 pub mod process {
     pub fn exit(code: i32) -> ! { __exit(code) }
+    pub fn abort() -> ! { __abort("abort") }
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct ExitCode { code: u8 }
     impl ExitCode { pub const SUCCESS: ExitCode = ExitCode { code: 0 }; pub const FAILURE: ExitCode = ExitCode { code: 1 }; }

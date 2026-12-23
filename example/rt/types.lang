@@ -229,6 +229,7 @@ func rt_declare(m *RMod, items *u8) void {
         } else if n.k == N_IMPL {
             var j i64 = 0;
             while j < vec_len(n.l) { var v *RN = vec_get(n.l, j); v.mod = m; j = j + 1; }
+            if n.a != nil && n.src == 0 && streq(rt_seg_name(n.a.l, vec_len(n.a.l) - 1, false), "Drop") { rt_refuse_at(n, "destructor, `impl Drop`"); }
             if n.a == nil { vec_push(rt_inherent, n); } else { vec_push(rt_impls, n); }
         }
     }
@@ -375,7 +376,7 @@ func rt_prim(name *u8) *RT {
     return nil;
 }
 func rt_const_usize(n *RN, env *REnv) i64 {
-    if n.k == N_INT { return n.n; }
+    if n.k == N_INT || n.k == N_BOOL || n.k == N_CHAR { return n.n; }
     if n.k == N_CAST { return rt_const_usize(n.a, env); }
     if n.k == N_BLOCK && vec_len(n.l) == 0 && n.a != nil { return rt_const_usize(n.a, env); }
     if n.k == N_BIN {
@@ -852,7 +853,7 @@ func rt_select(tr *RN, t *RT, targs *u8, at *RN) *REnv {
     var impls *u8 = rt_impls_of(tr);
     var i i64 = 0;
     var found *RN = nil;
-    rt_select_count = 0;
+    var count i64 = 0;       // matching may select again inside
     while i < vec_len(impls) {
         var impl *RN = vec_get(impls, i);
         var mark i64 = vec_len(rt_trail);
@@ -863,11 +864,13 @@ func rt_select(tr *RN, t *RT, targs *u8, at *RN) *REnv {
         rt_undo(mark);
         rt_maybe = saved;
         while vec_len(rt_obs) > obs { vec_pop(rt_obs); }
-        if env != nil { found = impl; rt_select_count = rt_select_count + 1; }
+        if env != nil { found = impl; count = count + 1; }
         i = i + 1;
     }
-    if rt_select_count != 1 { return nil; }
-    return rt_match(found, t, targs, true, at);
+    if count != 1 { rt_select_count = count; return nil; }
+    var env *REnv = rt_match(found, t, targs, true, at);
+    rt_select_count = 1;
+    return env;
 }
 
 func rt_assoc_now(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {

@@ -1184,6 +1184,24 @@ func ck_loop(n *RN, ty *RT) *RLoop {
     n.info = l;
     return l;
 }
+func ck_const_param(name *u8) *RT {
+    // The declared type of a const parameter.
+    var round i64 = 0;
+    while round < 3 {
+        var holder *RN = cx.env.owner;
+        if round == 1 { holder = cx.env.impl; }
+        if round == 2 { holder = cx.env.trait; }
+        round = round + 1;
+        if holder == nil { continue; }
+        var i i64 = 0;
+        while holder.l2 != nil && i < vec_len(holder.l2) {
+            var g *RN = vec_get(holder.l2, i);
+            if g.flag == 1 && streq(g.name, name) { return rt_type(g.b, cx.env); }
+            i = i + 1;
+        }
+    }
+    return ty_usize;
+}
 func ck_done(a *RN) *RN { var d *RN = rt_new(N_DONE, a.s, a.e, a.src); d.a = a; return d; }
 
 func ck(n *RN, exp *RT) *RT {
@@ -1230,7 +1248,7 @@ func ck1(n *RN, exp *RT) *RT {
         if n.flag >= 5 { n.flag = 0; }
         if n.a == nil && vec_len(n.l) == 1 {
             var g *RT = rt_env_find(cx.env, seg.name);
-            if g != nil { g = rt_shallow(g); if g.k == K_LEN { n.flag = 6; n.n = g.n; return ty_usize; } }
+            if g != nil { g = rt_shallow(g); if g.k == K_LEN { n.flag = 6; n.n = g.n; return ck_const_param(seg.name); } }
         }
         var c *RCallee = ck_path_callee(n);
         n.info = c;

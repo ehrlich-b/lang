@@ -267,6 +267,7 @@ func rtype() *RN {
 // ---------------------------------------------------------------- patterns
 func rpat_lit() *RN {
     var n *RN = rnode(P_LIT);
+    if ris("true") || ris("false") { n.a = rprimary(); return n; }
     if rk() == T_ID { n.a = rexpr_path(); return n; }
     if ris("-") {
         rstep();
@@ -840,6 +841,65 @@ func rsubst(body *u8, bi i64, be i64, binds *u8, out *u8) void {
         bi = bi + 1;
     }
 }
+// Names that a macro's own text binds get a fresh spelling in each expansion,
+// so they neither see nor hide the caller's names.
+func rhygiene(body *u8) *u8 {
+    var names *u8 = map_new();
+    var found bool = false;
+    var i i64 = 0;
+    while i < vec_len(body) {
+        var loop bool = false;
+        if rtok_is(body, i, "for") {
+            // `impl A for B` is not a loop.
+            var j i64 = i;
+            while j < vec_len(body) && !rtok_is(body, j, "{") && !loop { loop = rtok_is(body, j, "in"); j = j + 1; }
+        }
+        if rtok_is(body, i, "let") || loop {
+            var end *u8 = "=";
+            if loop { end = "in"; }
+            i = i + 1;
+            while i < vec_len(body) && !rtok_is(body, i, end) && !rtok_is(body, i, ":") && !rtok_is(body, i, ";") {
+                var t *RTok = vec_get(body, i);
+                if rtok_is(body, i, "$") { i = i + 2; continue; }
+                if t.k == T_ID && *t.t >= 'a' && *t.t <= 'z' && !streq(t.t, "mut") && !streq(t.t, "ref") {
+                    if !map_has(names, t.t) { map_set(names, t.t, rfresh(str_concat(t.t, "__m"))); found = true; }
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+    if !found { return body; }
+    var out *u8 = vec_new(vec_len(body));
+    i = 0;
+    while i < vec_len(body) {
+        var t *RTok = vec_get(body, i);
+        var after_dot bool = i > 0 && (rtok_is(body, i - 1, ".") || rtok_is(body, i - 1, "$"));
+        if t.k == T_ID && !after_dot && map_has(names, t.t) {
+            var c *RTok = calloc(1, 72);
+            memcpy(c, t, 72);
+            c.t = map_get(names, t.t);
+            t = c;
+        }
+        if t.k == T_STR && rholds_name(t.t, names) { rt_refuse(rt_quoted("format string that names a macro's own variable,", t.t)); }
+        vec_push(out, t);
+        i = i + 1;
+    }
+    return out;
+}
+func rholds_name(s *u8, names *u8) bool {
+    var i i64 = 0;
+    while *(s + i) != 0 {
+        if *(s + i) == '{' {
+            var j i64 = i + 1;
+            while *(s + j) != 0 && *(s + j) != '}' && *(s + j) != ':' { j = j + 1; }
+            if map_has(names, str_dup_n(s + i + 1, j - i - 1)) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
 func rrules_tokens(rules *u8, at *RN) *u8 {
     var input *u8 = vec_new(16);
     while true {
@@ -860,7 +920,8 @@ func rrules_tokens(rules *u8, at *RN) *u8 {
         rmatch_at = 0;
         if rmatch(r.m, 0, vec_len(r.m), input, binds) && rmatch_at == vec_len(input) {
             var out *u8 = vec_new(32);
-            rsubst(r.body, 0, vec_len(r.body), binds, out);
+            var body *u8 = rhygiene(r.body);
+            rsubst(body, 0, vec_len(body), binds, out);
             var eof *RTok = calloc(1, 72);
             eof.t = "end of macro"; eof.src = 1;
             vec_push(out, eof);
@@ -1131,6 +1192,31 @@ func rstmts(n *RN, stop i64) void {
         var start *RTok = rtok();
         var is_macro bool = rk() == T_ID && ris_at(1, "!") && !ris_at(1, "!=");
         var brace bool = is_macro && ris_at(2, "{");
+        if is_macro && map_has(rp_macros, start.t) {
+            // A macro in statement position adds its statements to this block.
+            var from i64 = rp.i;
+            rstep(); rstep(); rskip_group();
+            if ris(";") || ris("}") || rk() == T_EOF || (brace && !ris(".") && !ris("?")) {
+                var after i64 = rp.i;
+                rp.i = from;
+                var at *RN = rnode(N_PATH);
+                rstep(); rstep(); rstep();
+                var toks *u8 = rrules_tokens(map_get(rp_macros, start.t), at);
+                rp.i = after;
+                var saved *RP = rp;
+                rp = calloc(1, 40); rp.toks = toks;
+                rstmts(n, T_EOF);
+                rp = saved;
+                if n.a == nil { rgot(";"); continue; }
+                if !ris(";") && (rk() == T_EOF || (stop == T_P && ris("}"))) { return; }
+                var s *RN = rt_new(N_EXPRS, n.a.s, n.a.e, n.a.src);
+                s.a = n.a; n.a = nil;
+                if rgot(";") { s.flag = 1; }
+                vec_push(n.l, s);
+                continue;
+            }
+            rp.i = from;
+        }
         var e *RN = nil;
         if start.k == T_ID && (ris("if") || ris("match") || ris("while") || ris("loop") || ris("for") || ris("unsafe")) || ris("{") || (start.k == T_LIFE && ris_at(1, ":")) {
             e = rprimary();
@@ -1399,6 +1485,7 @@ func rattrs() *u8 {
 }
 // Contracts and ghost text are read by AnTT, which lang does not run.
 func rclauses() void {
+    if ris("ghost") && !ris_at(1, "{") { rno("ghost parameter"); }
     while rk() == T_ID && (ris("requires") || ris("ensures") || ris("always") || ris("total_if") || ris("panics_only_if") || ris("spec") || ris("cancels") || ris("uses")) {
         rstep();
         while !ris("{") { if rk() == T_EOF { rno("contract clause"); } rstep(); }
@@ -1487,6 +1574,7 @@ func rfn() *RN {
             if ris(":") { rno("typed self parameter"); }
             n.flag = self;
         } else {
+            if ris("&") && (ris_at(1, "pin") || ris_at(2, "pin")) { rno("pinned self parameter"); }
             p.a = rpat1();
             rwant(":");
             p.b = rtype();
@@ -1648,7 +1736,9 @@ func ritem(out *u8, derives *u8) void {
         if ris("static") { n.flag = 1; }
         rstep();
         if ris("mut") { rno("static mut"); }
-        n.name = rname(); rwant(":"); n.b = rtype(); rwant("="); n.a = rexpr(); rwant(";");
+        n.name = rname(); rwant(":"); n.b = rtype();
+        if ris(";") { rno("static without a value"); }
+        rwant("="); n.a = rexpr(); rwant(";");
         vec_push(out, rend(n));
         return;
     }

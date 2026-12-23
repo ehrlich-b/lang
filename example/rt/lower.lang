@@ -217,10 +217,31 @@ func lo_callee(c *RCallee, args *u8, at *RN) *u8 {
     return lo_trait_call(c.trait, c.targs, c.fun, c.self, c.env, args, at);
 }
 func rt_inst_name(fun *RN, env *REnv) *u8 { var i *RInst = rt_instance(fun, env); return i.name; }
+func rt_names_self(n *RN) bool {
+    // Whether a written type is or holds Self. `Self::Item` is not Self.
+    if n == nil { return false; }
+    if n.k == NT_PATH && vec_len(n.l) == 1 && streq(rt_seg_name(n.l, 0, false), "Self") { return true; }
+    if n.k == NT_PATH {
+        var seg *RN = vec_get(n.l, vec_len(n.l) - 1);
+        var i i64 = 0;
+        while seg.l != nil && i < vec_len(seg.l) { if rt_names_self(vec_get(seg.l, i)) { return true; } i = i + 1; }
+        return false;
+    }
+    if n.k == NT_REF || n.k == NT_SLICE || n.k == NT_ARRAY { return rt_names_self(n.a); }
+    if n.k == NT_TUPLE { var i i64 = 0; while i < vec_len(n.l) { if rt_names_self(vec_get(n.l, i)) { return true; } i = i + 1; } }
+    return false;
+}
+func rt_dyn_callable(fun *RN) void {
+    var bad bool = fun.flag == 1 || rt_names_self(fun.b);
+    var i i64 = 1;
+    while i < vec_len(fun.l) { var p *RN = vec_get(fun.l, i); if rt_names_self(p.b) { bad = true; } i = i + 1; }
+    if bad { rt_refuse(rt_quoted("dyn call that moves a value of the hidden type,", fun.name)); }
+}
 func lo_trait_call(tr *RN, targs *u8, fun *RN, self *RT, env *REnv, args *u8, at *RN) *u8 {
     var t *RT = rt_shallow(self);
     if at != nil { rt_note(at.s, at.e, at.src); }
     if t.k == K_DYN && rt_extends(t.def, tr) {
+        rt_dyn_callable(fun);
         var fns *u8 = vec_new(8);
         rt_table_fns(t.def, fns);
         var i i64 = 0;
