@@ -320,6 +320,8 @@ func rt_resolve(m *RMod, segs *u8, i i64, end i64, values bool, at *RN, use bool
     i = i + 1;
     while i < end {
         name = rt_seg_name(segs, i, use);
+        // iter has a `from_fn` too, and std is flat here.
+        if cur == rt_std_node && streq(name, "from_fn") && streq(rt_seg_name(segs, i - 1, use), "array") { name = "__array_from_fn"; }
         if streq(name, "super") { var up *RMod = cur.info; cur = rt_mod_node(up.parent); i = i + 1; continue; }
         var next *RN = rt_member(cur, name, values && i + 1 == end);
         if next == nil {
@@ -944,6 +946,12 @@ func rt_project(base *RT, tr *RN, targs *u8, name *u8, at *RN) *RT {
 
 // ---------------------------------------------------------------- pending facts
 func rt_mismatch(at *RN, want *RT, got *RT) void {
+    var a *RT = rt_shallow(want); var b *RT = rt_shallow(got);
+    if a.k == K_FNDEF && b.k == K_FNDEF { rt_refuse_at(at, "two functions that become one pointer type"); }
+    while (a.k == K_REF && b.k == K_REF) || (a.k == K_ADT && b.k == K_ADT && a.def == b.def && vec_len(a.args) == 1) {
+        a = rt_shallow(rt_arg(a, 0)); b = rt_shallow(rt_arg(b, 0));
+    }
+    if a.k == K_DYN && b.k == K_DYN && a.def != b.def { rt_refuse_at(at, "`dyn` of one trait made from `dyn` of another"); }
     rt_error_at(at, str_concat(rt_quoted("type mismatch: expected", rt_show(want)), rt_quoted(" but found", rt_show(got))));
 }
 // The parameter tuple and result of something callable, as fresh types that match it.

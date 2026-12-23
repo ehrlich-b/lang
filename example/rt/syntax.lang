@@ -67,6 +67,17 @@ func rclose() void {
     }
     rwant(">");
 }
+// Likewise `<` may be the first half of `<<`, as in `Rc<<T as Unit>::Raw>`.
+func ropen() bool {
+    var t *RTok = rtok();
+    if t.k == T_P && streq(t.t, "<<") && t.x == nil {
+        var u *RTok = calloc(1, 72);
+        u.k = T_P; u.s = t.s + 1; u.e = t.e; u.src = t.src; u.t = "<";
+        vec_set(rp.toks, rp.i, u);
+        return true;
+    }
+    return rgot("<");
+}
 func ris_close() bool { var t *RTok = rtok(); return t.k == T_P && *t.t == '>'; }
 func rname() *u8 {
     var t *RTok = rtok();
@@ -145,7 +156,8 @@ func rgeneric_args(seg *RN) void {
             a.b = rtype();
             if seg.l2 == nil { seg.l2 = vec_new(2); }
             vec_push(seg.l2, a);
-        } else if rk() == T_INT || ris("{") {
+        } else if rk() == T_ID && ris_at(1, ":") { rno("bound on an associated type"); }
+        else if rk() == T_INT || ris("{") {
             var a *RN = rnode(NT_INFER);
             a.a = rprimary();
             a.k = N_REP;       // a constant argument
@@ -158,7 +170,7 @@ func rgeneric_args(seg *RN) void {
 func rpath_type() *RN {
     var n *RN = rnode(NT_PATH);
     n.l = vec_new(4);
-    if rgot("<") {
+    if ropen() {
         n.a = rtype();
         if rgot("as") { n.b = rpath_type(); }
         rclose();
@@ -167,8 +179,8 @@ func rpath_type() *RN {
     while true {
         var seg *RN = rseg(rname());
         vec_push(n.l, seg);
-        if ris("::") && ris_at(1, "<") { rstep(); }
-        if rgot("<") { rgeneric_args(seg); }
+        if ris("::") && (ris_at(1, "<") || ris_at(1, "<<")) { rstep(); }
+        if ropen() { rgeneric_args(seg); }
         else if ris("(") && (streq(seg.name, "Fn") || streq(seg.name, "FnMut") || streq(seg.name, "FnOnce")) {
             rstep();
             seg.flag = 1;
@@ -279,6 +291,17 @@ func rpat_lit() *RN {
         return n;
     }
     n.a = rprimary();
+    if n.a.k == N_BSTR {
+        // Bytes match an array or a slice alike, so take them one by one.
+        var text *u8 = n.a.name; var i i64 = 0;
+        n.k = P_SLICE; n.l = vec_new(8);
+        while i < n.a.n {
+            var one *RN = rt_new(P_LIT, n.s, n.e, n.src);
+            one.a = rt_new(N_BYTE, n.s, n.e, n.src); one.a.n = *(text + i);
+            vec_push(n.l, one);
+            i = i + 1;
+        }
+    }
     return n;
 }
 func ror_binds(p *RN, inside bool) bool {
@@ -319,6 +342,10 @@ func rpat1() *RN {
     if rk() == T_SPLICE { return rsplice(); }
     var n *RN = rnode(P_WILD);
     if ris("_") { rstep(); return n; }
+    if ris("..") && (ris_at(1, "-") || (rpeek(1).k == T_INT || rpeek(1).k == T_CHAR || rpeek(1).k == T_BYTE)) {
+        rstep(); n.k = P_RANGE; n.b = rpat_lit(); n.b = n.b.a;
+        return rend(n);
+    }
     if rgot("..") { n.k = P_REST; return n; }
     if ris("&") || ris("&&") {
         var twice bool = ris("&&");
@@ -678,6 +705,7 @@ func rmacro_rules() void {
     rstep();
     var rules *u8 = vec_new(4);
     while !ris("}") && !ris(")") {
+        if ris("derive") || ris("attr") { rno("macro rule for an attribute"); }
         var r *RRule = calloc(1, 16);
         r.m = vec_new(8); r.body = vec_new(16);
         rtake_group(r.m);
@@ -985,7 +1013,7 @@ func rexpr_path() *RN {
         vec_push(n.l, seg);
         if ris("::") {
             rstep();
-            if rgot("<") { rgeneric_args(seg); if !rgot("::") { break; } }
+            if ropen() { rgeneric_args(seg); if !rgot("::") { break; } }
             continue;
         }
         break;
@@ -1537,7 +1565,7 @@ func rgenerics() *u8 {
         else if ris("level") || ris("ghost") { rno("ghost or level parameter"); }
         else {
             var g *RN = rnode(N_GEN);
-            if rgot("const") { g.flag = 1; g.name = rname(); rwant(":"); g.b = rtype(); }
+            if rgot("const") { g.flag = 1; g.name = rname(); rwant(":"); g.b = rtype(); if ris("=") { rno("default for a const parameter"); } }
             else {
                 g.name = rname();
                 if rgot(":") { g.l = rbounds(); g.n = rb_unsized; }
@@ -1634,6 +1662,7 @@ func rfields(close *u8, tuple bool) *u8 {
         rattrs();
         rvis();
         if ris("ghost") && !tuple { while !ris("{") { rstep(); } rskip_group(); if !rgot(",") { break; } continue; }
+        if ris("pin") && !ris_at(1, ":") { rno("pinned field"); }
         var f *RN = rnode(N_FIELD);
         if tuple { f.name = i64_text(vec_len(out)); } else { f.name = rname(); rwant(":"); }
         f.b = rtype();

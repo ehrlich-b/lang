@@ -481,12 +481,15 @@ func ck_call(n *RN, exp *RT) *RT {
         }
         if f.a != nil || vec_len(f.l) != 1 || ck_find(only.name) == nil {
             var c *RCallee = ck_path_callee(f);
-            if c.kind == 4 || (c.kind == 3 && c.fun.n != 1) { rt_error_at(f, "this is not a function"); }
-            n.v = c;
-            var ret *RT = ck_result(c.sig);
-            ck_expect(ret, exp);
-            ck_args(n.l, c.sig.args, 0, n);
-            return ret;
+            if c.kind == 3 && c.fun.n != 1 { rt_error_at(f, "this is not a function"); }
+            // A const or static that holds something callable goes the way of any other value.
+            if c.kind != 4 {
+                n.v = c;
+                var ret *RT = ck_result(c.sig);
+                ck_expect(ret, exp);
+                ck_args(n.l, c.sig.args, 0, n);
+                return ret;
+            }
         }
     }
     var t *RT = rt_shallow(ck(f, nil));
@@ -1009,6 +1012,8 @@ func ck_binary(n *RN, exp *RT) *RT {
         var want *RT = nil;
         if !shift && pa.k != K_VAR { want = pa; }
         else if !shift && pa.n != 0 { want = pa; }
+        // `2 * if up { v } else { -v }` may give a type of its own.
+        if rblocklike(n.b) { want = nil; }
         var b *RT = ck_peel(ck(n.b, want));
         if b.k == K_VAR && b.n == 0 { rt_solve(false); b = rt_shallow(b); }
         if pa.k == K_VAR && pa.n == 0 { rt_solve(false); pa = ck_peel(pa); }

@@ -47,7 +47,7 @@ macro_rules! tuples { ($(($($T:ident $i:tt $v:ident),+))*) => { $(
     impl<$($T: Ord),+> Ord for ($($T,)+) {
         fn cmp(&self, other: &Self) -> Ordering { $(match self.$i.cmp(&other.$i) { Ordering::Equal => {} c => return c })+ Ordering::Equal }
     }
-    impl<$($T: Debug),+> Debug for ($($T,)+) { fn fmt(&self, f: &mut Formatter) -> fmt::Result { let mut d = f.debug_tuple(""); $(d = d.field(&self.$i);)+ d.finish() } }
+    impl<$($T: Debug),+> Debug for ($($T,)+) { fn fmt(&self, f: &mut Formatter) -> fmt::Result { let mut d = f.debug_tuple(""); $(d.field(&self.$i);)+ d.finish() } }
 )* } }
 tuples! { (A 0 a) (A 0 a, B 1 b) (A 0 a, B 1 b, C 2 c) (A 0 a, B 1 b, C 2 c, D 3 d) (A 0 a, B 1 b, C 2 c, D 3 d, E 4 e) (A 0 a, B 1 b, C 2 c, D 3 d, E 4 e, F 5 f) }
 impl Clone for () { fn clone(&self) -> () { () } }
@@ -245,6 +245,7 @@ impl<T: Deref> Option<T> { pub fn as_deref(&self) -> Option<&T::Target> { match 
 pub struct OptionIter<T> { item: Option<T> }
 impl<T> Iterator for OptionIter<T> { type Item = T; fn next(&mut self) -> Option<T> { self.item.take() } }
 impl<T> IntoIterator for Option<T> { type Item = T; type IntoIter = OptionIter<T>; fn into_iter(self) -> OptionIter<T> { OptionIter { item: self } } }
+impl<T> IntoIterator for &Option<T> { type Item = &T; type IntoIter = OptionIter<&T>; fn into_iter(self) -> OptionIter<&T> { self.iter() } }
 impl<T> From<T> for Option<T> { fn from(value: T) -> Option<T> { Some(value) } }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Debug)]
@@ -611,10 +612,16 @@ impl Formatter {
     pub fn debug_tuple(&mut self, name: &str) -> DebugTuple { self.buf.push_str(name); DebugTuple { parts: DebugParts { f: self, open: "(", close: ")", last: ")", count: 0, tuple: true, named: true, unnamed: name.is_empty() } } }
     pub fn debug_list(&mut self) -> DebugParts { self.buf.push('['); DebugParts { f: self, open: "", close: "]", last: "]", count: 0, tuple: true, named: false, unnamed: false } }
     pub fn debug_set(&mut self) -> DebugParts { self.buf.push('{'); DebugParts { f: self, open: "", close: "}", last: "}", count: 0, tuple: true, named: false, unnamed: false } }
-    pub fn debug_map(&mut self) -> DebugParts { self.debug_set() }
+    pub fn debug_map(&mut self) -> DebugMap { DebugMap { parts: self.debug_set() } }
 }
 impl fmt::Write for Formatter { fn write_str(&mut self, s: &str) -> fmt::Result { self.buf.push_str(s); Ok(()) } }
 pub struct DebugParts { f: &mut Formatter, open: &str, close: &str, last: &str, count: i64, tuple: bool, named: bool, unnamed: bool }
+pub struct DebugMap { parts: DebugParts }
+impl DebugMap {
+    pub fn entry<K: ?Sized + Debug, V: ?Sized + Debug>(&mut self, k: &K, v: &V) -> &mut DebugMap { self.parts.__pair(k, v); self }
+    pub fn entries<K: Debug, V: Debug, I: IntoIterator<Item = (K, V)>>(&mut self, items: I) -> &mut DebugMap { for (k, v) in items { self.parts.__pair(&k, &v); } self }
+    pub fn finish(&mut self) -> fmt::Result { self.parts.finish() }
+}
 impl DebugParts {
     fn __begin(&mut self) {
         if self.f.alternate() { if self.count == 0 { self.f.buf.push_str(self.open); self.f.buf.push('\n'); } self.f.buf.push_str("    "); }
@@ -626,13 +633,12 @@ impl DebugParts {
         if self.f.alternate() { let mut inner = self.f.__nest(); Debug::fmt(value, &mut inner); let s = inner.buf; self.f.__indented(&s); self.f.buf.push_str(",\n"); }
         else { Debug::fmt(value, self.f); }
     }
-    pub fn entry<T: ?Sized + Debug>(mut self, value: &T) -> DebugParts { self.__begin(); self.__value(value); self }
-    pub fn entries<T: Debug, I: IntoIterator<Item = T>>(mut self, items: I) -> DebugParts { for item in items { self.__begin(); self.__value(&item); } self }
-    pub fn __pairs<K: Debug, V: Debug>(mut self, items: &Vec<(K, V)>) -> DebugParts {
-        for (k, v) in items { self.__begin(); if self.f.alternate() { let mut inner = self.f.__nest(); Debug::fmt(k, &mut inner); let s = inner.buf; self.f.__indented(&s); } else { Debug::fmt(k, self.f); } self.f.buf.push_str(": "); self.__value(v); }
-        self
+    pub fn entry<T: ?Sized + Debug>(&mut self, value: &T) -> &mut DebugParts { self.__begin(); self.__value(value); self }
+    pub fn entries<T: Debug, I: IntoIterator<Item = T>>(&mut self, items: I) -> &mut DebugParts { for item in items { self.__begin(); self.__value(&item); } self }
+    fn __pair<K: ?Sized + Debug, V: ?Sized + Debug>(&mut self, k: &K, v: &V) {
+        self.__begin(); if self.f.alternate() { let mut inner = self.f.__nest(); Debug::fmt(k, &mut inner); let s = inner.buf; self.f.__indented(&s); } else { Debug::fmt(k, self.f); } self.f.buf.push_str(": "); self.__value(v);
     }
-    pub fn finish(self) -> fmt::Result {
+    pub fn finish(&mut self) -> fmt::Result {
         if self.count == 0 { if !self.named { self.f.buf.push_str(self.last); } return Ok(()); }
         if self.f.alternate() { self.f.buf.push_str(self.last); }
         else { if self.unnamed && self.count == 1 { self.f.buf.push(','); } self.f.buf.push_str(self.close); }
@@ -641,13 +647,13 @@ impl DebugParts {
 }
 pub struct DebugStruct { parts: DebugParts }
 impl DebugStruct {
-    pub fn field<T: ?Sized + Debug>(mut self, name: &str, value: &T) -> DebugStruct { self.parts.__begin(); self.parts.f.buf.push_str(name); self.parts.f.buf.push_str(": "); self.parts.__value(value); self }
-    pub fn finish(self) -> fmt::Result { self.parts.finish() }
+    pub fn field<T: ?Sized + Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct { self.parts.__begin(); self.parts.f.buf.push_str(name); self.parts.f.buf.push_str(": "); self.parts.__value(value); self }
+    pub fn finish(&mut self) -> fmt::Result { self.parts.finish() }
 }
 pub struct DebugTuple { parts: DebugParts }
 impl DebugTuple {
-    pub fn field<T: ?Sized + Debug>(mut self, value: &T) -> DebugTuple { self.parts.__begin(); self.parts.__value(value); self }
-    pub fn finish(self) -> fmt::Result { self.parts.finish() }
+    pub fn field<T: ?Sized + Debug>(&mut self, value: &T) -> &mut DebugTuple { self.parts.__begin(); self.parts.__value(value); self }
+    pub fn finish(&mut self) -> fmt::Result { self.parts.finish() }
 }
 
 macro_rules! refs { ($($T:ident)*) => { $(impl<T: ?Sized + $T> $T for &T { fn fmt(&self, f: &mut Formatter) -> fmt::Result { $T::fmt(*self, f) } })* } }
@@ -879,6 +885,7 @@ impl __Bounds for RangeFrom<usize> { fn __bounds(&self, len: usize) -> (usize, u
 impl<T, const N: usize> [T; N] {
     pub fn map<U, F: FnMut(T) -> U>(self, f: F) -> [U; N] { let v: Vec<U> = self.into_iter().map(f).collect(); __id(v.ptr) }
 }
+pub fn __array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] { let v: Vec<T> = (0..N).map(f).collect(); __id(v.ptr) }
 impl<T> [T] {
     pub fn len(&self) -> usize { __view_len(self) }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
@@ -997,6 +1004,7 @@ pub trait Iterator {
 }
 pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option<Self::Item>;
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> { let mut left = n; while left > 0 { self.next_back()?; left -= 1; } self.next_back() }
     fn rfind<F: FnMut(&Self::Item) -> bool>(&mut self, mut f: F) -> Option<Self::Item> { while let Some(x) = self.next_back() { if f(&x) { return Some(x); } } None }
 }
 pub trait ExactSizeIterator: Iterator { fn len(&self) -> usize; }
@@ -1016,6 +1024,7 @@ impl Product<&__Int> for __Int { fn product<I: Iterator<Item = &Self>>(iter: I) 
 impl Product for __Float { fn product<I: Iterator<Item = Self>>(iter: I) -> Self { let mut n: Self = 1.0; for x in iter { n = n * x; } n } }
 impl Product<&__Float> for __Float { fn product<I: Iterator<Item = &Self>>(iter: I) -> Self { let mut n: Self = 1.0; for x in iter { n = n * *x; } n } }
 
+impl FromIterator<()> for () { fn from_iter<I: IntoIterator<Item = ()>>(iter: I) { for _x in iter {} } }
 impl<T> FromIterator<T> for Vec<T> { fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> { let mut v = Vec::new(); for x in iter { v.push(x); } v } }
 impl<T> Extend<T> for Vec<T> { fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { for x in iter { self.push(x); } } }
 impl<T: Copy> Extend<&T> for Vec<T> { fn extend<I: IntoIterator<Item = &T>>(&mut self, iter: I) { for x in iter { self.push(*x); } } }
@@ -1107,6 +1116,13 @@ impl<I: Iterator> Iterator for Take<I> { type Item = I::Item; fn next(&mut self)
 impl<I: Iterator> Iterator for Skip<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { while self.n > 0 { self.n -= 1; self.iter.next()?; } self.iter.next() } }
 #[derive(Clone)] pub struct StepBy<I> { iter: I, step: usize, first: bool }
 impl<I: Iterator> Iterator for StepBy<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { if self.first { self.first = false; return self.iter.next(); } self.iter.nth(self.step) } }
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        let n = self.iter.len();
+        if self.first { if n == 0 { return None; } self.iter.nth_back((n - 1) % (self.step + 1)) } else { if n <= self.step { return None; } self.iter.nth_back(n % (self.step + 1)) }
+    }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> { fn len(&self) -> usize { let n = self.iter.len(); if self.first { if n == 0 { 0 } else { (n - 1) / (self.step + 1) + 1 } } else { n / (self.step + 1) } } }
 #[derive(Clone)] pub struct TakeWhile<I, F> { iter: I, f: F, done: bool }
 impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { if self.done { return None; } let x = self.iter.next()?; if (self.f)(&x) { Some(x) } else { self.done = true; None } } }
 #[derive(Clone)] pub struct SkipWhile<I, F> { iter: I, f: F, started: bool }
@@ -1249,7 +1265,7 @@ impl<K, V: Default> Entry<K, V> { pub fn or_default(self) -> &mut V { self.or_in
 impl<K, V> Default for BTreeMap<K, V> { fn default() -> BTreeMap<K, V> { BTreeMap::new() } }
 impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> { fn clone(&self) -> BTreeMap<K, V> { BTreeMap { items: self.items.clone() } } }
 impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> { fn eq(&self, other: &BTreeMap<K, V>) -> bool { self.items == other.items } }
-impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.debug_map().__pairs(&self.items).finish() } }
+impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { let mut m = f.debug_map(); for (k, v) in &self.items { m.entry(k, v); } m.finish() } }
 impl<K: Ord, V> FromIterator<(K, V)> for BTreeMap<K, V> { fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> BTreeMap<K, V> { let mut m = BTreeMap::new(); for (k, v) in iter { m.insert(k, v); } m } }
 impl<K: Ord, V> Extend<(K, V)> for BTreeMap<K, V> { fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) { for (k, v) in iter { self.insert(k, v); } } }
 impl<K: Ord, V, const N: usize> From<[(K, V); N]> for BTreeMap<K, V> { fn from(a: [(K, V); N]) -> BTreeMap<K, V> { a.into_iter().collect() } }
