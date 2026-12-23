@@ -461,7 +461,8 @@ impl f64 {
         a.cmp(&b)
     }
 }
-impl f32 { pub const EPSILON: f32 = 1.1920929e-7; pub const MAX: f32 = 3.40282347e38; pub const MIN: f32 = -3.40282347e38; }
+impl bool { pub fn then<T, F: FnOnce() -> T>(self, f: F) -> Option<T> { if self { Some(f()) } else { None } } pub fn then_some<T>(self, x: T) -> Option<T> { if self { Some(x) } else { None } } }
+impl f32 { pub const MIN_POSITIVE: f32 = 1.17549435e-38; pub const EPSILON: f32 = 1.1920929e-7; pub const MAX: f32 = 3.40282347e38; pub const MIN: f32 = -3.40282347e38; }
 
 impl char {
     pub fn is_ascii(&self) -> bool { (*self as u32) < 128 }
@@ -657,7 +658,7 @@ impl DebugTuple {
     pub fn finish(&mut self) -> fmt::Result { self.parts.finish() }
 }
 
-macro_rules! refs { ($($T:ident)*) => { $(impl<T: ?Sized + $T> $T for &T { fn fmt(&self, f: &mut Formatter) -> fmt::Result { $T::fmt(*self, f) } })* } }
+macro_rules! refs { ($($T:ident)*) => { $(impl<T: ?Sized + $T> $T for &T { fn fmt(&self, f: &mut Formatter) -> fmt::Result { $T::fmt(*self, f) } } impl<T: ?Sized + $T> $T for &mut T { fn fmt(&self, f: &mut Formatter) -> fmt::Result { $T::fmt(&**self, f) } })* } }
 refs! { Display Debug LowerHex UpperHex Binary Octal LowerExp }
 impl Display for str { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.pad(self) } }
 impl Display for String { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.pad(self.as_str()) } }
@@ -869,6 +870,7 @@ impl<T> Vec<T> {
     pub fn drain<R: __Bounds>(&mut self, r: R) -> IntoIter<T> { let (a, b) = r.__bounds(self.len); let tail = self.split_off(b); let mid = self.split_off(a); for x in tail { self.push(x); } mid.into_iter() }
     pub fn into_boxed_slice(self) -> Box<[T]> { __refuse("Box of a slice") }
 }
+impl<T> Vec<T> { pub fn dedup_by_key<K: PartialEq, F: FnMut(&mut T) -> K>(&mut self, mut f: F) { let old = mem::replace(self, Vec::new()); for mut x in old { let k = f(&mut x); let same = match self.last_mut() { Some(y) => f(y) == k, None => false }; if !same { self.push(x); } } } }
 impl<T: PartialEq> Vec<T> { pub fn dedup(&mut self) { let old = mem::replace(self, Vec::new()); for x in old { let same = match self.last() { Some(y) => *y == x, None => false }; if !same { self.push(x); } } } }
 impl<T: Clone> Vec<T> {
     pub fn extend_from_slice(&mut self, other: &[T]) { for x in other { self.push(x.clone()); } }
@@ -1226,6 +1228,7 @@ impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() 
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { items: self.__view().to_vec(), head: 0 } } }
 impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(self.__view(), f) } }
 impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { self.get(i).expect("Out of bounds access") } }
+impl<T> From<Vec<T>> for VecDeque<T> { fn from(items: Vec<T>) -> VecDeque<T> { VecDeque { items, head: 0 } } }
 impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> { VecDeque { items: iter.into_iter().collect(), head: 0 } } }
 impl<T> Extend<T> for VecDeque<T> { fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { for x in iter { self.items.push(x); } } }
 impl<T, const N: usize> From<[T; N]> for VecDeque<T> { fn from(a: [T; N]) -> VecDeque<T> { VecDeque { items: Vec::__from_array(a), head: 0 } } }

@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+//! Generic code takes a parameter's methods from its bounds, whatever else the type has.
+trait Named { const TAG: u8; fn new() -> Self; fn name(&self) -> String; fn bump(&mut self) -> u32; fn into_code(self) -> u32; fn both(&self) -> String { format!("{}/{}", self.name(), Self::TAG) } }
+#[derive(Clone, Copy)] struct A(u32);
+impl A { const TAG: u8 = 100; fn new() -> A { A(1) } fn name(&self) -> String { "inherent".into() } fn bump(&mut self) -> u32 { self.0 += 1; self.0 } fn into_code(self) -> u32 { 5 } }
+impl Named for A { const TAG: u8 = 7; fn new() -> A { A(50) } fn name(&self) -> String { "trait".into() } fn bump(&mut self) -> u32 { self.0 += 10; self.0 } fn into_code(self) -> u32 { 6 } }
+impl Named for &A { const TAG: u8 = 8; fn new() -> Self { &A(60) } fn name(&self) -> String { "ref".into() } fn bump(&mut self) -> u32 { 0 } fn into_code(self) -> u32 { 9 } }
+fn all<T: Named>(mut t: T) -> String { let n = T::new(); let r = &mut t; format!("{} {} {} {} {} {}", n.name(), r.bump(), t.name(), t.both(), T::TAG, t.into_code()) }
+fn place<T>(t: &T) -> String where T: Named { t.name() }
+struct Wrap<T> { t: T } impl<T: Named> Wrap<T> { fn show(&self) -> String { self.t.name() } }
+impl Iterator for A { type Item = u32; fn next(&mut self) -> Option<u32> { self.0 -= 1; if self.0 == 0 { None } else { Some(self.0) } } }
+struct B(u32); impl B { fn next(&mut self) -> u8 { 99 } } impl Iterator for B { type Item = u32; fn next(&mut self) -> Option<u32> { self.0 -= 1; if self.0 == 0 { None } else { Some(self.0) } } }
+fn drain(i: impl Iterator<Item = u32>) -> u32 { let mut i = i; let first = i.next().unwrap(); first * 100 + i.sum::<u32>() }
+struct C(i32); impl C { fn clone(&self) -> C { C(-1) } fn eq(&self, _o: &C) -> bool { false } fn to_string(&self) -> u8 { 3 } } impl Clone for C { fn clone(&self) -> C { C(self.0) } } impl PartialEq for C { fn eq(&self, o: &C) -> bool { self.0 == o.0 } }
+fn dup<T: Clone>(t: &T) -> T { t.clone() }
+fn main() {
+    println!("{}", all(A(3))); println!("{}", all(&A(3))); println!("{} {}", place(&A(1)), place(&&A(1))); println!("{} {}", Wrap { t: A(1) }.show(), Wrap { t: &A(1) }.show());
+    let mut a = A(3); println!("{} {} {} {} {}", a.name(), a.bump(), A::new().0, A::TAG, a.into_code()); println!("{} {}", <A as Named>::new().0, Named::name(&a));
+    println!("{} {}", drain(B(5)), drain(A(4))); let mut b = B(4); println!("{} {:?}", b.next(), (&mut b).take(2).collect::<Vec<_>>()); println!("{} {} {}", dup(&C(4)).0, C(4).clone().0, vec![C(1), C(2)].contains(&C(2))); println!("{} {}", C(1) == C(1), C(1).eq(&C(1))); println!("{}", C(1).to_string()); println!("{}", vec![C(8)].clone()[0].0);
+}

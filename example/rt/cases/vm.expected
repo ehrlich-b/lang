@@ -1,0 +1,16 @@
+1 + 2 * 3              => (1 + (2 * 3)) = 7.0000
+-x ^ 2                 => (-(x ^ 2)) = -9.0000
+2 ^ 3 ^ 2              => (2 ^ (3 ^ 2)) = 512.0000
+(1 + 2) * -3           => ((1 + 2) * (-3)) = -9.0000
+max(1, x, 2) / 4       => (max(1, x, 2) / 4) = 0.7500
+sqrt(16) - sum()       => (sqrt(16) - sum()) = 4.0000
+1 / 0                  ** division by zero DivZero
+y + 1                  ** unknown variable 'y' UnknownVar("y")
+foo(1, 2)              ** unknown function foo/2 UnknownFn { name: "foo", args: 2 }
+3 $ 4                  !! syntax error at 2: unexpected character
+(1                     !! syntax error at 2: expected )
+1 2                    !! syntax error at 1: trailing input
+1..2                   !! syntax error at 0: bad number
+sum(1,2,3,4.5) * pi    => (sum(1, 2, 3, 4.5) * pi) = 32.9867
+10 - 4 - 3             => ((10 - 4) - 3) = 3.0000
+[status 0]

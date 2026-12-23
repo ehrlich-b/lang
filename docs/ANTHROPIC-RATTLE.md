@@ -8,7 +8,7 @@ The reader in [`example/rt/`](../example/rt/README.md) compiles an executable su
 ## What lang compiles first
 
 - **Crate:** one source file, in either dialect, with inline modules, `use`, constants and statics with a value.
-- **Types:** all integer widths, `f32`, `f64`, `bool`, `char`, tuples, arrays, slices, `str`, references, function pointers, structs, enums, type aliases, const generics.
+- **Types:** integers of up to 64 bits, `f32`, `f64`, `bool`, `char`, tuples, arrays, slices, `str`, references, function pointers, structs, enums, type aliases, const generics.
 - **Functions and traits:** generics compiled once per use, bounds and `where`, default methods, associated types and constants, supertraits, operator traits, `derive`, `dyn Trait`, `impl Trait`, closures.
 - **Code:** `let … else`, `if let` chains, `match` with guards, bindings, ranges and slice patterns, labeled loops and blocks, `?`, checked arithmetic, casts, `macro_rules!`.
 - **Library:** the common parts of `Option`, `Result`, `Box`, `Rc`, `Cell`, `String`, `Vec`, `VecDeque`, `BTreeMap`, `BTreeSet`, iterators, sorting, parsing, `format!` and the `print!` family, `process::exit`.

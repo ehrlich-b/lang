@@ -302,12 +302,20 @@ func rt_fndef(c *RCallee) *RT {
 func rt_fndef_sig(t *RT, at *RN) *RT { var c *RCallee = t.info; return c.sig; }
 
 // An associated function or constant `name` of a known type.
+// ck_through_param says that the source names the type by a parameter, as in `T::new()`.
+var ck_through_param i64 = 0;
 func ck_assoc(base *RT, name *u8, seg *RN, at *RN) *RCallee {
     base = rt_shallow(base);
     if base.k == K_VAR && base.n == 0 { rt_solve(false); base = rt_shallow(base); }
     if base.k == K_ADT && base.def.k == N_ENUM {
         var v *RN = rt_variant(base.def, name);
         if v != nil { return ck_ctor(base, v); }
+    }
+    if ck_through_param == 1 {
+        ck_through_param = 0;
+        var own *RN = ck_owed(base, name);
+        if own != nil && own.k == N_CONST { return ck_trait_const(ck_owed_trait, own, base, rt_fresh_args(ck_owed_trait)); }
+        if own != nil { return ck_trait_callee(ck_owed_trait, own, base, rt_fresh_args(ck_owed_trait), seg.l, at); }
     }
     var i i64 = 0;
     if map_has(rt_inherent_by, name) {
@@ -402,6 +410,8 @@ func ck_path_callee(n *RN) *RCallee {
     if owner != nil && owner.k == N_TRAIT { return ck_in_trait(owner, rt_var(0), rt_fresh_args(owner), last, n); }
     if owner != nil && owner.k == N_MOD { rt_refuse_at(n, rt_quoted("std item", last.name)); }
     var base *RT = ck_prefix_type(n, count - 1);
+    ck_through_param = 0;
+    if typed && !(streq(first.name, "Self") && cx.env.impl != nil) { ck_through_param = 1; }
     var c *RCallee = ck_assoc(base, last.name, last, n);
     if c == nil { rt_refuse_at(n, str_concat(rt_quoted("associated item", last.name), rt_quoted(" of", rt_show(base)))); }
     return c;
@@ -545,6 +555,64 @@ func ck_probe_inherent(u *RT, name *u8, flag i64, at *RN, targs *u8) *RCallee {
     }
     return nil;
 }
+// Bodies are checked with their types filled in, but a parameter `T` still gets its
+// methods from its bounds: a method of the same name on the type itself is another one.
+var ck_owed_trait *RN = nil;
+func ck_offers(l *u8, name *u8) *RN {
+    // The function that these bounds give, with its trait in ck_owed_trait.
+    var v *u8 = map_get(rt_traits_by, name);
+    var i i64 = 0;
+    while l != nil && i < vec_len(l) {
+        var b *RN = rt_trait(vec_get(l, i), cx.env);
+        i = i + 1;
+        var j i64 = 0;
+        while b != nil && j < vec_len(v) {
+            var f *RN = vec_get(v, j + 1);
+            if rt_extends(b, vec_get(v, j)) { ck_owed_trait = vec_get(v, j); return f; }
+            j = j + 2;
+        }
+    }
+    return nil;
+}
+func ck_owed_by(owner *RN, u *RT, name *u8) *RN {
+    if owner == nil { return nil; }
+    var i i64 = 0;
+    while owner.l2 != nil && i < vec_len(owner.l2) {
+        var g *RN = vec_get(owner.l2, i);
+        i = i + 1;
+        if g.name == nil || g.l == nil || g.flag == 1 { continue; }
+        var t *RT = rt_env_find(cx.env, g.name);
+        if t == nil || !streq(rt_show(t), rt_show(u)) { continue; }
+        var f *RN = ck_offers(g.l, name);
+        if f != nil { return f; }
+    }
+    i = 0;
+    while owner.l3 != nil && i < vec_len(owner.l3) {
+        var p *RN = vec_get(owner.l3, i);
+        i = i + 1;
+        if p.k != N_PRED || p.l == nil { continue; }
+        var f *RN = ck_offers(p.l, name);
+        if f != nil && streq(rt_show(rt_type(p.a, cx.env)), rt_show(u)) { return f; }
+    }
+    return nil;
+}
+func ck_owed(u *RT, name *u8) *RN {
+    if !map_has(rt_traits_by, name) || u.k == K_VAR { return nil; }
+    if cx.env.impl == nil && cx.env.trait != nil && cx.env.self != nil && streq(rt_show(cx.env.self), rt_show(u)) {
+        // `self` in a trait's own body.
+        var v *u8 = map_get(rt_traits_by, name);
+        var j i64 = 0;
+        while j < vec_len(v) {
+            var f *RN = vec_get(v, j + 1);
+            if rt_extends(cx.env.trait, vec_get(v, j)) { ck_owed_trait = vec_get(v, j); return f; }
+            j = j + 2;
+        }
+    }
+    var f *RN = ck_owed_by(cx.env.owner, u, name);
+    if f == nil { f = ck_owed_by(cx.env.impl, u, name); }
+    if f == nil { f = ck_owed_by(cx.env.trait, u, name); }
+    return f;
+}
 func ck_bounded(l *u8, u *RT, tr *RN) bool {
     // Whether a generic parameter that stands for u names tr in its bounds.
     var i i64 = 0;
@@ -618,6 +686,10 @@ func ck_method(c *RCallee, steps *u8, by i64) *RMethod {
     return m;
 }
 func ck_step(u *RT, name *u8, steps *u8, at *RN, targs *u8) *RMethod {
+    var own *RN = ck_owed(u, name);
+    if own != nil && own.k == N_FN && own.flag > 0 {
+        return ck_method(ck_trait_callee(ck_owed_trait, own, u, rt_fresh_args(ck_owed_trait), targs, at), steps, own.flag - 1);
+    }
     var c *RCallee = ck_probe_inherent(u, name, 1, at, targs);
     if c != nil { return ck_method(c, steps, 0); }
     var inner *RT = nil;
@@ -627,6 +699,10 @@ func ck_step(u *RT, name *u8, steps *u8, at *RN, targs *u8) *RMethod {
     }
     if inner != nil {
         vec_push(steps, u);
+        own = ck_owed(inner, name);
+        if own != nil && own.k == N_FN && (own.flag == 2 || (own.flag == 3 && u.n == 1)) {
+            return ck_method(ck_trait_callee(ck_owed_trait, own, inner, rt_fresh_args(ck_owed_trait), targs, at), steps, own.flag - 1);
+        }
         c = ck_probe_inherent(inner, name, 2, at, targs);
         if c != nil { return ck_method(c, steps, 1); }
         if u.n == 1 { c = ck_probe_inherent(inner, name, 3, at, targs); if c != nil { return ck_method(c, steps, 2); } }

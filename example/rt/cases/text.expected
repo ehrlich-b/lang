@@ -1,0 +1,28 @@
+Khoor, Zruog! Zudsslqj olqhv lv ixq; dddeeefg hhh. | Hello, World! Wrapping lines is fun; aaabbbcd eee.
+3a3bc11de aaabbbcddddddddddde
+00|Hello, World! | Hello, World!|Hello, World! |
+01|Wrapping lines|Wrapping lines|Wrapping lines|
+02|is fun;       |       is fun;|   is fun;    |
+03|aaabbbcd eee. | aaabbbcd eee.|aaabbbcd eee. |
+true false
+4f9f2cab 0b00100101 100
+3 3 1
+Some(7) None Some(39)
+["Hello", "World", "Wrapping", "lines", "is", "fun", "aaabbbcd", "eee"]
+Some(("k", "v=w")) None
+["a", "b", ",c"]
+"pad\t"
+abcabcabc
+"abc"
+[8, 8, 0, 3]
+[(0, 'ß'), (2, '→'), (5, 'x')]
+795
+Some(["a", "c", "e", "f"]) None
+Wrapping/aaabbbcd/Hello,/World!/lines/eee./fun;/is
+["Wrapping", "Hello,", "lines", "eee.", "is"]
+tail-tail true il
+> tail-tai Some('l') '>'
+"> t" >_t
+false "bA"
+2
+[status 0]

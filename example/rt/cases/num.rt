@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+use std::ops::{Add, Mul, Sub, Rem};
+#[derive(Debug, Clone, PartialEq)] struct Matrix<const R: usize, const C: usize>([[i64; C]; R]);
+impl<const R: usize, const C: usize, const K: usize> Mul<&Matrix<C, K>> for &Matrix<R, C> { type Output = Matrix<R, K>; fn mul(self, o: &Matrix<C, K>) -> Matrix<R, K> { let mut out = [[0; K]; R]; for i in 0..R { for j in 0..K { for k in 0..C { out[i][j] += self.0[i][k] * o.0[k][j]; } } } Matrix(out) } }
+trait Num: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + PartialOrd + Default { const ONE: Self; }
+impl Num for i32 { const ONE: i32 = 1; } impl Num for f64 { const ONE: f64 = 1.0; } impl Num for u64 { const ONE: u64 = 1; }
+fn pow<T: Num>(b: T, e: u32) -> T { let mut r = T::ONE; let mut b = b; let mut e = e; while e > 0 { if e & 1 == 1 { r = r * b; } e >>= 1; if e > 0 { b = b * b; } } r }
+fn dot<T: Num>(a: &[T], b: &[T]) -> T { a.iter().zip(b).fold(T::default(), |s, (x, y)| s + *x * *y) }
+fn gcd<T>(a: T, b: T) -> T where T: Copy + PartialEq + Default + Rem<Output = T> { if b == T::default() { a } else { gcd(b, a % b) } }
+struct Lcg(u64); impl Lcg { fn next(&mut self) -> u64 { self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); self.0 >> 33 } } impl Iterator for Lcg { type Item = u64; fn next(&mut self) -> Option<u64> { Some(Lcg::next(self)) } }
+fn quick<T: PartialOrd + Copy>(v: &mut [T]) { if v.len() < 2 { return; } let p = v[v.len() / 2]; let (mut i, mut j) = (0isize, v.len() as isize - 1); while i <= j { while v[i as usize] < p { i += 1; } while v[j as usize] > p { j -= 1; } if i <= j { v.swap(i as usize, j as usize); i += 1; j -= 1; } } let (l, r) = v.split_at_mut(i as usize); quick(&mut l[..(j + 1) as usize]); quick(r); }
+fn sieve(n: usize) -> Vec<usize> { let mut c = vec![true; n + 1]; c[0] = false; if n > 0 { c[1] = false; } let mut i = 2; while i * i <= n { if c[i] { let mut j = i * i; while j <= n { c[j] = false; j += i; } } i += 1; } c.iter().enumerate().filter_map(|(i, &p)| p.then_some(i)).collect() }
+fn newton(f: impl Fn(f64) -> f64, d: impl Fn(f64) -> f64, mut x: f64) -> f64 { for _ in 0..50 { let s = f(x) / d(x); x -= s; if s.abs() < 1e-12 { break; } } x }
+fn collatz(mut n: u64) -> impl Iterator<Item = u64> { let mut done = false; std::iter::from_fn(move || { if done { return None; } let c = n; if n == 1 { done = true; } n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }; Some(c) }) }
+fn main() {
+    let a = Matrix([[1, 2, 3], [4, 5, 6]]); let b = Matrix([[1, 0], [0, 1], [2, 2]]); println!("{:?}", &a * &b);
+    println!("{} {} {}", pow(3i32, 13), pow(1.5f64, 5), pow(2u64, 63)); println!("{} {}", dot(&[1, 2, 3], &[4, 5, 6]), dot(&[0.5, 0.25], &[2.0, 4.0])); println!("{} {}", gcd(48u32, 36), gcd(-48i64, 18));
+    let mut r = Lcg(42); let mut v: Vec<u64> = (&mut r).take(12).map(|x| x % 1000).collect(); println!("{v:?}"); quick(&mut v); println!("{v:?} {}", v.windows(2).all(|w| w[0] <= w[1])); println!("{}", r.next()); let mut fs = [2.5, -1.0, 9.75, 0.0]; quick(&mut fs); println!("{fs:?}");
+    println!("{:?}", sieve(50)); println!("{:.9}", newton(|x| x * x - 2.0, |x| 2.0 * x, 1.0)); println!("{:?} {}", collatz(6).collect::<Vec<_>>(), collatz(27).count());
+    println!("{:?} {:?} {:?} {:?}", 200u8.checked_add(100), 200u8.saturating_add(100), 200u8.wrapping_add(100), 200u8.overflowing_add(100)); println!("{} {} {}", (-7i32).rem_euclid(3), -7 / 2, (-7i32).div_euclid(2)); println!("{} {} {} {}", 0b1011u8.count_ones(), 16u32.leading_zeros(), 8i64.trailing_zeros(), 0x12345678u32.rotate_left(8)); println!("{} {} {}", i64::MAX, i8::MIN, u64::MAX / 3);
+    println!("{} {} {} {}", 1e21, 1.0e-7, f64::MAX, 0.1 + 0.2); println!("{:?} {:?} {:?} {:?}", 1e16, 1.0, f32::MIN_POSITIVE, 0.1f32 + 0.2f32); println!("{:.0} {:.0} {:.1}", 2.5, 3.5, 0.25); println!("{} {} {}", (2.7f64).floor(), (-2.7f64).trunc(), (2.5f64).round()); println!("{} {} {}", f64::NAN.max(1.0), 1.0f64 / 0.0, (0.0f64 / 0.0).is_nan()); println!("{:?}", "3.5e2".parse::<f64>()); println!("{} {}", 300i32 as u8 as char, 'é' as u32); println!("{} {} {}", -1i32 as u32, 1u64 << 40, (-16i32) >> 2); println!("{:?} {:?}", u8::try_from(300i32).is_err(), i8::try_from(-5i64)); println!("{:>8.2}|{:<8}|{:+.1}|{:08.2}|{:>+7}", 3.14159, 2.5, 1.0, -2.5, 42);
+}

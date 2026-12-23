@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+fn caesar(s: &str, k: u8) -> String { s.chars().map(|c| match c { 'a'..='z' => (((c as u8 - b'a' + k) % 26) + b'a') as char, 'A'..='Z' => (((c as u8 - b'A' + k) % 26) + b'A') as char, _ => c }).collect() }
+fn rle(s: &str) -> String { let mut out = String::new(); let mut it = s.chars().peekable(); while let Some(c) = it.next() { let mut n = 1; while it.peek() == Some(&c) { it.next(); n += 1; } if n > 1 { out.push_str(&n.to_string()); } out.push(c); } out }
+fn unrle(s: &str) -> String { let mut n = 0usize; let mut out = String::new(); for c in s.chars() { if let Some(d) = c.to_digit(10) { n = n * 10 + d as usize; } else { out.extend(std::iter::repeat(c).take(n.max(1))); n = 0; } } out }
+fn wrap(text: &str, width: usize) -> Vec<String> { let mut lines = vec![]; let mut cur = String::new(); for w in text.split_whitespace() { if !cur.is_empty() && cur.len() + 1 + w.len() > width { lines.push(std::mem::take(&mut cur)); } if !cur.is_empty() { cur.push(' '); } cur += w; } if !cur.is_empty() { lines.push(cur); } lines }
+fn is_palin(s: &str) -> bool { let v: Vec<char> = s.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect(); v.iter().eq(v.iter().rev()) }
+fn fnv(s: &str) -> u32 { s.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619)) }
+fn lev(a: &str, b: &str) -> usize { let b: Vec<char> = b.chars().collect(); let mut row: Vec<usize> = (0..=b.len()).collect(); for (i, ca) in a.chars().enumerate() { let mut prev = row[0]; row[0] = i + 1; for j in 0..b.len() { let cur = row[j + 1]; row[j + 1] = (prev + (ca != b[j]) as usize).min(row[j] + 1).min(cur + 1); prev = cur; } } row[b.len()] }
+fn bfs(g: &BTreeMap<&str, Vec<&str>>, from: &str, to: &str) -> Option<Vec<String>> { let mut seen = BTreeSet::new(); let mut q = VecDeque::from(vec![vec![from.to_string()]]); while let Some(path) = q.pop_front() { let last = path.last().unwrap().clone(); if last == to { return Some(path); } if !seen.insert(last.clone()) { continue; } if let Some(ns) = g.get(last.as_str()) { for n in ns { let mut p = path.clone(); p.push(n.to_string()); q.push_back(p); } } } None }
+fn main() {
+    let t = "Hello, World! Wrapping lines is fun; aaabbbcd eee.";
+    println!("{} | {}", caesar(t, 3), caesar(&caesar(t, 3), 23)); println!("{} {}", rle("aaabbbcddddddddddde"), unrle(&rle("aaabbbcddddddddddde")));
+    for (i, l) in wrap(t, 14).iter().enumerate() { println!("{:02}|{:<14}|{:>14}|{:^14}|", i, l, l, l); }
+    println!("{} {}", is_palin("A man, a plan, a canal: Panama"), is_palin("nope")); println!("{:08x} {:#010b} {:o}", fnv("hello"), 37, 64);
+    println!("{} {} {}", lev("kitten", "sitting"), lev("", "abc"), lev("é", "e"));
+    println!("{:?} {:?} {:?}", t.find("World"), t.find('z'), t.rfind("a")); println!("{:?}", t.split(|c: char| !c.is_alphabetic()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+    println!("{:?} {:?}", "k=v=w".split_once('='), "none".split_once(':')); println!("{:?}", "a,b,,c".splitn(3, ',').collect::<Vec<_>>()); println!("{:?}", "  pad\t".trim_start()); println!("{}", "abc".repeat(3)); println!("{:?}", "xxabcxx".trim_matches('x'));
+    println!("{:?}", "line one\nline two\r\n\nend".lines().map(str::len).collect::<Vec<_>>()); println!("{:?}", "ß→x".char_indices().collect::<Vec<_>>()); println!("{:?}", "héllo".bytes().map(|b| b as u32).sum::<u32>());
+    let mut g = BTreeMap::new(); g.insert("a", vec!["b", "c"]); g.insert("b", vec!["d"]); g.insert("c", vec!["d", "e"]); g.insert("e", vec!["f"]); println!("{:?} {:?}", bfs(&g, "a", "f"), bfs(&g, "d", "a"));
+    let mut words: Vec<String> = t.split(' ').map(String::from).collect(); words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b))); println!("{}", words.join("/")); words.dedup_by_key(|w| w.len()); println!("{:?}", words);
+    let s = String::from("tail"); let u = s.clone() + "-" + &s; println!("{u} {} {}", u.starts_with("tail"), &u[u.len() - 2..]); let mut z = u; z.insert(0, '>'); z.insert_str(1, "> "); println!("{z} {:?} {:?}", z.pop(), z.remove(0)); z.truncate(3); println!("{z:?} {}", z.replace(' ', "_")); println!("{:?} {:?}", 'a'.is_uppercase(), "aB".chars().rev().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect::<String>()); println!("{:?}", "tic-tac".chars().filter(|c| "aeiou".contains(*c)).count());
+}

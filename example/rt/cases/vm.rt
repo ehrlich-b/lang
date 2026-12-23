@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+use std::collections::BTreeMap;
+use std::fmt;
+#[derive(Debug, Clone, PartialEq)]
+enum Token { Num(f64), Ident(String), Op(char), LParen, RParen, Comma }
+#[derive(Debug, Clone)]
+enum Expr { Num(f64), Var(String), Unary(char, Box<Expr>), Binary { op: char, left: Box<Expr>, right: Box<Expr> }, Call(String, Vec<Expr>) }
+#[derive(Debug, PartialEq)]
+enum EvalError { UnknownVar(String), UnknownFn { name: String, args: usize }, DivZero, Syntax(usize, &'static str) }
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownVar(v) => write!(f, "unknown variable '{v}'"),
+            Self::UnknownFn { name, args } => write!(f, "unknown function {name}/{args}"),
+            Self::DivZero => f.write_str("division by zero"),
+            Self::Syntax(at, what) => write!(f, "syntax error at {at}: {what}"),
+        }
+    }
+}
+fn lex(src: &str) -> Result<Vec<Token>, EvalError> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0; let mut out = Vec::with_capacity(chars.len());
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' => { i += 1; }
+            '0'..='9' | '.' => { let start = i; while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') { i += 1; } let s: String = chars[start..i].iter().collect(); out.push(Token::Num(s.parse().map_err(|_| EvalError::Syntax(start, "bad number"))?)); }
+            c if c.is_alphabetic() || c == '_' => { let start = i; while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') { i += 1; } out.push(Token::Ident(chars[start..i].iter().collect())); }
+            '+' | '-' | '*' | '/' | '^' => { out.push(Token::Op(c)); i += 1; }
+            '(' => { out.push(Token::LParen); i += 1; } ')' => { out.push(Token::RParen); i += 1; } ',' => { out.push(Token::Comma); i += 1; }
+            _ => return Err(EvalError::Syntax(i, "unexpected character")),
+        }
+    }
+    Ok(out)
+}
+struct Parser { toks: Vec<Token>, pos: usize }
+impl Parser {
+    fn peek(&self) -> Option<&Token> { self.toks.get(self.pos) }
+    fn next(&mut self) -> Option<Token> { let t = self.toks.get(self.pos).cloned(); if t.is_some() { self.pos += 1; } t }
+    fn power(op: char) -> (u8, u8) { match op { '+' | '-' => (1, 2), '*' | '/' => (3, 4), '^' => (8, 7), _ => unreachable!("op {op}") } }
+    fn expr(&mut self, min: u8) -> Result<Expr, EvalError> {
+        let mut left = match self.next() {
+            Some(Token::Num(n)) => Expr::Num(n),
+            Some(Token::Ident(name)) => {
+                if let Some(Token::LParen) = self.peek() {
+                    self.pos += 1; let mut args = vec![];
+                    if self.peek() != Some(&Token::RParen) { loop { args.push(self.expr(0)?); if self.peek() == Some(&Token::Comma) { self.pos += 1; } else { break; } } }
+                    match self.next() { Some(Token::RParen) => Expr::Call(name, args), _ => return Err(EvalError::Syntax(self.pos, "expected )")) }
+                } else { Expr::Var(name) }
+            }
+            Some(Token::Op('-')) => Expr::Unary('-', Box::new(self.expr(5)?)),
+            Some(Token::LParen) => { let e = self.expr(0)?; if self.next() != Some(Token::RParen) { return Err(EvalError::Syntax(self.pos, "expected )")); } e }
+            _ => return Err(EvalError::Syntax(self.pos, "expected an operand")),
+        };
+        while let Some(&Token::Op(op)) = self.peek() {
+            let (l, r) = Self::power(op); if l < min { break; }
+            self.pos += 1; let right = self.expr(r)?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+}
+type Env = BTreeMap<String, f64>;
+fn eval(e: &Expr, env: &Env) -> Result<f64, EvalError> {
+    Ok(match e {
+        Expr::Num(n) => *n,
+        Expr::Var(v) => *env.get(v).ok_or_else(|| EvalError::UnknownVar(v.clone()))?,
+        Expr::Unary(_, e) => -eval(e, env)?,
+        Expr::Binary { op, left, right } => { let (a, b) = (eval(left, env)?, eval(right, env)?); match op { '+' => a + b, '-' => a - b, '*' => a * b, '/' if b == 0.0 => return Err(EvalError::DivZero), '/' => a / b, '^' => a.powi(b as i32), _ => unreachable!() } }
+        Expr::Call(name, args) => { let vals = args.iter().map(|a| eval(a, env)).collect::<Result<Vec<_>, _>>()?; match (name.as_str(), vals.as_slice()) { ("max", [first, rest @ ..]) => rest.iter().fold(*first, |m, v| m.max(*v)), ("sqrt", [x]) => x.sqrt(), ("sum", all) => all.iter().sum(), (other, all) => return Err(EvalError::UnknownFn { name: other.to_owned(), args: all.len() }) } }
+    })
+}
+impl fmt::Display for Expr { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { match self { Expr::Num(n) => write!(f, "{n}"), Expr::Var(v) => write!(f, "{}", v), Expr::Unary(o, e) => write!(f, "({o}{e})"), Expr::Binary { op, left, right } => write!(f, "({left} {op} {right})"), Expr::Call(n, a) => { write!(f, "{n}(")?; for (i, x) in a.iter().enumerate() { if i > 0 { write!(f, ", ")?; } write!(f, "{x}")?; } write!(f, ")") } } } }
+fn run(src: &str, env: &Env) -> Result<(String, f64), EvalError> { let mut p = Parser { toks: lex(src)?, pos: 0 }; let e = p.expr(0)?; if p.pos != p.toks.len() { return Err(EvalError::Syntax(p.pos, "trailing input")); } let v = eval(&e, env)?; Ok((e.to_string(), v)) }
+fn main() {
+    let mut env = Env::new(); env.insert("x".into(), 3.0); env.insert(String::from("pi"), 3.14159);
+    for src in ["1 + 2 * 3", "-x ^ 2", "2 ^ 3 ^ 2", "(1 + 2) * -3", "max(1, x, 2) / 4", "sqrt(16) - sum()", "1 / 0", "y + 1", "foo(1, 2)", "3 $ 4", "(1", "1 2", "1..2", "sum(1,2,3,4.5) * pi", "10 - 4 - 3"] {
+        match run(src, &env) { Ok((s, v)) => println!("{src:<22} => {s} = {v:.4}"), Err(e @ EvalError::Syntax(..)) => println!("{src:<22} !! {e}"), Err(e) => println!("{src:<22} ** {e} {e:?}") }
+    }
+}

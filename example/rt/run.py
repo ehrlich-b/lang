@@ -56,6 +56,8 @@ def lang_compiler(given, work):
     lang = os.environ.get("COMPILER")
     if not lang:
         lang = ROOT / "out/lang_next"
+        if not (ROOT / "out/lang").exists():
+            subprocess.run(["make", "init"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["make", "build"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     made = work / "rt"
     subprocess.run([lang, "compiler", "rt", "example/rt/rt.lang", "--runtime", "example/rt/runtime.lang", "-o", made],
