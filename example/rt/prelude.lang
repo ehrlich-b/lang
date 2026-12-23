@@ -124,7 +124,7 @@ pub trait Ord {
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Ordering { Less, Equal, Greater }
+pub enum Ordering { Less = -1, Equal = 0, Greater = 1 }
 impl PartialOrd for Ordering { fn partial_cmp(&self, other: &Ordering) -> Option<Ordering> { Some(__tag(self).cmp(&__tag(other))) } }
 impl Ord for Ordering { fn cmp(&self, other: &Ordering) -> Ordering { __tag(self).cmp(&__tag(other)) } }
 impl Ordering {
@@ -308,9 +308,11 @@ pub fn identity<T>(value: T) -> T { value }
 pub struct Box<T> { cell: i64 }
 impl<T> Box<T> {
     pub fn new(value: T) -> Box<T> { __cell(value) }
+    pub fn into_inner(boxed: Box<T>) -> T { *boxed }
+}
+impl<T: ?Sized> Box<T> {
     pub fn as_ref(&self) -> &T { &**self }
     pub fn as_mut(&mut self) -> &mut T { &mut **self }
-    pub fn into_inner(boxed: Box<T>) -> T { *boxed }
 }
 impl<T: Clone> Clone for Box<T> { fn clone(&self) -> Box<T> { Box::new((**self).clone()) } }
 impl<T: ?Sized + Debug> Debug for Box<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&**self, f) } }
@@ -328,11 +330,12 @@ impl From<&str> for Box<dyn Error> { fn from(value: &str) -> Box<dyn Error> { Bo
 impl From<String> for Box<dyn Error> { fn from(value: String) -> Box<dyn Error> { Box::new(TextError { text: value }) } }
 
 pub struct Rc<T> { cell: i64 }
-impl<T> Rc<T> { pub fn new(value: T) -> Rc<T> { __cell(value) } pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool { __ld::<i64>(a) == __ld::<i64>(b) } }
-impl<T> Clone for Rc<T> { fn clone(&self) -> Rc<T> { __ld(self) } }
-impl<T: Debug> Debug for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&**self, f) } }
-impl<T: Display> Display for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(&**self, f) } }
-impl<T: PartialEq> PartialEq for Rc<T> { fn eq(&self, other: &Rc<T>) -> bool { **self == **other } }
+impl<T> Rc<T> { pub fn new(value: T) -> Rc<T> { __cell(value) } }
+impl<T: ?Sized> Rc<T> { pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool { __ld::<i64>(a) == __ld::<i64>(b) } }
+impl<T: ?Sized> Clone for Rc<T> { fn clone(&self) -> Rc<T> { __ld(self) } }
+impl<T: ?Sized + Debug> Debug for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Debug::fmt(&**self, f) } }
+impl<T: ?Sized + Display> Display for Rc<T> { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(&**self, f) } }
+impl<T: ?Sized + PartialEq> PartialEq for Rc<T> { fn eq(&self, other: &Rc<T>) -> bool { **self == **other } }
 pub struct Cell<T> { value: T }
 impl<T> Cell<T> {
     pub fn new(value: T) -> Cell<T> { Cell { value } }
@@ -343,6 +346,8 @@ impl<T> Cell<T> {
 impl<T: Copy> Cell<T> { pub fn get(&self) -> T { self.value } }
 impl<T: Default> Cell<T> { pub fn take(&self) -> T { self.replace(T::default()) } }
 
+macro_rules! signed { ($($T:ident $U:ident)*) => { $(impl $T { pub fn abs_diff(self, other: $T) -> $U { if self < other { __wsub(__kind::<$U>(), other, self) } else { __wsub(__kind::<$U>(), self, other) } } pub fn unsigned_abs(self) -> $U { self.abs_diff(0) } })* } }
+signed! { i8 u8 i16 u16 i32 u32 i64 u64 isize usize }
 impl __Int {
     pub const MIN: Self = __int_min(__kind::<Self>());
     pub const MAX: Self = __int_max(__kind::<Self>());
@@ -358,7 +363,7 @@ impl __Int {
     }
     pub fn rem_euclid(self, rhs: Self) -> Self { let r = self % rhs; if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r } }
     pub fn div_euclid(self, rhs: Self) -> Self { let q = self / rhs; if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q } }
-    pub fn abs_diff(self, other: Self) -> Self { if __int_min::<Self>(__kind::<Self>()) != 0 { __refuse("abs_diff of a signed integer") } if self < other { other - self } else { self - other } }
+    pub fn abs_diff(self, other: Self) -> Self { if self < other { other - self } else { self - other } }
     pub fn wrapping_add(self, rhs: Self) -> Self { __wadd(__kind::<Self>(), self, rhs) }
     pub fn wrapping_sub(self, rhs: Self) -> Self { __wsub(__kind::<Self>(), self, rhs) }
     pub fn wrapping_mul(self, rhs: Self) -> Self { __wmul(__kind::<Self>(), self, rhs) }
@@ -395,12 +400,13 @@ impl u8 {
 macro_rules! widen { ($($F:ident => $($T:ident)+;)*) => { $($(impl From<$F> for $T { fn from(value: $F) -> $T { value as $T } })+)* } }
 widen! { u8 => u16 u32 u64 usize i16 i32 i64 isize f32 f64 char; u16 => u32 u64 usize i32 i64 f32 f64; u32 => u64 i64 f64; i8 => i16 i32 i64 isize f32 f64; i16 => i32 i64 isize f32 f64; i32 => i64 f64; f32 => f64; bool => u8 u16 u32 u64 usize i8 i16 i32 i64 isize; char => u32 u64; }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TryFromIntError(());
-impl Display for TryFromIntError { fn fmt(&self, f: &mut Formatter) -> fmt::Result { f.pad("out of range integral type conversion attempted") } }
+pub struct TryFromIntError(IntErrorKind);
+impl TryFromIntError { pub fn kind(&self) -> &IntErrorKind { &self.0 } }
+impl Display for TryFromIntError { fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(&ParseIntError { kind: self.0 }, f) } }
 impl Error for TryFromIntError {}
 impl<T: __IsInt> TryFrom<T> for __Int {
     type Error = TryFromIntError;
-    fn try_from(value: T) -> Result<Self, TryFromIntError> { if __fits(__kind::<T>(), __kind::<Self>(), value) { Ok(__id(value)) } else { Err(TryFromIntError(())) } }
+    fn try_from(value: T) -> Result<Self, TryFromIntError> { if __fits(__kind::<T>(), __kind::<Self>(), value) { Ok(__id(value)) } else { Err(TryFromIntError(if value < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })) } }
 }
 
 pub const PI: f64 = 3.14159265358979323846264338327950288;
@@ -441,6 +447,7 @@ impl __Float {
     pub fn to_degrees(self) -> Self { self * (180.0 / PI) as Self }
 }
 impl f64 {
+    pub const MIN_POSITIVE: f64 = 2.2250738585072014e-308;
     pub const EPSILON: f64 = 2.2204460492503131e-16;
     pub const MAX: f64 = 1.7976931348623157e308;
     pub const MIN: f64 = -1.7976931348623157e308;
@@ -495,7 +502,7 @@ impl Display for CaseChar { fn fmt(&self, f: &mut Formatter) -> fmt::Result { ma
 pub fn from_digit(d: u32, radix: u32) -> Option<char> { char::from_digit(d, radix) }
 
 #[derive(Clone, PartialEq, Debug)] pub struct ParseIntError { kind: IntErrorKind }
-#[derive(Clone, PartialEq, Debug)] pub enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }
+#[derive(Clone, Copy, PartialEq, Debug)] pub enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }
 impl ParseIntError { pub fn kind(&self) -> &IntErrorKind { &self.kind } }
 impl Display for ParseIntError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -1198,6 +1205,7 @@ impl<T> IntoIterator for &VecDeque<T> { type Item = &T; type IntoIter = Iter<T>;
 
 pub trait __Key<Q: ?Sized> { fn __cmp(&self, q: &Q) -> Ordering; }
 impl<K: Ord> __Key<K> for K { fn __cmp(&self, q: &K) -> Ordering { self.cmp(q) } }
+impl<Q: ?Sized + Ord> __Key<Q> for &Q { fn __cmp(&self, q: &Q) -> Ordering { Ord::cmp(*self, q) } }
 impl __Key<str> for String { fn __cmp(&self, q: &str) -> Ordering { Ord::cmp(self.as_str(), q) } }
 pub struct BTreeMap<K, V> { items: Vec<(K, V)> }
 impl<K, V> BTreeMap<K, V> {

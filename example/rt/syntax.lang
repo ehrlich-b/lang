@@ -185,11 +185,13 @@ func rpath_type() *RN {
     }
     return rend(n);
 }
+var rb_unsized i64 = 0;        // whether the bounds just read held `?Sized`
 func rbounds() *u8 {
+    rb_unsized = 0;
     var out *u8 = vec_new(2);
     while true {
         if rk() == T_LIFE { rstep(); }
-        else if ris("?") { rstep(); rpath_type(); }
+        else if ris("?") { rstep(); rpath_type(); rb_unsized = 1; }
         else if ris("for") { rstep(); rwant("<"); while !ris_close() { rstep(); } rclose(); continue; }
         else if ris("(") { rstep(); vec_push(out, rpath_type()); rwant(")"); }
         else if rk() == T_ID || ris("::") { vec_push(out, rpath_type()); }
@@ -1538,7 +1540,7 @@ func rgenerics() *u8 {
             if rgot("const") { g.flag = 1; g.name = rname(); rwant(":"); g.b = rtype(); }
             else {
                 g.name = rname();
-                if rgot(":") { g.l = rbounds(); }
+                if rgot(":") { g.l = rbounds(); g.n = rb_unsized; }
                 if rgot("=") { g.a = rtype(); }
             }
             vec_push(out, rend(g));
@@ -1560,7 +1562,7 @@ func rwhere() *u8 {
             if rgot("for") { rwant("<"); while !ris_close() { rstep(); } rclose(); }
             p.a = rtype();
             rwant(":");
-            p.l = rbounds();
+            p.l = rbounds(); p.n = rb_unsized;
             vec_push(out, rend(p));
         }
         if !rgot(",") { break; }

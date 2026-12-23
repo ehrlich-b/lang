@@ -565,7 +565,7 @@ func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
     if minus == 1 { e = 0 - e; }
     while m > 1 && rr_ldb(digits + m - 1) == '0' { m = m - 1; }
     var sb *StringBuilder = sb_new();
-    if debug == 1 && (e < 0 - 5 || e >= 16) {
+    if debug == 1 && (e < 0 - 4 || e >= 16) {
         sb_char(sb, rr_ldb(digits));
         if m > 1 { sb_char(sb, '.'); }
         i = 1;

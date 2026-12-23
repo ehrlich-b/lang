@@ -645,10 +645,29 @@ func ck_step(u *RT, name *u8, steps *u8, at *RN, targs *u8) *RMethod {
     if c == nil { c = ck_probe_trait(u, name, 3, at, targs); }
     return ck_method(c, steps, 2);
 }
+// A result `impl Trait` hides a type that depends on the call's own types, so
+// numbers still open there take their usual type first.
+func ck_settle(t *RT) void {
+    t = rt_shallow(t);
+    if t.k == K_VAR { if t.n == 1 { rt_bind(t, ty_i32); } if t.n == 2 { rt_bind(t, ty_f64); } return; }
+    if t.k == K_OPAQUE {
+        var c *RCallee = t.info;
+        if c.self != nil { ck_settle(c.self); }
+        var i i64 = 0;
+        while i < vec_len(c.env.types) { ck_settle(vec_get(c.env.types, i)); i = i + 1; }
+        if c.env.self != nil { ck_settle(c.env.self); }
+        return;
+    }
+    var i i64 = 0;
+    while t.args != nil && t.k != K_CLOSURE && i < vec_len(t.args) { ck_settle(vec_get(t.args, i)); i = i + 1; }
+}
 func ck_lookup_method(t *RT, name *u8, at *RN, targs *u8) *RMethod {
     var steps *u8 = vec_new(2);
     var u *RT = rt_shallow(t);
+    // A bound may still owe this type's parts: `a.cmp(b)` on `&_` must not take `&_` itself.
+    if u.k != K_OPAQUE && vec_len(rt_obs) > 0 && !rt_ground(u) { rt_solve(false); u = rt_shallow(u); }
     while true {
+        if u.k == K_OPAQUE { rt_solve(false); ck_settle(u); u = rt_shallow(u); }
         if u.k == K_VAR && u.n == 0 { rt_solve(false); u = rt_shallow(u); if u.k == K_VAR { rt_error_at(at, rt_quoted("type must be known before calling", name)); } }
         var m *RMethod = ck_step(u, name, steps, at, targs);
         if m != nil { return m; }

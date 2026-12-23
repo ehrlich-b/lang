@@ -433,12 +433,18 @@ func rt_generic_args(def *RN, seg *RN, env *REnv) *u8 {
     return out;
 }
 // The trait that bounds a parameter named `name` and has an associated type `assoc`.
+// The bound that named the trait itself, when no supertrait came between: its
+// arguments belong to the associated type too, as in `I::Out` with `I: Get<T>`.
+var rt_scan_found *RN = nil;
 func rt_scan_bounds(l *u8, assoc *u8, env *REnv) *RN {
     var i i64 = 0;
     while l != nil && i < vec_len(l) {
         var b *RN = vec_get(l, i);
         var tr *RN = rt_trait(b, env);
-        if tr != nil { tr = rt_assoc_owner(tr, assoc); if tr != nil { return tr; } }
+        if tr != nil {
+            var own *RN = rt_assoc_owner(tr, assoc);
+            if own != nil { rt_scan_found = nil; if own == tr { rt_scan_found = b; } return own; }
+        }
         i = i + 1;
     }
     return nil;
@@ -535,7 +541,11 @@ func rt_type(n *RN, env *REnv) *RT {
             var item *RN = rt_find_item(env.impl, N_TYPE, second.name);
             if item != nil { return rt_type(item.b, env); }
         }
-        if env.trait != nil { return rt_project(env.self, rt_assoc_owner(env.trait, second.name), nil, second.name, n); }
+        if env.trait != nil {
+            var owner *RN = rt_assoc_owner(env.trait, second.name);
+            if owner == env.trait { return rt_project(env.self, owner, env.targs, second.name, n); }
+            return rt_project(env.self, owner, nil, second.name, n);
+        }
         return rt_project(env.self, nil, nil, second.name, n);
     }
     var bound *RT = rt_env_find(env, seg.name);
@@ -544,7 +554,9 @@ func rt_type(n *RN, env *REnv) *RT {
         var tr *RN = rt_bound_trait(env.owner, seg.name, second.name, env);
         if tr == nil { tr = rt_bound_trait(env.impl, seg.name, second.name, env); }
         if tr == nil { tr = rt_bound_trait(env.trait, seg.name, second.name, env); }
-        return rt_project(bound, tr, nil, second.name, n);
+        var given *u8 = nil;
+        if tr != nil && rt_scan_found != nil && vec_len(tr.l2) > 0 { given = rt_trait_args(tr, rt_scan_found, env, bound); }
+        return rt_project(bound, tr, given, second.name, n);
     }
     var def *RN = rt_resolve(env.mod, n.l, 0, count, false, n, false);
     if def == nil && count == 1 {
@@ -739,6 +751,16 @@ func rt_impl_may(impl *RN, t *RT) bool {
 // Match an impl to a type. Returns its environment, with bindings left on the trail.
 // strict is 2 when a bound that is still open should count as a match.
 var rt_maybe i64 = 0;
+func rt_may_be_unsized(impl *RN, g *RN) bool {
+    if g.n == 1 { return true; }
+    var i i64 = 0;
+    while impl.l3 != nil && i < vec_len(impl.l3) {
+        var p *RN = vec_get(impl.l3, i);
+        if p.n == 1 && p.a.k == NT_PATH && streq(rt_seg_name(p.a.l, 0, false), g.name) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
 func rt_match(impl *RN, self *RT, targs *u8, commit bool, at *RN) *REnv {
     self = rt_shallow(self);
     if !rt_impl_may(impl, self) { return nil; }
@@ -753,6 +775,12 @@ func rt_match(impl *RN, self *RT, targs *u8, commit bool, at *RN) *REnv {
         env.trait = rt_trait(impl.a, env);
         env.targs = rt_trait_args(env.trait, impl.a, env, env.self);
         if targs != nil && !rt_unify_all(env.targs, targs) { return nil; }
+    }
+    i = 0;
+    while i < vec_len(impl.l2) {
+        var g *RN = vec_get(impl.l2, i);
+        if g.flag != 1 && rt_unsized(vec_get(env.types, i)) && !rt_may_be_unsized(impl, g) { return nil; }
+        i = i + 1;
     }
     if commit { rt_bounds_of(impl, env, at); return env; }
     var j i64 = 0;
@@ -972,7 +1000,10 @@ func rt_solve1(o *ROb, final bool) bool {
         var i i64 = 0;
         while i < vec_len(o.seg.l2) {
             var a *RN = vec_get(o.seg.l2, i);
-            var got *RT = rt_project(t, rt_assoc_owner(o.trait, a.name), nil, a.name, o.at);
+            var owner *RN = rt_assoc_owner(o.trait, a.name);
+            var given *u8 = nil;
+            if owner == o.trait { given = o.args; }
+            var got *RT = rt_project(t, owner, given, a.name, o.at);
             var want *RT = rt_type(a.b, o.env);
             if !rt_unify(want, got) { rt_mismatch(o.at, want, got); }
             i = i + 1;

@@ -1003,7 +1003,9 @@ func lo1(n *RN) *u8 {
     if k == N_CALL {
         if n.flag == 7 { return lo_intrinsic(n); }
         if n.v != nil { return lo_callee(n.v, lo_args(n.l, ast_vec()), n); }
-        var f *u8 = lo(n.a);
+        // A call runs the callable where it is, so a closure keeps what it changes.
+        var f *u8 = nil;
+        if n.a.adj == nil && lo_is_place(n.a) { f = lo_tmp(lo_ld(lo_addr(n.a))); } else { f = lo(n.a); }
         return lo_call_value(n.a.ty, f, lo_args(n.l, ast_vec()), n);
     }
     if k == N_MCALL {
