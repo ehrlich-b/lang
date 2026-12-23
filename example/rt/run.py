@@ -95,14 +95,15 @@ class Anthropic:
         """Build the standard library once, as a dev build, for every program to link."""
         for crate, below in LIBRARY.items():
             at, root = self.work / crate, self.root / f"library/{crate}/src/lib.rt"
-            if Path(f"{at}.rts").exists():
+            done = Path(f"{at}.done")
+            if done.exists():
                 continue
             uses = [word for dep in below for word in
                     ("--interface", self.work / f"{dep}.rti", "--codegen-interface", self.work / f"{dep}.rtc")]
             self.step("interface", crate, f"{at}.rti", *uses, "--codegen-output", f"{at}.rtc", root)
             self.step("bodies", crate, f"{at}.rtb", *uses, "--export-output", f"{at}.rtg", root)
-            self.step("object", crate, f"{at}.part", f"{at}.rtb", *(self.work / f"{dep}.rtg" for dep in below))
-            os.replace(f"{at}.part", f"{at}.rts")
+            self.step("object", crate, f"{at}.rts", f"{at}.rtb", *(self.work / f"{dep}.rtg" for dep in below))
+            done.touch()
 
     def build(self, name, source, output):
         crate = re.sub(r"\W", "_", name.rsplit("/", 1)[-1])
@@ -180,8 +181,14 @@ def main():
         anthropic = None
         if use_anthropic:
             anthropic = Anthropic(snapshot, work / "anthropic", jobs)
-            anthropic.library()
-            print("reference: programs built by Anthropic's compiler, with their proofs skipped (`rattle build --unproved`)")
+            try:
+                anthropic.library()
+                print("reference: programs built by Anthropic's compiler, with their proofs skipped (`rattle build --unproved`)")
+            except RuntimeError as error:
+                if args.reference == "anthropic":
+                    raise
+                anthropic = None
+                print(f"reference: the results that the snapshot records, as Anthropic's compiler failed on its library: {error}")
         else:
             print("reference: the results that the snapshot records, as Anthropic's compiler is "
                   + ("not asked for" if built else "not built"))
