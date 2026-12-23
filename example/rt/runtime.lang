@@ -443,6 +443,7 @@ func rr_fcmp_wide(op i64, a i64, b i64) i64 {
     return __core_numeric("le", "i64", "f64", x, y);
 }
 func rr_fcmp(k i64, op i64, a i64, b i64) i64 { return rr_fcmp_wide(op, rr_wide(k, a), rr_wide(k, b)); }
+func rr_nan(k i64) i64 { if k == 32 { return 2143289344; } return 9221120237041090560; }
 func rr_fsign(k i64, v i64) i64 { return rr_lshr(v, k - 1); }
 func rr_trunc(v i64) i64 {
     var e i64 = ((v >> 52) & 2047) - 1023;

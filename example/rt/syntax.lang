@@ -279,6 +279,21 @@ func rpat_lit() *RN {
     n.a = rprimary();
     return n;
 }
+func ror_binds(p *RN, inside bool) bool {
+    // Whether p holds a `|` pattern that binds a name.
+    if p == nil { return false; }
+    if p.k == P_ID && inside && *p.name >= 'a' { return true; }
+    if p.k == P_OR { inside = true; }
+    if (p.k == P_REF || p.k == P_ID) && ror_binds(p.a, inside) { return true; }
+    var i i64 = 0;
+    while p.l != nil && (p.k == P_OR || p.k == P_TUP || p.k == P_TS || p.k == P_SLICE || p.k == P_ST) && i < vec_len(p.l) {
+        var q *RN = vec_get(p.l, i);
+        if p.k == P_ST { q = q.a; }
+        if ror_binds(q, inside) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
 func rpat() *RN {
     rgot("|");
     var first *RN = rpat1();
@@ -641,7 +656,7 @@ func rmacro_call() *RN {
 
 // macro_rules! by token substitution. Each rule is matcher tokens and body tokens.
 struct RRule { m *u8; body *u8; }
-struct RBind { name *u8; toks *u8; reps *u8; }     // reps holds one vector of RBind per repetition
+struct RBind { name *u8; toks *u8; reps *u8; block i64; }     // reps holds one vector of RBind per repetition
 
 func rtake_group(out *u8) void {
     // Push the tokens inside a balanced group onto out.
@@ -699,6 +714,7 @@ func rfragment(kind *u8, toks *u8, i i64) i64 {
     if streq(kind, "block") { if !rtok_is(toks, i, "{") { return 0 - 1; } return rgroup_end(toks, i) + 1; }
     if streq(kind, "literal") {
         if rtok_is(toks, i, "-") { return i + 2; }
+        if rtok_is(toks, i, "(") && rtok_is(toks, i + 2, ")") && rfragment("literal", toks, i + 1) == i + 2 { return i + 3; }
         if t.k == T_INT || t.k == T_FLOAT || t.k == T_STR || t.k == T_CHAR || t.k == T_BYTE || t.k == T_BSTR || streq(t.t, "true") || streq(t.t, "false") { return i + 1; }
         return 0 - 1;
     }
@@ -742,7 +758,7 @@ func rmatch(m *u8, mi i64, me i64, toks *u8, binds *u8) bool {
                 if rtok_is(m, op, "?") { break; }
             }
             if rtok_is(m, op, "+") && vec_len(rounds) == 0 { return false; }
-            var r *RBind = calloc(1, 24);
+            var r *RBind = calloc(1, 32);
             r.reps = rounds;
             vec_push(binds, r);
             mi = op + 1;
@@ -753,9 +769,12 @@ func rmatch(m *u8, mi i64, me i64, toks *u8, binds *u8) bool {
             var kind *RTok = vec_get(m, mi + 3);
             var end i64 = rfragment(kind.t, toks, rmatch_at);
             if end < 0 { return false; }
-            var b *RBind = calloc(1, 24);
+            var b *RBind = calloc(1, 32);
             b.name = name.t; b.toks = vec_new(4);
-            var wrap bool = streq(kind.t, "expr") && end > rmatch_at + 1;
+            // Parentheses keep an expression whole, also against a later macro's own tokens.
+            var only *RTok = vec_get(toks, rmatch_at);
+            var wrap bool = streq(kind.t, "expr") && (end > rmatch_at + 1 || only.k != T_STR);
+            if streq(kind.t, "block") { b.block = 1; }
             if wrap { var o *RTok = calloc(1, 72); o.k = T_P; o.t = "("; o.src = 1; vec_push(b.toks, o); }
             while rmatch_at < end { vec_push(b.toks, vec_get(toks, rmatch_at)); rmatch_at = rmatch_at + 1; }
             if wrap { var o *RTok = calloc(1, 72); o.k = T_P; o.t = ")"; o.src = 1; vec_push(b.toks, o); }
@@ -832,6 +851,10 @@ func rsubst(body *u8, bi i64, be i64, binds *u8, out *u8) void {
             if streq(name.t, "crate") { vec_push(out, name); bi = bi + 2; continue; }
             var b *RBind = rfind_bind(binds, name.t);
             if b == nil { rt_refuse(rt_quoted("macro variable", name.t)); }
+            if b.block == 1 && vec_len(out) > 0 {
+                var last *RTok = vec_get(out, vec_len(out) - 1);
+                if last.k == T_ID || streq(last.t, ">") || streq(last.t, ">>") { rt_refuse(rt_quoted("block fragment right after a name, macro variable", name.t)); }
+            }
             var i i64 = 0;
             while i < vec_len(b.toks) { vec_push(out, vec_get(b.toks, i)); i = i + 1; }
             bi = bi + 2;
@@ -1103,6 +1126,7 @@ func rpostfix(a *RN) *RN {
         } else if ris("[") {
             rstep();
             var n *RN = rt_new(N_INDEX, a.s, a.e, a.src);
+            if ris("{") { rno("block as an index"); }
             n.a = a; n.b = rexpr();
             rwant("]");
             a = rend(n);
@@ -1399,11 +1423,18 @@ func rprimary() *RN {
         rstep();
         n.k = N_MATCH; n.a = rcond(); n.l = vec_new(8);
         rwant("{");
+        var alt i64 = 0; var alts i64 = 1; var arm_at i64 = 0;
         while !ris("}") {
             rattrs();
+            if alt == 0 { arm_at = rp.i; alts = 1; } else { rp.i = arm_at; }
             var arm *RN = rnode(N_ARM);
             arm.a = rpat();
-            if rgot("if") { arm.b = rcond_chain(); }
+            if ris("if") {
+                // A guard is tried for every alternative that matches, so each becomes an arm.
+                if arm.a.k == P_OR { alts = vec_len(arm.a.l); arm.a = vec_get(arm.a.l, alt); }
+                if ror_binds(arm.a, false) { rno("guard after a nested `|` that binds names"); }
+                rstep(); arm.b = rcond_chain();
+            }
             rwant("=>");
             var saved i64 = rno_struct;
             rno_struct = 0;
@@ -1412,6 +1443,9 @@ func rprimary() *RN {
             else { arm.c = rassign(); }
             rno_struct = saved;
             vec_push(n.l, rend(arm));
+            alt = alt + 1;
+            if alt < alts { continue; }
+            alt = 0;
             if !rgot(",") && !ris("}") && !block { rwant(","); }
         }
         rwant("}");
@@ -1830,6 +1864,7 @@ func rd_shape(sb *StringBuilder, n *RN, v *RN, prefix *u8) void {
     }
     sb_str(sb, "}");
 }
+var rd_total i64 = 0;
 func rderive1(out *u8, n *RN, what *u8) void {
     var sb *StringBuilder = sb_new();
     var tr *u8 = str_concat("::std::__d::", what);
@@ -1876,6 +1911,14 @@ func rderive1(out *u8, n *RN, what *u8) void {
         sb_str(sb, "} }");
     } else if streq(what, "Ord") || streq(what, "PartialOrd") {
         var partial bool = streq(what, "PartialOrd");
+        if partial && rd_total == 1 && !rd_has_types(n) {
+            // Next to a derived Ord, and with no type parameters, it is that order.
+            sb_str(sb, "fn partial_cmp(&self, other: &Self) -> ::std::__d::Option<::std::__d::Ordering> { ::std::__d::Option::Some(::std::__d::Ord::cmp(self, other)) } }");
+            var saved *RP = rquote_begin(sb_finish(sb), nil);
+            ritems(out, T_EOF);
+            rp = saved;
+            return;
+        }
         if partial { sb_str(sb, "fn partial_cmp(&self, other: &Self) -> ::std::__d::Option<::std::__d::Ordering> { match (self, other) { "); }
         else { sb_str(sb, "fn cmp(&self, other: &Self) -> ::std::__d::Ordering { match (self, other) { "); }
         while i < vec_len(variants) {
@@ -1957,8 +2000,16 @@ func rderive1(out *u8, n *RN, what *u8) void {
     ritems(out, T_EOF);
     rp = saved;
 }
+func rd_has_types(n *RN) bool {
+    var i i64 = 0;
+    while i < vec_len(n.l2) { var g *RN = vec_get(n.l2, i); if g.flag != 1 { return true; } i = i + 1; }
+    return false;
+}
 func rderive(out *u8, n *RN, derives *u8) void {
     var i i64 = 0;
+    rd_total = 0;
+    while i < vec_len(derives) { if streq(vec_get(derives, i), "Ord") { rd_total = 1; } i = i + 1; }
+    i = 0;
     while i < vec_len(derives) {
         var d *u8 = vec_get(derives, i);
         if streq(d, "Clone") || streq(d, "Copy") || streq(d, "PartialEq") || streq(d, "Eq") || streq(d, "PartialOrd") ||
