@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+// refused: 4:18: unsupported construct: named impl
+struct A;
+impl Clone for A as Other { fn clone(&self) -> A { A } }
+fn main() {}

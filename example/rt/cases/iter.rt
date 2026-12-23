@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+struct Fib { a: u64, b: u64 }
+impl Iterator for Fib { type Item = u64; fn next(&mut self) -> Option<u64> { let r = self.a; self.a = self.b; self.b += r; Some(r) } }
+struct Stack<T> { items: Vec<T> }
+impl<T: Clone> Stack<T> { fn new() -> Self { Stack { items: Vec::new() } } fn push(&mut self, t: T) -> &mut Self { self.items.push(t); self } fn iter(&self) -> impl Iterator<Item = &T> + '_ { self.items.iter().rev() } }
+impl<T> IntoIterator for Stack<T> { type Item = T; type IntoIter = std::iter::Rev<std::vec::IntoIter<T>>; fn into_iter(self) -> Self::IntoIter { self.items.into_iter().rev() } }
+fn main() {
+    println!("{:?}", Fib { a: 0, b: 1 }.skip(3).step_by(2).take(5).collect::<Vec<_>>()); println!("{}", Fib { a: 0, b: 1 }.take_while(|&x| x < 100).filter(|x| x % 2 == 0).sum::<u64>());
+    let v = vec![5, 3, 8, 1, 9, 2]; println!("{:?} {:?} {:?}", v.iter().position(|&x| x == 8), v.iter().max_by_key(|&&x| (x % 5, x)), v.iter().min_by(|a, b| (*a % 3).cmp(&(*b % 3))));
+    let mut w = v.clone(); w.sort(); println!("{:?}", w); w.sort_by(|a, b| b.cmp(a)); println!("{:?}", w); w.sort_by_key(|&x| Reverse(x % 3)); println!("{:?}", w); w.reverse(); w.dedup(); w.retain(|x| x % 2 == 1); println!("{:?}", w);
+    for (i, w) in v.windows(3).enumerate() { print!("{}:{} ", i, w.iter().sum::<i32>()); } println!(); for c in v.chunks(4) { print!("{:?} ", c); } println!();
+    let (a, b): (Vec<i32>, Vec<i32>) = v.iter().partition(|&&x| x > 4); println!("{:?} {:?}", a, b); let (c, d): (Vec<&i32>, Vec<i32>) = v.iter().map(|x| (x, x * x)).unzip(); println!("{:?} {:?}", c, d);
+    println!("{:?}", v.iter().zip("abc".chars()).map(|(a, b)| format!("{a}{b}")).collect::<Vec<_>>().join(",")); println!("{:?}", v.iter().scan(0, |s, &x| { *s += x; Some(*s) }).collect::<Vec<_>>());
+    println!("{:?}", vec![vec![1, 2], vec![], vec![3]].into_iter().flatten().collect::<Vec<i32>>()); println!("{:?}", (1..4).flat_map(|x| (0..x).map(move |y| x * y)).collect::<Vec<_>>()); println!("{:?}", ["1", "2", "x"].iter().map(|s| s.parse::<i32>()).collect::<Result<Vec<_>, _>>().is_err()); println!("{:?}", ["1", "2"].iter().map(|s| s.parse::<i32>().ok()).collect::<Option<Vec<_>>>());
+    let mut s = Stack::new(); s.push(1).push(2).push(3); println!("{:?}", s.iter().map(|x| x * 10).collect::<Vec<_>>()); for x in s { print!("{x} "); } println!();
+    let mut p = "12+34*5".chars().peekable(); let mut out = vec![]; while let Some(c) = p.next() { if c.is_ascii_digit() { let mut n = c.to_digit(10).unwrap(); while let Some(d) = p.peek().and_then(|c| c.to_digit(10)) { n = n * 10 + d; p.next(); } out.push(n.to_string()); } else { out.push(c.to_string()); } } println!("{:?}", out);
+    let mut m = BTreeMap::new(); for w in "the cat the dog a cat the".split(' ') { *m.entry(w).or_insert(0) += 1; } println!("{:?} {:?} {}", m, m.get("cat"), m["the"]); for (k, v) in &mut m { *v *= k.len(); } println!("{:?} {:?}", m.keys().collect::<Vec<_>>(), m.values().sum::<usize>()); println!("{:?}", m.iter().next_back()); m.remove("a"); println!("{} {}", m.len(), m.contains_key("a"));
+    let set: BTreeSet<char> = "hello".chars().collect(); println!("{:?} {}", set, set.contains(&'l')); let mut q: VecDeque<i32> = (1..=3).collect(); q.push_front(0); q.push_back(4); println!("{:?} {:?} {:?} {}", q.pop_front(), q.pop_back(), q, q[1]); println!("{:?}", q.iter().rev().collect::<Vec<_>>());
+    println!("{} {}", (1..=3).any(|x| x == 3), (1..=3).all(|x| x < 3)); println!("{:?} {:?}", (0..10).rev().step_by(3).collect::<Vec<_>>(), ('a'..='e').collect::<String>()); println!("{:?}", v.iter().copied().reduce(|a, b| a.max(b))); println!("{:?} {:?}", v.first(), v.get(10)); println!("{:?} {:?}", v.iter().rev().skip_while(|x| **x != 1).collect::<Vec<_>>(), v.last());
+    println!("{:?}", std::iter::successors(Some(1u32), |x| if *x < 100 { Some(x * 3) } else { None }).collect::<Vec<_>>()); println!("{:?}", std::iter::repeat("ab").take(3).collect::<String>()); println!("{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().concat()); println!("{:?}", v[1..4].iter().chain(&v[..1]).cloned().collect::<Vec<i32>>()); let mut it = v.iter(); it.next(); println!("{:?} {}", it.nth(1), it.len()); println!("{:?}", v.iter().enumerate().rev().next()); println!("{:?}", [3, 1, 2].iter().min_by_key(|x| **x));
+    let mut z = vec![1, 2, 3, 4, 5]; z.drain(1..3); println!("{:?}", z); z.insert(1, 9); z.swap(0, 2); z.truncate(3); z.extend([7, 7]); println!("{:?}", z); let y = z.split_off(3); println!("{:?} {:?} {:?}", z, y, z.iter().rposition_ok()); 
+}
+trait R { fn rposition_ok(self) -> bool; } impl<I: Iterator> R for I { fn rposition_ok(self) -> bool { true } }

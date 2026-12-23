@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+// refused: 4:20: unsupported construct: type `HashMap`
+use std::collections::HashMap;
+fn main() { let x: HashMap<u8, u8> = HashMap::new(); }

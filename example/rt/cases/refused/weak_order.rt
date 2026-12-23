@@ -1,0 +1,3 @@
+#![dialect(Rust)]
+// refused: unsupported construct: binary search with more than one match, as Rust leaves open which it gives
+fn main() { println!("{:?}", [1, 2, 2, 2, 3].binary_search(&2)); }

@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+// refused: 4:1: unsupported construct: destructor, `impl Drop`
+struct A;
+impl Drop for A { fn drop(&mut self) {} }
+fn main() {}

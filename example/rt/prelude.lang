@@ -245,6 +245,7 @@ impl<T: Deref> Option<T> { pub fn as_deref(&self) -> Option<&T::Target> { match 
 pub struct OptionIter<T> { item: Option<T> }
 impl<T> Iterator for OptionIter<T> { type Item = T; fn next(&mut self) -> Option<T> { self.item.take() } }
 impl<T> IntoIterator for Option<T> { type Item = T; type IntoIter = OptionIter<T>; fn into_iter(self) -> OptionIter<T> { OptionIter { item: self } } }
+impl<T> IntoIterator for &mut Option<T> { type Item = &mut T; type IntoIter = OptionIter<&mut T>; fn into_iter(self) -> OptionIter<&mut T> { OptionIter { item: self.as_mut() } } }
 impl<T> IntoIterator for &Option<T> { type Item = &T; type IntoIter = OptionIter<&T>; fn into_iter(self) -> OptionIter<&T> { self.iter() } }
 impl<T> From<T> for Option<T> { fn from(value: T) -> Option<T> { Some(value) } }
 
@@ -927,7 +928,15 @@ impl<T> [T] {
         }
     }
     pub fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) { self.sort_by(|a, b| f(a).cmp(&f(b))) }
-    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, f: F) -> Result<usize, usize> { __refuse("binary_search, whose choice among equals is unspecified") }
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, mut f: F) -> Result<usize, usize> {
+        let mut low = 0; let mut high = self.len();
+        while low < high { let mid = low + (high - low) / 2; if f(&self[mid]) == Ordering::Less { low = mid + 1; } else { high = mid; } }
+        if low == self.len() || f(&self[low]) != Ordering::Equal { return Err(low); }
+        if low + 1 < self.len() && f(&self[low + 1]) == Ordering::Equal { __refuse("binary search with more than one match, as Rust leaves open which it gives") }
+        Ok(low)
+    }
+    pub fn binary_search(&self, x: &T) -> Result<usize, usize> where T: Ord { self.binary_search_by(|y| y.cmp(x)) }
+    pub fn binary_search_by_key<B: Ord, F: FnMut(&T) -> B>(&self, b: &B, mut f: F) -> Result<usize, usize> { self.binary_search_by(|y| f(y).cmp(b)) }
 }
 impl<T: Ord> [T] { pub fn sort(&mut self) { self.sort_by(|a, b| a.cmp(b)) } pub fn sort_unstable(&mut self) { self.sort_by(|a, b| a.cmp(b)) } }
 impl<T: PartialEq> [T] {
@@ -1112,8 +1121,12 @@ impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> { fn next_back(&mut 
 impl<I: ExactSizeIterator + DoubleEndedIterator> ExactSizeIterator for Rev<I> { fn len(&self) -> usize { self.iter.len() } }
 #[derive(Clone)] pub struct Take<I> { iter: I, n: usize }
 impl<I: Iterator> Iterator for Take<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { if self.n == 0 { return None; } self.n -= 1; self.iter.next() } }
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I> { fn next_back(&mut self) -> Option<I::Item> { if self.n == 0 { return None; } let len = self.iter.len(); if len > self.n { self.iter.nth_back(len - self.n - 1)?; } let x = self.iter.next_back(); self.n = if len < self.n { len } else { self.n }; if self.n > 0 { self.n -= 1; } x } }
+impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> { fn len(&self) -> usize { let n = self.iter.len(); if n < self.n { n } else { self.n } } }
 #[derive(Clone)] pub struct Skip<I> { iter: I, n: usize }
 impl<I: Iterator> Iterator for Skip<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { while self.n > 0 { self.n -= 1; self.iter.next()?; } self.iter.next() } }
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> { fn next_back(&mut self) -> Option<I::Item> { if self.iter.len() > self.n { self.iter.next_back() } else { None } } }
+impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> { fn len(&self) -> usize { let n = self.iter.len(); if n > self.n { n - self.n } else { 0 } } }
 #[derive(Clone)] pub struct StepBy<I> { iter: I, step: usize, first: bool }
 impl<I: Iterator> Iterator for StepBy<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { if self.first { self.first = false; return self.iter.next(); } self.iter.nth(self.step) } }
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<I> {

@@ -1,0 +1,3 @@
+#![dialect(Rust)]
+// refused: 3:21: unsupported construct: std or associated type `fs`
+fn main() { let x = std::fs::read("x"); }

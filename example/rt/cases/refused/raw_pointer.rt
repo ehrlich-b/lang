@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+// refused: 3:9: unsupported construct: raw pointer type
+fn f(p: *const u8) {}
+fn main() {}

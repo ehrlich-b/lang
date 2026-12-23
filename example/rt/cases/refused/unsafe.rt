@@ -1,0 +1,3 @@
+#![dialect(Rust)]
+// refused: 3:24: unsupported construct: unsafe block
+fn main() { let x = 1; unsafe { x; } }

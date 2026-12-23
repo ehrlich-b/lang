@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+use std::fmt;
+struct V(f64, f64);
+impl fmt::Display for V { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { if let Some(p) = f.precision() { write!(f, "<{:.*}, {:.*}>", p, self.0, p, self.1) } else { write!(f, "<{}, {}>", self.0, self.1) } } }
+struct N(&'static str); impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.pad(self.0) } }
+#[derive(Debug, Clone, Default)] struct S { a: i32, b: Option<String>, c: Vec<(u8, char)>, d: () }
+#[derive(Debug)] struct U; #[derive(Debug)] struct T1(i32); #[derive(Debug)] enum E { X, Y(i32, String), Z { q: f32 } }
+fn main() {
+    println!("[{:5}] [{:<5}] [{:>5}] [{:^5}] [{:*^7}] [{:05}] [{:+}] [{:#x}] [{:#010b}] [{:X}] [{:o}]", 42, 42, 42, 42, 42, -42, 42, 255, 5, 48879, 8);
+    println!("[{:5}] [{:>5}] [{:^5}] [{:-<6}] [{:.2}] [{:>6.3}]", "ab", "ab", "ab", "ab", "abcdef", "abcdef");
+    println!("{} {} {} {} {} {}", 1.0, 0.1 + 0.2, 1e21, 1.5e-7, f64::MAX, f64::MIN_POSITIVE);
+    println!("{:?} {:?} {:?} {:?} {:?} {:?}", 1.0, 0.1f32, 1e16, 1e15, 1e-5, 1.234e-7);
+    println!("{:.0} {:.0} {:.0} {:.1} {:.3} {:8.2} {:<8.2}| {:+.1} {:08.3}", 0.5, 1.5, 2.5, 0.25, 1.0005, 3.14159, 2.0, 1.0, -3.14159);
+    println!("{} {} {} {:?} {:?} {:5}|{:<5}|", f64::INFINITY, -f64::INFINITY, f64::NAN, -0.0, 0.0f32, f64::NAN, true);
+    println!("{} {:.1} {:>12} {:>12.1}", V(1.0, 2.5), V(1.0, 2.55), V(1.0, 2.0), N("abc")); println!("[{:>6}] [{:<6}] [{:^6}]", N("abc"), N("abc"), N("abc"));
+    let s = S { a: -1, b: Some("q\"\n\t\\'é".into()), c: vec![(1, 'x'), (2, '\'')], d: () }; println!("{:?}", s); println!("{:#?}", s); println!("{:?}", S::default());
+    println!("{:?} {:?} {:?} {:?} {:?}", U, T1(3), E::X, E::Y(1, "s".into()), E::Z { q: 1.5 }); println!("{:#?} {:#?} {:#?}", U, T1(3), E::Y(1, "s".into()));
+    println!("{:?} {:?} {:?} {:?}", (1,), (1, "a", 'c'), [Some(1), None], vec![vec![1.0, 2.5], vec![]]); println!("{:#?}", (1, vec![1, 2], Vec::<i32>::new()));
+    println!("{0} {1} {0} {name} {name:?} {w:>1$}", 1, 4, name = "n", w = 7); let width = 6; let prec = 2; println!("[{:width$.prec$}] [{:>1$}] [{:.*}] [{:>w$}]", 1.23456, 8, 3, 9.87654321, "r", w = 4);
+    println!("{{}} {:?} {:?}", "tab\t", '\n'); println!("{:5}|{:<5}|{:>5}|{:^5}|", 'c', 'c', 'c', 'c');
+    println!("{:?} {:?}", "a\u{7f}\u{1b}", String::from("ü")); println!("{:3}|{:<3}|{:03}", -5i8, -5i64, 7u64); println!("{}", i64::MIN); println!("{:x} {:b}", -1i8, -2i8);
+    let v: Vec<String> = (1..4).map(|i| format!("{i:02}")).collect(); println!("{}", v.join("-")); eprintln!("err"); print!("no newline"); println!(); println!("{}", format_args!("{}-{}", 1, 2));
+    println!("{:?} {:?}", f32::MAX, 16777216.0f32); println!("{} {}", 0.3f32, 0.3f32 as f64);
+}

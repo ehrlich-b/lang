@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+// refused: 3:23: unsupported construct: generic associated type
+trait Family { type Of<T>; }
+fn main() {}

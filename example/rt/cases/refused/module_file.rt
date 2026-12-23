@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+// refused: 3:1: unsupported construct: module in another file `other`
+mod other;
+fn main() {}

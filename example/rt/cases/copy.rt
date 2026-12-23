@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+#[derive(Clone, Copy, Debug, PartialEq)] struct P { x: i32, a: [u8; 3] }
+#[derive(Clone, Debug)] struct Q { p: P, v: Vec<P>, s: String }
+#[derive(Clone, Copy, Debug)] enum E { A(P), B { t: (i32, [i32; 2]) }, C }
+fn bump(mut p: P) -> P { p.x += 1; p.a[0] = 9; p }
+fn main() {
+    let mut a = P { x: 1, a: [1, 2, 3] };
+    let b = a; a.x = 5; a.a[1] = 7; println!("{:?} {:?} {}", a, b, a == b);
+    let c = bump(a); println!("{:?} {:?}", a, c);
+    let mut arr = [a; 3]; arr[0].x = 100; arr[1].a[2] = 50; println!("{:?} {:?}", arr, a);
+    let mut grid = [[0u8; 3]; 2]; grid[0][1] = 1; let g2 = grid; grid[0][1] = 2; println!("{:?} {:?}", grid, g2);
+    let mut q = Q { p: a, v: vec![a, b], s: "hi".to_string() }; let q2 = q.clone(); q.v[0].x = -1; q.p.a[0] = 0; q.s.push('!'); println!("{:?}\n{:?}", q, q2);
+    let mut t = (a, 1); let u = t; t.0.x = 77; t.1 += 1; println!("{:?} {:?}", t, u);
+    let mut e = E::A(a); let f = e; if let E::A(ref mut p) = e { p.x = 0; } println!("{:?} {:?}", e, f);
+    e = E::B { t: (1, [2, 3]) }; let g = e; if let E::B { t } = &mut e { t.1[0] = 9; } println!("{:?} {:?} {:?}", e, g, E::C);
+    let mut v = vec![[1, 2]; 2]; let w = v[0]; v[0][0] = 5; println!("{:?} {:?}", v, w);
+    let mut o = Some(a); let o2 = o; if let Some(p) = o.as_mut() { p.x = 42; } println!("{:?} {:?}", o, o2);
+    let (mut m, n) = (a, a); m.x = 1000; println!("{} {}", m.x, n.x);
+    let r = &a; let mut d = *r; d.a[0] = 200; println!("{:?} {:?}", r, d);
+    for mut x in [a, b] { x.x *= 2; print!("{} ", x.x); } println!("{}", a.x);
+    let s = &mut arr[1]; s.x = 3; *s = P { x: s.x + 1, ..*s }; println!("{:?}", arr[1]);
+    let z = [a, b].map(|p| p.x); println!("{:?}", z);
+}

@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+// refused: 3:6: unsupported construct: ghost or level parameter
+fn f<level l>() {}
+fn main() {}

@@ -3,7 +3,7 @@
 Anthropic's Rattle is a Rust-like, dependently typed language: programs in `.rt`, proofs in `.antt` (AnTT), and theorems about the machine code that comes out. It is not our own language of 12/20, which is also called Rattle and lives in `example/rattle/`.
 This page covers [github.com/anthropics/rattle](https://github.com/anthropics/rattle) at commit `3237c149` (main, 12/17/2026, Apache-2.0), and no example of it is copied here.
 
-The reader in [`example/rt/`](../example/rt/README.md) compiles an executable subset of `.rt` to native programs. **It checks no contract and proves nothing.** A program that it builds has only its run-time checks: overflow, bounds, `unwrap`, division, `RefCell` borrows. It also doesn't check borrows, moves or visibility, so it accepts some programs that Anthropic's compiler rejects.
+The reader in [`example/rt/`](../example/rt/README.md) compiles an executable subset of `.rt` to native programs. **It checks no contract and proves nothing.** A program that it builds has only its run-time checks: overflow, bounds, `unwrap` and division. It also doesn't check borrows, moves or visibility, so it accepts some programs that Anthropic's compiler rejects.
 
 ## What lang compiles first
 
@@ -11,7 +11,7 @@ The reader in [`example/rt/`](../example/rt/README.md) compiles an executable su
 - **Types:** all integer widths, `f32`, `f64`, `bool`, `char`, tuples, arrays, slices, `str`, references, function pointers, structs, enums, type aliases, const generics.
 - **Functions and traits:** generics compiled once per use, bounds and `where`, default methods, associated types and constants, supertraits, operator traits, `derive`, `dyn Trait`, `impl Trait`, closures.
 - **Code:** `let … else`, `if let` chains, `match` with guards, bindings, ranges and slice patterns, labeled loops and blocks, `?`, checked arithmetic, casts, `macro_rules!`.
-- **Library:** `Option`, `Result`, `Box`, `Rc`, `Cell`, `RefCell`, `String`, `Vec`, `VecDeque`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `BinaryHeap`, iterators, sorting, parsing, `format!` and the `print!` family, `process::exit`.
+- **Library:** the common parts of `Option`, `Result`, `Box`, `Rc`, `Cell`, `String`, `Vec`, `VecDeque`, `BTreeMap`, `BTreeSet`, iterators, sorting, parsing, `format!` and the `print!` family, `process::exit`.
 - **Read and skipped:** `requires`, `ensures`, `io` and other clauses, `prove!`, `spec`, `ghost` blocks and the marks `#[total]`, `#[never_panics]`, `#[unconfined]`.
 
 A panic prints its message to standard error and dies of `SIGILL`, as in Anthropic's builds. Anything else is refused at its line, with the construct's name. A few library cases are found only as the program runs; that stops it with status 120 and the same kind of message.
@@ -21,6 +21,7 @@ A panic prints its message to standard error and dies of `SIGILL`, as in Anthrop
 - **AnTT:** the `.antt` files, contracts, theorems and verdicts, and whatever has meaning only through a proof: `asm fn`, ghost and level parameters, named impls.
 - **More than one file:** other crates, and `mod name;`.
 - **Memory by hand:** `unsafe`, raw pointers, foreign functions, allocators, destructors. A type with `impl Drop` is refused, and memory is never freed.
+- **More of the library:** `RefCell` and `Weak`, which need destructors, and `HashMap`, `HashSet` and `BinaryHeap`.
 - **The system:** threads, atomics, `async`, files, standard input, arguments, raw Linux calls.
 
 ## Every example program
@@ -45,4 +46,4 @@ These are the 170 programs under the snapshot's `rattle/examples`, `rattle/tests
 | Waits | `programs/cp/named` `programs/levels/claim` `programs/levels/printing` `programs/levels/specs` `programs/triples/marks/conditions` | Ghost or level parameters, which exist for the proof |
 | Waits | `programs/by_hand/atomic` `programs/by_hand/block` `programs/by_hand/borrows` `programs/by_hand/clauses` `programs/by_hand/held` `programs/by_hand/lifetime` `programs/by_hand/scan` `programs/by_hand/slice` `programs/by_hand/slots` | Worked examples of proofs by hand: libraries over raw pointers, with no `main` to run |
 
-[`scope_check.py`](../example/rt/scope_check.py) checks this table against the snapshot. [`run.py`](../example/rt/run.py) builds each program in the subset with lang and with Anthropic's compiler, and compares output and exit status.
+[`scope_check.py`](../example/rt/scope_check.py) checks this table against the snapshot. [`run.py`](../example/rt/run.py) builds each program in the subset with lang and with Anthropic's compiler, and compares output and exit status. [`cases.py`](../example/rt/cases.py) runs programs of our own that use each construct above, against `rustc`'s results.

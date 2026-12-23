@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+fn main() {
+    println!("{} {} {} {}", 300i32 as u8, -1i32 as u32, -1i64 as u8, 200u8 as i8); println!("{} {} {}", 3.99 as i32, -3.99f32 as u8, 1e20 as i64); println!("{} {} {}", f64::NAN as i32, u64::MAX as f64, u64::MAX as f32);
+    println!("{} {} {} {}", -7 / 2, -7 % 2, (-7i32).rem_euclid(2), (-7i32).div_euclid(2)); println!("{} {}", 7u64.pow(3), 2f64.powi(-2)); println!("{:?} {:?} {:?}", 250u8.checked_add(10), 250u8.checked_add(5), i32::MIN.checked_div(-1));
+    println!("{} {} {}", 250u8.wrapping_add(10), i32::MAX.wrapping_add(1), i64::MIN.wrapping_sub(1)); println!("{} {} {}", 250u8.saturating_add(10), 5u8.saturating_sub(10), i32::MIN.saturating_sub(1)); println!("{:?} {:?}", i32::MAX.overflowing_add(1), 5u32.overflowing_sub(6));
+    println!("{} {} {} {}", 1u32 << 31, -16i32 >> 2, 0xF0u8 >> 4, 1i64 << 40); println!("{} {} {}", !0u8, !5i32, 6 ^ 3 & 1 | 8); println!("{} {} {} {}", 40u32.leading_zeros(), 40u32.trailing_zeros(), 255u8.count_ones(), 0x12345678u32.rotate_left(8));
+    println!("{} {} {}", u64::MAX / 3, u64::MAX % 10, u64::MAX > 5); println!("{} {}", i64::MAX, u64::MAX); println!("{} {} {}", 'a' as u32, 97u8 as char, ('a' as u8 + 2) as char); println!("{:?} {:?} {:?}", "12".parse::<i32>(), "x".parse::<i32>(), "".parse::<u8>()); println!("{:?} {:?} {:?} {:?}", "256".parse::<u8>(), "-1".parse::<u8>(), "-129".parse::<i8>(), "+7".parse::<i8>());
+    println!("{:?} {:?} {:?} {:?}", "1.5".parse::<f64>(), "abc".parse::<f64>(), "1e3".parse::<f64>(), ".5".parse::<f32>()); println!("{:?} {:?}", u8::try_from(300i32), u8::try_from(30i32)); println!("{}", u8::try_from(300i32).unwrap_err()); let x: i64 = 5i32.into(); println!("{}", x + i64::from(3u8)); println!("{:?}", "true".parse::<bool>());
+    println!("{} {} {}", 10i32.abs_diff(-5) , 3.7f64.round(), (-2.5f64).round()); 
+}

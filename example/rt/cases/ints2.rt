@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+fn main() {
+    println!("{} {} {} {} {}", 2.0f64.sqrt(), 2f32.sqrt(), 1e-320f64.sqrt(), 1e300f64.sqrt(), 0.1f64.sqrt()); println!("{} {} {} {}", -1.5f64.floor(), (-1.5f64).floor(), (-1.5f64).ceil(), (-1.5f64).trunc()); println!("{} {} {}", 5.5 % 2.0, -5.5 % 2.0, 1e10 % 3.7); println!("{} {} {}", 1.0f64.max(f64::NAN), 2.0f64.min(1.0), 5.0f64.clamp(0.0, 1.0)); println!("{:?} {:?}", 1.0.partial_cmp(&2.0), f64::NAN.partial_cmp(&1.0));
+    println!("{} {}", f64::EPSILON, f32::EPSILON); println!("{} {}", 1.0f32 / 3.0, 1.0f64 / 3.0); println!("{} {}", 16777217i32 as f32, 0.1f32 + 0.2f32); println!("{:?}", 1.5f64.to_bits()); println!("{} {}", (0.1f64 + 0.7) * 10.0, 4.35 * 100.0); println!("{} {}", std::f64::consts::PI, 180f64.to_radians());
+    let v = [3u32, 1, 2]; println!("{} {} {:?} {:?}", v.iter().sum::<u32>(), v.iter().product::<u32>(), v.iter().max(), v.iter().min()); let e: Vec<f64> = vec![]; println!("{}", e.iter().sum::<f64>()); println!("{}", (1..=20u64).product::<u64>()); println!("{}", (1..=5).rev().map(|x| x * x).filter(|x| x % 2 == 1).sum::<i32>());
+    println!("{}", 1_000_000i64 * 3); println!("{} {} {}", 0b1010, 0o17, 0xff_u32); println!("{} {} {}", b'a', b'\n', '\u{41}'); println!("{}", usize::MAX); println!("{}", i8::MIN as i32 + i16::MAX as i32); let mut h: u32 = 2166136261; for b in "hash".bytes() { h ^= b as u32; h = h.wrapping_mul(16777619); } println!("{h}"); let mut s: u64 = 12345; for _ in 0..5 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; println!("{s}"); }
+}

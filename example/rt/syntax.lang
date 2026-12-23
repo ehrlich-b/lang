@@ -1170,6 +1170,12 @@ func rpostfix(a *RN) *RN {
                 while *(t.t + dot) != '.' { dot = dot + 1; }
                 var f *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
                 f.a = a; f.name = rt_slice(t.t, 0, dot);
+                if *(t.t + dot + 1) == 0 && rk() == T_INT {
+                    // `$pair.0.$index` in a macro: the float ends at its point.
+                    var g *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
+                    g.a = f; g.name = rstep().t; a = g;
+                    continue;
+                }
                 var g *RN = rt_new(N_FIELDX, a.s, t.e, a.src);
                 g.a = f; g.name = t.t + dot + 1;
                 a = g;

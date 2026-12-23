@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+//! One use of each construct that docs/ANTHROPIC-RATTLE.md names.
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::ops::{Add, Index, Neg};
+use std::rc::Rc;
+
+mod shapes {
+    pub const SIDES: usize = 4;
+    pub static NAME: &str = "square";
+    pub type Grid<T> = [[T; 2]; 2];
+    pub mod inner { pub fn twice(n: i64) -> i64 { super::half(n) * 4 } }
+    fn half(n: i64) -> i64 { n / 2 }
+}
+use shapes::{inner::twice, Grid};
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+struct Point { x: f64, y: f64 }
+impl Add for Point { type Output = Point; fn add(self, o: Point) -> Point { Point { x: self.x + o.x, y: self.y + o.y } } }
+impl Neg for Point { type Output = Point; fn neg(self) -> Point { Point { x: -self.x, y: -self.y } } }
+
+struct Buffer<const N: usize> { items: [u8; N] }
+impl<const N: usize> Buffer<N> { const LEN: usize = N; fn sum(&self) -> u32 { self.items.iter().map(|b| *b as u32).sum() } }
+impl<const N: usize> Index<usize> for Buffer<N> { type Output = u8; fn index(&self, i: usize) -> &u8 { &self.items[i] } }
+
+trait Named { const TAG: char; fn name(&self) -> String; fn shout(&self) -> String { self.name().to_uppercase() } }
+trait Loud: Named { fn twice(&self) -> String { format!("{0}{0}{1}", self.shout(), Self::TAG) } }
+impl Named for Point { const TAG: char = '!'; fn name(&self) -> String { "point".to_string() } }
+impl Loud for Point {}
+
+trait Speak { fn speak(&self) -> String; }
+struct Dog; struct Cat { lives: u8 }
+impl Speak for Dog { fn speak(&self) -> String { "woof".into() } }
+impl Speak for Cat { fn speak(&self) -> String { format!("meow x{}", self.lives) } }
+
+enum Tree { Leaf(i32), Node(Box<Tree>, Box<Tree>) }
+impl Tree { fn sum(&self) -> i32 { match self { Tree::Leaf(n) => *n, Tree::Node(a, b) => a.sum() + b.sum() } } }
+
+#[derive(Debug)]
+enum Problem { Empty, Bad(std::num::ParseIntError) }
+impl From<std::num::ParseIntError> for Problem { fn from(e: std::num::ParseIntError) -> Self { Problem::Bad(e) } }
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Problem::Empty => write!(f, "empty"), Problem::Bad(e) => write!(f, "bad: {e}") } }
+}
+fn total(text: &str) -> Result<i32, Problem> {
+    if text.is_empty() { return Err(Problem::Empty); }
+    let mut sum = 0;
+    for part in text.split(',') { sum += part.trim().parse::<i32>()?; }
+    Ok(sum)
+}
+
+fn evens(limit: u32) -> impl Iterator<Item = u32> { (0..limit).filter(|n| n % 2 == 0) }
+fn apply(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
+fn adder(by: i32) -> Box<dyn Fn(i32) -> i32> { Box::new(move |n| n + by) }
+
+macro_rules! largest {
+    ($a:expr) => { $a };
+    ($a:expr, $($rest:expr),+) => {{ let a = $a; let b = largest!($($rest),+); if a > b { a } else { b } }};
+}
+
+fn describe(items: &[i32]) -> &'static str {
+    match items {
+        [] => "none",
+        [one] if *one < 0 => "one below zero",
+        [_] => "one",
+        [first, .., last] if first == last => "same ends",
+        [_, rest @ ..] => if rest.len() > 2 { "many" } else { "few" },
+    }
+}
+
+fn main() {
+    println!("{} {} {}", shapes::SIDES, shapes::NAME, twice(10));
+    let grid: Grid<u8> = [[1, 2], [3, 4]];
+    println!("{:?} {}", grid, grid[1][0]);
+    let p = Point { x: 1.5, ..Default::default() } + -Point { x: 0.25, y: 2.0 };
+    println!("{p:?} {} {}", p.twice(), p < Point { x: 9.0, y: 0.0 });
+    let b = Buffer { items: [250, 5, 7] };
+    println!("{} {} {}", b.sum(), Buffer::<3>::LEN, b[1]);
+    let zoo: Vec<Box<dyn Speak>> = vec![Box::new(Dog), Box::new(Cat { lives: 9 })];
+    println!("{}", zoo.iter().map(|a| a.speak()).collect::<Vec<_>>().join(", "));
+    println!("{}", Tree::Node(Box::new(Tree::Leaf(3)), Box::new(Tree::Node(Box::new(Tree::Leaf(4)), Box::new(Tree::Leaf(5))))).sum());
+    for text in ["1, 2,3", "", "4,x"] { match total(text) { Ok(n) => println!("{n}"), Err(e) => println!("{e} / {e:?}") } }
+    println!("{:?} {} {} {}", evens(9).collect::<Vec<_>>(), apply(twice, 7), adder(3)(4), largest!(3, 9, 4));
+    for items in [&[][..], &[-1], &[1], &[2, 5, 2], &[1, 2, 3, 4], &[1, 2]] { print!("{}; ", describe(items)); }
+    println!();
+    let Some(n) = "42".parse::<u8>().ok() else { return };
+    if let Some(m) = n.checked_mul(6) && m > 200 { println!("{m}"); }
+    let found = 'outer: loop { for i in 1.. { if i * i > 50 { break 'outer i; } if i > 100 { continue 'outer; } } };
+    let label = 'done: { if found == 8 { break 'done "eight"; } "other" };
+    println!("{found} {label} {}", match n { 0..=9 => 'a', 10 | 11 => 'b', k @ 40..50 if k % 2 == 0 => 'c', _ => 'd' });
+    println!("{} {} {} {}", -7i32 as u8, 300u16 as u8, 3.99f32 as i8, (-1i64) as u64 >> 60);
+    let shared = Rc::new(Cell::new(1)); let other = Rc::clone(&shared); other.set(shared.get() + 1);
+    println!("{} {}", shared.get(), Rc::ptr_eq(&shared, &other));
+    let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+    for c in "hello".chars() { *counts.entry(c).or_insert(0) += 1; }
+    println!("{counts:?} {}", counts[&'l']);
+    let ordered: BTreeSet<i32> = [3, 1, 3].into_iter().collect();
+    println!("{} {ordered:?}", ordered.len());
+    let mut queue: VecDeque<i32> = VecDeque::new(); queue.push_back(1); queue.push_front(0); queue.push_back(2);
+    println!("{queue:?}"); let front = queue.pop_front(); println!("{front:?} {queue:?}");
+    let mut words = vec!["pear", "fig", "apple"]; words.sort_by_key(|w| w.len()); println!("{words:?}");
+    println!("[{:>6}|{:<6}|{:^6}|{:*^7}] {:#x} {:08.3} {:+}", "a", "b", "c", "d", 255, 3.14159, 5);
+    std::process::exit(if words.len() == 3 { 17 } else { 0 });
+}

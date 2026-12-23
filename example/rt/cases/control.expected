@@ -1,0 +1,28 @@
+(1, -1) S 11
+Some(W) true
+30 b 9
+Ok(7.0)
+Ok(-2.25)
+Err("div by zero")
+Err("bad '$' at 2")
+Err("want ) got None")
+Err("extra Num(2.0)")
+Err("end")
+["neg", "zero", "even", "small odd", "odd"]
+empty one 1 same 1 1 then 2
+14
+00 01 10 11 
+9
+big
+2
+5
+3
+1 4
+chain 3
+5
+1 5 25 15 75 45 3 15 75 45 9 45 27 
+own
+3 [3, 4, 5]
+3 2
+true
+[status 3]

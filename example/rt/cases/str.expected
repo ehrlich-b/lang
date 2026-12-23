@@ -1,0 +1,39 @@
+24 18 Some((8, 'ö'))
+HELLO, WöRLD! ñ 日本 HeLLo, WörLd! ñ 日本
+Some(7) Some(11) Some(5)
+本日 ñ !dlröW ,olleH
+["a", "b", "", "c"]
+["a", "b"]
+Some(("k", "v=w")) None
+["k", "v=w"]
+["one", "two", "", "three"]
+["a", "b", "c"]
+[x] [x ] [  x] [ab]
+Some("a") Some("a")
+true 1 true
+ababab
+Hello 本
+a-b-c-d-e
+Some('e')
+>
+[> a] false
+[] true
+795
+[97, 98, 99]
+true
+"122"
+[3, 4, 5]
+Hi Al! Alx
+1
+hey ['h', 'e', 'y']
+"2122 111"
+cit+cat
+Some(4) 3
+true
+7
+23
+['A', ' ', 'B']
+Some('Q')
+Q
+      日本|é       |   ab   |
+[status 0]

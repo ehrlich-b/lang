@@ -116,7 +116,7 @@ def recorded(snapshot, name, source):
         panics = re.search(r"do end in a panic: ([^\n]*)", readme).group(1)
         return SIGILL if f"`{folder.name}`" in panics else 0, (folder / "expected.txt").read_bytes()
     rules = (folder / "BUILD.bazel").read_text()
-    rule = re.search(r"^program_test\(\n(.*?)^\)", rules, re.M | re.S)
+    rule = re.search(r"^program_test\((.*?)\)$", rules, re.M | re.S)
     if not rule and (folder / "check.sh").exists():
         # `reports` has a script that wants this status and nothing on standard output.
         status = re.search(r"\$\? = (\d+) \]", (folder / "check.sh").read_text())
@@ -124,8 +124,8 @@ def recorded(snapshot, name, source):
             return int(status.group(1)), b""
     if not rule:
         raise RuntimeError("the snapshot records no result for this program")
-    status = re.search(r"^ +status = (\w+),", rule.group(1), re.M)
-    output = re.search(r'^ +output = "([^"]+)",', rule.group(1), re.M)
+    status = re.search(r"\bstatus = (\w+)", rule.group(1))
+    output = re.search(r'\boutput = "([^"]+)"', rule.group(1))
     status = {"PANICKED": SIGILL}.get(status.group(1)) or int(status.group(1)) if status else 0
     return status, (folder / output.group(1)).read_bytes() if output else b""
 

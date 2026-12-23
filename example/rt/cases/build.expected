@@ -1,0 +1,27 @@
+A { x: 1 } A { x: 2, big: true } B(3, "t") [1, 2, 2, 1] {1: 'a', 9: 'z'}
+A {
+    x: 2,
+    big: true,
+} B(
+    3,
+    "t",
+) [
+    1,
+    1,
+] {
+    1: 'a',
+    9: 'z',
+}
+8 7
+Ok(()) Err(9)
+0 1 1 2 3
+1 2 3
+V(-6)
+[0, 1, 4, 9] Some(4)
+3
+[9, 6, 3, 0] [9, 6, 3, 0] 3
+Some(0) Some(8) Some(4) None None
+true Some(8)
+Ok(2) Err(2) Err(0) Ok(3)
+2
+[status 0]

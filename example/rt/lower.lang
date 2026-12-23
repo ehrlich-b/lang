@@ -975,13 +975,19 @@ func lo1(n *RN) *u8 {
     }
     if k == N_OPASSIGN {
         if n.v != nil {
-            var a *u8 = lo_addr(n.a);
+            var a *u8 = lo_tmp(lo_addr(n.a));
             var args *u8 = ast_vec();
             ast_push(args, a); ast_push(args, lo(n.b));
             lo_callee(n.v, args, n);
             return ast_int(0);
         }
+        // Two numbers take the right side first. With a reference there it is a call,
+        // whose place comes first.
+        var by *RT = rt_shallow(n.b.ty);
+        var first *u8 = nil;
+        if by.k == K_REF && !(n.a.k == N_PATH && n.a.flag == 5) { first = lo_tmp(lo_addr(n.a)); }
         var b *u8 = lo_tmp(lo_peeled(n.b));
+        if first != nil { lo_do(ast_call2("rr_st", first, lo_arith(n.name, n.a.ty, lo_ld(first), b))); return ast_int(0); }
         if n.a.k == N_PATH && n.a.flag == 5 {
             var v *RV = n.a.v;
             if v.boxed == 0 { lo_set(v.host, lo_arith(n.name, n.a.ty, lo_id(v.host), b)); return ast_int(0); }

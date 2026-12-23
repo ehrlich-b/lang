@@ -1,0 +1,24 @@
+44 4294967295 255 -56
+3 0 9223372036854775807
+0 18446744073709552000 18446744000000000000
+-3 -1 1 -4
+343 0.25
+None Some(255) None
+4 -2147483648 9223372036854775807
+255 0 -2147483648
+(-2147483648, true) (4294967295, true)
+2147483648 -4 15 1099511627776
+255 -6 15
+26 3 8 878082066
+6148914691236517205 5 true
+9223372036854775807 18446744073709551615
+97 a c
+Ok(12) Err(ParseIntError { kind: InvalidDigit }) Err(ParseIntError { kind: Empty })
+Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: InvalidDigit }) Err(ParseIntError { kind: NegOverflow }) Ok(7)
+Ok(1.5) Err(ParseFloatError { kind: Invalid }) Ok(1000.0) Ok(0.5)
+Err(TryFromIntError(PosOverflow)) Ok(30)
+number too large to fit in target type
+8
+Ok(true)
+15 4 -3
+[status 0]

@@ -1,0 +1,23 @@
+V2 { x: 1.5, y: 2.0 } V2 { x: 1.5, y: 2.0 } Some(Less) true
+7 [[0, 0], [7, 0]] 2
+Dog says woof
+Fish3 says ...
+(4, 9.0) (3, 4.5)
+ok 10
+err seven
+err eight 8
+err negative: -2
+err parse: invalid digit found in string
+Err(Neg(-3)) Err(Parse(ParseIntError { kind: InvalidDigit }))
+[1, 2, 3, 5, 8, 9] 3
+Node(Leaf, 1.5, Leaf)
+3 2 1 0 
+0 1 2 3 99 
+9 zz 1|x|2.5|c|[3]
+<Some(1)> <"q">
+5 DEREF [deref]
+false
+6 true
+42
+none
+[status 0]

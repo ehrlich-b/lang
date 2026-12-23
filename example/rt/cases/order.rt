@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+//! What runs first, and what each part sees.
+use std::cell::Cell;
+struct Log(Cell<u32>);
+impl Log { fn n(&self, k: u32) -> u32 { self.0.set(self.0.get() * 10 + k); k } }
+struct P { a: u32, b: u32 }
+#[derive(Debug, Clone, Copy)] struct W(u32);
+impl std::ops::AddAssign<u32> for W { fn add_assign(&mut self, o: u32) { self.0 += o; } }
+fn three(a: u32, b: u32, c: u32) -> u32 { a * 100 + b * 10 + c }
+fn main() {
+    let l = Log(Cell::new(0));
+    let mut t = [1u32; 10];
+    t[l.n(1) as usize] += l.n(2); t[l.n(3) as usize] += &l.n(4); t[l.n(5) as usize] = l.n(6);
+    println!("{} {:?}", l.0.replace(0), t);
+    let mut w = [W(0); 10]; w[l.n(1) as usize] += l.n(2); println!("{} {:?}", l.0.replace(0), w[1]);
+    let p = P { b: l.n(1), a: l.n(2) }; println!("{} {} {}", l.0.replace(0), p.a, p.b);
+    let mut i = 1u32;
+    println!("{}", i + { i += 1; i } * { i *= 3; i });
+    println!("{}", three(i, { i += 1; i }, { i += 1; i }));
+    let a = [i, { i += 1; i }, i]; println!("{a:?}");
+    let q = (i, { i = 0; i }, i); println!("{q:?}");
+    let mut j = 0usize; let mut v = vec![10, 20, 30];
+    j += 1; v[j] = { j += 1; j as i32 * 7 }; println!("{v:?} {j}");
+    v[j] += { j = 0; 5 }; println!("{v:?}");
+    println!("{}", v[j] + { v[0] = 99; v[0] });
+    let s = i < { i += 1; i }; println!("{s} {}", (i == 1) as u8 + { i += 4; i as u8 });
+    let mut k = 5; let r = { let z = &mut k; *z += 1; *z } + { k += 1; k }; println!("{r} {k}");
+    let f = |a: u32| { l.n(a) }; println!("{} {}", f(3) - f(1), l.0.replace(0));
+    println!("{:?}", (1..6).skip(1).rev().collect::<Vec<_>>()); let e = [1, 2, 3, 4, 5];
+    println!("{:?} {:?} {:?}", e.iter().take(2).rev().collect::<Vec<_>>(), e.iter().skip(3).rev().collect::<Vec<_>>(), e.iter().take(9).rev().next());
+    let mut it = e.iter().take(4); println!("{:?} {:?} {:?} {:?} {:?}", it.next_back(), it.next(), it.next_back(), it.next(), it.next());
+    let mut o = vec![Some(1), None]; for x in o.iter_mut().flatten() { *x = 8; } println!("{o:?}");
+}
