@@ -366,6 +366,8 @@ impl __Int {
     pub fn rem_euclid(self, rhs: Self) -> Self { let r = self % rhs; if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r } }
     pub fn div_euclid(self, rhs: Self) -> Self { let q = self / rhs; if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q } }
     pub fn abs_diff(self, other: Self) -> Self { if self < other { other - self } else { self - other } }
+    pub fn wrapping_div(self, other: Self) -> Self { if other == 0 { self / other } else if Self::MIN != 0 && other == !0 { self.wrapping_mul(other) } else { self / other } }
+    pub fn wrapping_rem(self, other: Self) -> Self { if other != 0 && Self::MIN != 0 && other == !0 { 0 } else { self % other } }
     pub fn wrapping_add(self, rhs: Self) -> Self { __wadd(__kind::<Self>(), self, rhs) }
     pub fn wrapping_sub(self, rhs: Self) -> Self { __wsub(__kind::<Self>(), self, rhs) }
     pub fn wrapping_mul(self, rhs: Self) -> Self { __wmul(__kind::<Self>(), self, rhs) }

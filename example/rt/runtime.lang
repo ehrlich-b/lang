@@ -415,11 +415,11 @@ func rr_frem(a i64, b i64) i64 {
     var ma i64 = a & (one - 1); var mb i64 = b & (one - 1);
     if ea == 0 { ea = 1; } else { ma = ma | one; }
     if eb == 0 { eb = 1; } else { mb = mb | one; }
+    ma = ma % mb;       // a subnormal b can be many times smaller than a's significand
     while ea > eb {
-        if ma >= mb { ma = ma - mb; }
         ma = ma << 1; ea = ea - 1;
+        if ma >= mb { ma = ma - mb; }
     }
-    if ma >= mb { ma = ma - mb; }
     if ma == 0 { return sign; }
     while ma < one && ea > 1 { ma = ma << 1; ea = ea - 1; }
     if ma >= one { return sign | (ea << 52) | (ma - one); }
