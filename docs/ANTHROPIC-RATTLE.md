@@ -14,7 +14,7 @@ The reader in [`example/rt/`](../example/rt/README.md) compiles an executable su
 - **Library:** the common parts of `Option`, `Result`, `Box`, `Rc`, `Cell`, `String`, `Vec`, `VecDeque`, `BTreeMap`, `BTreeSet`, iterators, sorting, parsing, `format!` and the `print!` family, `process::exit`.
 - **Read and skipped:** `requires`, `ensures`, `io` and other clauses, `prove!`, `spec`, `ghost` blocks and the marks `#[total]`, `#[never_panics]`, `#[unconfined]`.
 
-A panic prints its message to standard error and dies of `SIGILL`, as in Anthropic's builds. Anything else is refused at its line, with the construct's name. A few library cases are found only as the program runs; that stops it with status 120 and the same kind of message.
+A panic prints its message to standard error and dies of `SIGILL`, as in Anthropic's builds. Anything else is refused at its line: every program below that waits by the construct's name, and other code sometimes only with a parse or type error. A few library cases are found only as the program runs; that stops it with status 120 and the same kind of message.
 
 ## What waits
 

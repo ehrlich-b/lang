@@ -200,6 +200,7 @@ it refuses an operator the table never declared. Start here:
 - [`minipy`](../example/minipy/minipy.lang): indentation-sensitive blocks
 - [`C`](../example/c/c.lang): a broad imperative grammar
 - [`flow`](../example/flow/flow.lang): generators lowered to algebraic effects
+- [Anthropic's Rattle](../example/rt/README.md): Rust syntax, traits and inference, with contracts skipped; [its scope](ANTHROPIC-RATTLE.md)
 
 The [browser lab](https://lang.ehrlich.dev/lab.html) embeds the parser generator
 in `compiler.wasm`. Its editable reader includes `std/parser_runtime.lang`, the
