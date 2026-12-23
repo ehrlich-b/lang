@@ -464,7 +464,7 @@ impl f64 {
     }
 }
 impl bool { pub fn then<T, F: FnOnce() -> T>(self, f: F) -> Option<T> { if self { Some(f()) } else { None } } pub fn then_some<T>(self, x: T) -> Option<T> { if self { Some(x) } else { None } } }
-impl f32 { pub const MIN_POSITIVE: f32 = 1.17549435e-38; pub const EPSILON: f32 = 1.1920929e-7; pub const MAX: f32 = 3.40282347e38; pub const MIN: f32 = -3.40282347e38; }
+impl f32 { pub fn to_bits(self) -> u32 { __id(self) } pub fn from_bits(bits: u32) -> f32 { __id(bits) } pub const MIN_POSITIVE: f32 = 1.17549435e-38; pub const EPSILON: f32 = 1.1920929e-7; pub const MAX: f32 = 3.40282347e38; pub const MIN: f32 = -3.40282347e38; }
 
 impl char {
     pub fn is_ascii(&self) -> bool { (*self as u32) < 128 }

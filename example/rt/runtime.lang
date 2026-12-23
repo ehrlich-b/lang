@@ -533,6 +533,31 @@ func rr_format(kind i64, prec i64) *u8 {
     sb_str(sb, "%."); sb_int(sb, prec); sb_char(sb, kind);
     return sb_finish(sb);
 }
+// Add one to the last digit of `d.ddde+xx`, unless that carries past the first.
+func rr_step_up(b i64) bool {
+    var i i64 = 0;
+    while rr_ldb(b + i) != 'e' { i = i + 1; }
+    i = i - 1;
+    while i >= 0 {
+        var c i64 = rr_ldb(b + i);
+        if c == '9' { rr_stb(b + i, '0'); }
+        else if c != '.' { rr_stb(b + i, c + 1); return true; }
+        i = i - 1;
+    }
+    return false;
+}
+// Whether v lies exactly half a unit above b, which holds its p + 1 leading digits.
+func rr_is_tie(k i64, v i64, p i64, b i64) bool {
+    var x i64 = rr_bytes_new(1100);
+    rr_show(k, v, rr_format('e', p + 60), x);
+    var i i64 = 0;
+    while rr_ldb(b + i) != 'e' { if rr_ldb(b + i) != rr_ldb(x + i) { return false; } i = i + 1; }
+    if p == 0 { i = i + 1; }
+    if rr_ldb(x + i) != '5' { return false; }
+    i = i + 1;
+    while rr_ldb(x + i) == '0' { i = i + 1; }
+    return rr_ldb(x + i) == 'e';
+}
 // Digits of |v|: the shortest that read back, or prec places after the point.
 func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
     v = v & rr_lshr(0 - 1, 65 - k);
@@ -550,7 +575,17 @@ func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
     var p i64 = 0; var n i64 = 0;
     while p < 17 {
         n = rr_show(k, v, rr_format('e', p), b);
-        if rr_float(k, b) == v { break; }
+        var fits bool = rr_float(k, b) == v;
+        // Below a power of two the next float is nearer than above it, so the number
+        // one digit up can read back when the nearest does not. A tie goes up too.
+        var top i64 = (v << 12);
+        if k == 32 { top = v << 41; }
+        if (fits && rr_is_tie(k, v, p, b)) || (!fits && top == 0) {
+            var other i64 = rr_bytes_new(64);
+            memcpy(other, b, n + 1);
+            if rr_step_up(other) && rr_float(k, other) == v { b = other; fits = true; }
+        }
+        if fits { break; }
         p = p + 1;
     }
     // d.ddde+xx becomes digits and the place of the point.
