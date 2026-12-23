@@ -242,6 +242,11 @@ impl<T: Clone> Option<&T> { pub fn cloned(self) -> Option<T> { match self { Some
 impl<T: Copy> Option<&T> { pub fn copied(self) -> Option<T> { match self { Some(v) => Some(*v), None => None } } }
 impl<T> Option<Option<T>> { pub fn flatten(self) -> Option<T> { match self { Some(v) => v, None => None } } }
 impl<T: Deref> Option<T> { pub fn as_deref(&self) -> Option<&T::Target> { match self { Some(v) => Some(v.deref()), None => None } } }
+impl<T: Deref> Option<T> { pub fn as_deref_mut(&mut self) -> Option<&mut T::Target> { match self { Some(v) => Some(&mut **v), None => None } } }
+impl<T: ?Sized> Deref for Box<T> { type Target = T; fn deref(&self) -> &T { &**self } }
+impl<T: ?Sized> Deref for Rc<T> { type Target = T; fn deref(&self) -> &T { &**self } }
+impl<T> Deref for Vec<T> { type Target = [T]; fn deref(&self) -> &[T] { &**self } }
+impl Deref for String { type Target = str; fn deref(&self) -> &str { &**self } }
 pub struct OptionIter<T> { item: Option<T> }
 impl<T> Iterator for OptionIter<T> { type Item = T; fn next(&mut self) -> Option<T> { self.item.take() } }
 impl<T> IntoIterator for Option<T> { type Item = T; type IntoIter = OptionIter<T>; fn into_iter(self) -> OptionIter<T> { OptionIter { item: self } } }
@@ -904,6 +909,8 @@ impl<T> [T] {
     pub fn get<I: __Get<T>>(&self, i: I) -> Option<&I::Out> { i.__get(self) }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> { if i < self.len() { Some(&mut self[i]) } else { None } }
     pub fn swap(&mut self, a: usize, b: usize) { let x: T = __ld(&self[a]); let y: T = __ld(&self[b]); __st(&self[a], y); __st(&self[b], x); }
+    pub fn rotate_left(&mut self, n: usize) { assert!(n <= self.len(), "assertion failed: mid <= self.len()"); self[..n].reverse(); self[n..].reverse(); self.reverse(); }
+    pub fn rotate_right(&mut self, n: usize) { assert!(n <= self.len(), "assertion failed: k <= self.len()"); let at = self.len() - n; self.rotate_left(at); }
     pub fn reverse(&mut self) { let n = self.len(); let mut i = 0; while i < n / 2 { self.swap(i, n - 1 - i); i += 1; } }
     pub fn windows(&self, n: usize) -> Windows<T> { if n == 0 { panicking::__panic("window size must be non-zero") } Windows { rest: self, n } }
     pub fn chunks(&self, n: usize) -> Chunks<T> { if n == 0 { panicking::__panic("chunk size must be non-zero") } Chunks { rest: self, n } }
@@ -1218,6 +1225,10 @@ impl<T> VecDeque<T> {
     pub fn pop_back(&mut self) -> Option<T> { if self.is_empty() { None } else { self.items.pop() } }
     pub fn clear(&mut self) { self.items.clear(); self.head = 0; }
     fn __view(&self) -> &[T] { &self.items[self.head..] }
+    pub fn rotate_left(&mut self, n: usize) { let at = self.head; self.items[at..].rotate_left(n); }
+    pub fn rotate_right(&mut self, n: usize) { let at = self.head; self.items[at..].rotate_right(n); }
+    pub fn swap(&mut self, a: usize, b: usize) { let at = self.head; self.items[at..].swap(a, b); }
+    pub fn make_contiguous(&mut self) -> &mut [T] { let at = self.head; &mut self.items[at..] }
     pub fn front(&self) -> Option<&T> { self.__view().first() }
     pub fn back(&self) -> Option<&T> { self.__view().last() }
     pub fn front_mut(&mut self) -> Option<&mut T> { let at = self.head; self.items.get_mut(at) }

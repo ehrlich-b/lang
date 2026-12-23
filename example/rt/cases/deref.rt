@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+use std::rc::Rc;
+use std::ops::Deref;
+use std::collections::VecDeque;
+struct Held<K> { k: K }
+impl<K> Held<K> { fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a K)) { f(&self.k) } }
+fn main() {
+    let a = Some(String::from("hi")); let b: Option<Vec<u8>> = Some(vec![1, 2]); let c = Some(Rc::new(5)); let d = Some(Box::new((1, 'x')));
+    println!("{:?} {:?} {:?} {:?}", a.as_deref(), b.as_deref(), c.as_deref(), d.as_deref());
+    println!("{} {}", a.as_deref().unwrap_or("none"), None::<String>.as_deref().unwrap_or("none"));
+    let s = String::from("abc"); println!("{} {}", s.deref().len(), Rc::new(s.clone()).deref());
+    let mut m = Some(Box::new(4)); if let Some(x) = m.as_deref_mut() { *x += 1; } println!("{m:?}");
+    let mut v = [1, 2, 3, 4, 5, 6]; v.rotate_left(2); println!("{v:?}"); v[1..5].rotate_right(1); println!("{v:?}"); v.rotate_left(6); v.rotate_right(0); println!("{v:?}");
+    let mut q: VecDeque<i32> = (0..5).collect(); q.pop_front(); q.push_back(9); q.rotate_right(2); q.swap(0, 3); println!("{q:?}"); q.make_contiguous().sort(); println!("{q:?}");
+    let mut e: [u8; 0] = []; e.rotate_left(0);
+    Held { k: s }.walk(&mut |k| println!("{}", k.as_str()));
+}

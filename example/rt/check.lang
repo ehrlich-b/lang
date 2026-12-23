@@ -1437,7 +1437,7 @@ func ck1(n *RN, exp *RT) *RT {
             if e.k == K_REF {
                 hint = rt_shallow(rt_arg(e, 0));
                 if hint.k == K_SLICE && n.a.k == N_ARR { var a *RT = rt_mk1(K_ARRAY, rt_arg(hint, 0)); vec_push(a.args, rt_var(0)); hint = a; }
-                else if hint.k == K_STR || hint.k == K_SLICE || hint.k == K_DYN || rt_blocklike(n.a) { hint = nil; }
+                else if hint.k == K_STR || hint.k == K_SLICE || (hint.k == K_DYN && !ck_is_closure(n.a)) || rt_blocklike(n.a) { hint = nil; }
             }
         }
         return rt_ref(ck(n.a, hint), n.flag);
