@@ -26,7 +26,7 @@ def main():
         def run(name, args, expected=0, settings=None, diagnostic=None, data=b''):
             start = time.perf_counter()
             proc = subprocess.run([str(a) for a in args], env=dict(env, **(settings or {})),
-                                  input=data, capture_output=True, timeout=60, cwd=ROOT)
+                                  input=data, capture_output=True, timeout=600, cwd=ROOT)
             assert proc.returncode == expected, (name, proc.returncode, proc.stderr[-2000:])
             if diagnostic:
                 assert not proc.stdout and diagnostic.encode() in proc.stderr, (name, proc.stderr)

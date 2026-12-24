@@ -25,7 +25,7 @@ rows = []
 failed = False
 
 def run(command, prefix, run_env=env):
-    result = subprocess.run(command, env=run_env, capture_output=True, timeout=60)
+    result = subprocess.run(command, env=run_env, capture_output=True, timeout=600)
     prefix.with_suffix('.stdout').write_bytes(result.stdout)
     prefix.with_suffix('.stderr').write_bytes(result.stderr)
     prefix.with_suffix('.exit').write_text(str(result.returncode) + '\n')

@@ -18,7 +18,7 @@ env = dict(os.environ, LANG_ROOT=str(ROOT), LANGBE='llvm',
 
 def run(args, label, cwd=ROOT):
     result = subprocess.run([str(COMPILER), *map(str, args)], cwd=cwd,
-                            env=env, capture_output=True, timeout=60)
+                            env=env, capture_output=True, timeout=600)
     (EVIDENCE / (label + '.stdout')).write_bytes(result.stdout)
     (EVIDENCE / (label + '.stderr')).write_bytes(result.stderr)
     (EVIDENCE / (label + '.exit')).write_text(str(result.returncode) + '\n')

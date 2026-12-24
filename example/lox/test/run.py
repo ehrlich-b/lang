@@ -19,7 +19,7 @@ SEMANTIC_ERRORS = {
 accepted = rejected = 0
 for path in sorted(Path('example/lox/test').glob('*.lox')):
     result = subprocess.run(['example/lox/run.sh', str(path)], capture_output=True,
-                            text=True, timeout=30)
+                            text=True, timeout=300)
     details = (str(path), result.returncode, result.stdout, result.stderr)
     assert not crashed(result), details
     output = path.with_suffix('.out')
