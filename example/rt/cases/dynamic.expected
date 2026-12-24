@@ -1,0 +1,29 @@
+REX SPEAKS! / rex
+MEOW! / cat
+REX SPEAKS! / rex
+3 ab
+[1.5, 2] 2     [1.5, 2]|
+2 (3+(4+-5)) 3
+Ok(Ver { maj: 1, min: 2 })
+Err("no dot in \"12\"")
+Err("invalid digit found in string")
+Err("number too large to fit in target type")
+Ver { maj: 3, min: 4 } true Less
+"x" [Some(1), None] (1, "z", 2.0, 'c', ())
+[3, 2, 1, 0] 30
+idle0>idle1>idle2>go20>go15>go10>go5
+0123? 0123
+abc
+[('l', 3), ('o', 2)]
+[1, 2, 3] 3
+[[1, 0, 0], [1, 0, 5]]
+[[1, 1], [0, 0], [0, 5]]
+["fig", "kiwi", "pear", "apple"]
+["pear", "kiwi", "fig", "apple"] true
+"p1k2f3a4"
+0
+6
+(1, 'c')
+abab
+None Err(3) 9
+[status 132]

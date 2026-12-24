@@ -237,8 +237,8 @@ def main():
 
         counts = report(check, subset)
         print(f"{len(subset)} in the subset: " + (", ".join(f"{n} {what}" for what, n in sorted(counts.items())) or "none run"))
-        ok = not counts.get("WRONG") and not counts.get("broken") and not counts.get("no reference")
-        ok = ok and (args.programs or counts.get("identical", 0) >= 5)
+        # A refusal is honest, but the page says that lang compiles these.
+        ok = set(counts) <= {"identical"} and (args.programs or counts.get("identical", 0) >= 5)
         if args.waiting:
             (work / "waiting").mkdir(exist_ok=True)
             counts = report(check_waiting, waiting)

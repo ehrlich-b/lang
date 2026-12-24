@@ -558,8 +558,21 @@ func rr_is_tie(k i64, v i64, p i64, b i64) bool {
     while rr_ldb(x + i) == '0' { i = i + 1; }
     return rr_ldb(x + i) == 'e';
 }
+// d.ddde+xx from C, with the exponent as Rust writes it: d.ddde-7, d.ddde21.
+func rr_exponent(b i64, n i64) i64 {
+    var i i64 = 0;
+    while rr_ldb(b + i) != 'e' { i = i + 1; }
+    i = i + 1;
+    var to i64 = i;
+    if rr_ldb(b + i) == '-' { to = to + 1; }
+    i = i + 1;
+    while i < n - 1 && rr_ldb(b + i) == '0' { i = i + 1; }
+    while i < n { rr_stb(b + to, rr_ldb(b + i)); to = to + 1; i = i + 1; }
+    return rr_string(b, to);
+}
 // Digits of |v|: the shortest that read back, or prec places after the point.
-func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
+// The style is 0 for Display, 1 for Debug, 2 for LowerExp.
+func rr_float_text(v i64, k i64, prec i64, style i64) i64 {
     v = v & rr_lshr(0 - 1, 65 - k);
     var w i64 = rr_wide(k, v);
     var inf i64 = 9218868437227405312;
@@ -567,11 +580,12 @@ func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
     if w > inf { return rr_string("NaN", 3); }
     var b i64 = rr_bytes_new(1100 + prec + 1);
     if prec >= 0 {
-        var f *u8 = rr_format('f', prec);
         if prec > 700 { rr_refuse(rr_text("float precision past 700")); }
+        if style == 2 { return rr_exponent(b, rr_show(k, v, rr_format('e', prec), b)); }
+        var f *u8 = rr_format('f', prec);
         return rr_string(b, rr_show(k, v, f, b));
     }
-    if v == 0 { if debug == 1 { return rr_string("0.0", 3); } return rr_string("0", 1); }
+    if v == 0 { if style == 2 { return rr_string("0e0", 3); } if style == 1 { return rr_string("0.0", 3); } return rr_string("0", 1); }
     var p i64 = 0; var n i64 = 0;
     while p < 17 {
         n = rr_show(k, v, rr_format('e', p), b);
@@ -600,7 +614,7 @@ func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
     if minus == 1 { e = 0 - e; }
     while m > 1 && rr_ldb(digits + m - 1) == '0' { m = m - 1; }
     var sb *StringBuilder = sb_new();
-    if debug == 1 && (e < 0 - 4 || e >= 16) {
+    if style == 2 || (style == 1 && (e < 0 - 4 || e >= 16)) {
         sb_char(sb, rr_ldb(digits));
         if m > 1 { sb_char(sb, '.'); }
         i = 1;
@@ -614,7 +628,7 @@ func rr_float_text(v i64, k i64, prec i64, debug i64) i64 {
             if i < m { sb_char(sb, rr_ldb(digits + i)); } else { sb_char(sb, '0'); }
             i = i + 1;
         }
-        if debug == 1 && e >= 0 && m <= e + 1 { sb_str(sb, ".0"); }
+        if style == 1 && e >= 0 && m <= e + 1 { sb_str(sb, ".0"); }
     }
     var out *u8 = sb_finish(sb);
     return rr_string(out, strlen(out));

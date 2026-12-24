@@ -198,6 +198,12 @@ func rt_dyn_args(d *RT) *u8 {
 func ck_unsize(n *RN, cur *RT, target *RT) void {
     if rt_fn_trait(target.def) { rt_signature(rt_callable(cur), rt_arg(target, 0), rt_arg(target, 1), n); }
     else {
+        if cur.k == K_CLOSURE {
+            // An impl for F: Fn(A) -> B is what gives the closure its signature.
+            var o *ROb = rt_ob(1, cur, target.def, rt_dyn_args(target));
+            o.at = n;
+            vec_push(rt_obs, o);
+        }
         rt_solve(false);
         if rt_holds(cur, target.def, rt_dyn_args(target)) == 0 {
             rt_error_at(n, str_concat(rt_quoted("type", rt_show(cur)), rt_quoted(" does not implement", target.def.name)));
@@ -477,6 +483,18 @@ func ck_args(args *u8, params *u8, skip i64, at *RN) void {
         i = i + 1;
     }
 }
+// Box::new(|x| ..) wanted as Box<dyn Fn(A) -> B>: the closure takes its signature from there.
+func ck_boxed_closure(args *u8, sig *RT, exp *RT) bool {
+    if exp == nil || vec_len(args) != 1 || vec_len(sig.args) != 2 || !ck_is_closure(vec_get(args, 0)) { return false; }
+    var e *RT = rt_shallow(exp); var r *RT = rt_shallow(ck_result(sig)); var p *RT = rt_shallow(vec_get(sig.args, 0));
+    if !((rt_std_adt(e, "Box") && rt_std_adt(r, "Box")) || (rt_std_adt(e, "Rc") && rt_std_adt(r, "Rc"))) { return false; }
+    var d *RT = rt_shallow(rt_arg(e, 0));
+    if p.k != K_VAR || rt_shallow(rt_arg(r, 0)) != p || d.k != K_DYN || !rt_fn_trait(d.def) { return false; }
+    var a *RN = vec_get(args, 0);
+    ck_coerce(a, ck(a, d), p);
+    rt_solve(false);
+    return true;
+}
 func ck_result(sig *RT) *RT { return vec_get(sig.args, vec_len(sig.args) - 1); }
 
 func ck_call(n *RN, exp *RT) *RT {
@@ -497,7 +515,7 @@ func ck_call(n *RN, exp *RT) *RT {
                 n.v = c;
                 var ret *RT = ck_result(c.sig);
                 ck_expect(ret, exp);
-                ck_args(n.l, c.sig.args, 0, n);
+                if !ck_boxed_closure(n.l, c.sig, exp) { ck_args(n.l, c.sig.args, 0, n); }
                 return ret;
             }
         }

@@ -20,8 +20,8 @@ A panic prints its message to standard error and dies of `SIGILL`, as in Anthrop
 
 - **AnTT:** the `.antt` files, contracts, theorems and verdicts, and whatever has meaning only through a proof: `asm fn`, ghost and level parameters, named impls.
 - **More than one file:** other crates, and `mod name;`.
-- **Memory by hand:** `unsafe`, raw pointers, foreign functions, allocators, destructors. A type with `impl Drop` is refused, and memory is never freed.
-- **More of the library:** `RefCell` and `Weak`, which need destructors, and `HashMap`, `HashSet` and `BinaryHeap`.
+- **Memory by hand:** `unsafe`, raw pointers, foreign functions, allocators, destructors. A type with `impl Drop` is refused. Memory is never freed, and structs and tuples take some too, so a long loop that makes one each pass keeps growing.
+- **More of the library:** `RefCell`, `Weak` and the counts of an `Rc`, which need destructors, `f64`'s logarithms and trigonometry, and `HashMap`, `HashSet` and `BinaryHeap`.
 - **The system:** threads, atomics, `async`, files, standard input, arguments, raw Linux calls.
 
 ## Every example program

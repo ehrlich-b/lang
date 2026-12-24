@@ -1,0 +1,40 @@
+["", "c", "", "b", "a"]
+["", "l2", "l1"]
+["l2", "l1"]
+Some("three") Some("one") Some("two") None None
+Some("a") Some("d") Some("c") Some("b") None None
+["d", "c", "a.b"] ["", "a"]
+[""]
+[]
+["a\n", "b\n"]
+["1", "2", "3"] [(2, "ca")]
+0 1 1 1 2 3 4 4 9 4294967295 4294967295 2147483648 
+0 4 5 46340 15 3037000499 1
+8 1 None None
+None Some(128) 2 -64
+4 3 64
+0x3412 0x78563412 0xefcdab8967452301 13330 -2147483648
+0x48 0x2c48 -128
+[0, 3, 4, 0, 5, 9, 0, 6]
+[[9, 0, 6], [4, 0, 5], [0, 3]] [[0, 3, 4], [0, 5, 9]]
+[[1, 1], [2], [3, 3]]
+["a", "bb", "ccc"]
+["ccc", "bb", "a"]
+Some(24) None
+Err(ParseIntError { kind: InvalidDigit })
+321 Some(2)
+Less Greater
+" world"
+bc
+[3, 6, 9]
+"xxx"
+[6, 12, 7, 7]
+[6, 12, 7]
+[(5, "b"), (9, "c")] Some((5, "b")) 2 None
+{1: "a", 5: "z", 9: "z"} ["z", "z", "a"]
+{1: "a", 5: "z", 7: "q", 9: "z"}
+Some(1) Some(3) true true
+false
+"e"
+"it\\'s \\\"q\\\"\\t"
+[status 0]

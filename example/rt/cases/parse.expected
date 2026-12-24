@@ -1,0 +1,37 @@
+1 + 2 * 3 = 7
+(1+2)*3 - -4 = 13
+10/(5-5): div0 [div0] Div0
+2 $ 3: bad '$' at   2 [bad '$' at   2] Bad('$', 2)
+2 *: eof [   eof] Eof
+100 / 7 / 2 = 7
+9 Conf { a: 4, b: "hi", c: Some(3) }
+Conf {
+    a: 4,
+    b: "hi",
+    c: Some(
+        3,
+    ),
+}
+12 4 two [0, 1, 4, 9, 16]
+23416728348467685
+empty
+one 4
+same 1
+1 then 2
+neg zero even small odd odd 
+[3, 8, 1, 2] [7, 5] [3, 8, 1, 2]
+[3, 8] Some(24) Some(3)
+1a2.512 (1, ("a", 2.5), [1, 2])
+aXYbc a-bc! Some('!') AXYBC
+Some(4) None Some(1) 7
+3
+["pad", "me"]
+abs 16
+sqrt 4
+4
+[0, 0, 2, 0, 3, 6]
+[3, 4, 6]
+["line1", "line2", "", "x"]
+[(9, 'a'), (6, 'b'), (3, 'c'), (0, 'd')]
+228
+[status 132]

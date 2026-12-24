@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+use std::collections::BTreeMap;
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] enum Tok { Num(i64), Op(char), L, R }
+#[derive(Debug)] enum E { Bad(char, usize), Div0, Eof } impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { E::Bad(c, i) => write!(f, "bad '{c}' at {i:>3}"), E::Div0 => f.write_str("div0"), E::Eof => f.pad("eof") } } } impl std::error::Error for E {}
+fn lex(s: &str) -> Result<Vec<Tok>, E> { let cs: Vec<char> = s.chars().collect(); let mut i = 0; let mut v = Vec::with_capacity(8); while i < cs.len() { let c = cs[i]; match c { ' ' => {} '0'..='9' => { let mut n = 0i64; while i < cs.len() && cs[i].is_ascii_digit() { n = n * 10 + cs[i].to_digit(10).unwrap() as i64; i += 1; } v.push(Tok::Num(n)); continue; } '+' | '-' | '*' | '/' => v.push(Tok::Op(c)), '(' => v.push(Tok::L), ')' => v.push(Tok::R), _ => return Err(E::Bad(c, i)) } i += 1; } Ok(v) }
+fn expr(t: &[Tok], i: &mut usize, min: u8) -> Result<i64, Box<dyn std::error::Error>> { let mut l = match t.get(*i) { Some(Tok::Num(n)) => { *i += 1; *n } Some(Tok::L) => { *i += 1; let v = expr(t, i, 0)?; *i += 1; v } Some(Tok::Op('-')) => { *i += 1; -expr(t, i, 9)? } _ => return Err(Box::new(E::Eof)) }; while let Some(Tok::Op(o)) = t.get(*i) { let p = if matches!(o, '+' | '-') { 1 } else { 2 }; if p < min { break; } *i += 1; let r = expr(t, i, p + 1)?; l = match o { '+' => l + r, '-' => l - r, '*' => l * r, '/' => if r == 0 { return Err(E::Div0.into()); } else { l / r }, _ => unreachable!() }; } Ok(l) }
+fn run(s: &str) -> Result<i64, Box<dyn std::error::Error>> { let t = lex(s)?; expr(&t, &mut 0, 0) }
+macro_rules! maxm { ($x:expr) => { $x }; ($x:expr, $($r:expr),+) => {{ let a = $x; let b = maxm!($($r),+); if a > b { a } else { b } }}; }
+macro_rules! mk { ($n:ident { $($f:ident : $t:ty = $d:expr),* $(,)? }) => { #[derive(Debug)] struct $n { $($f: $t),* } impl Default for $n { fn default() -> Self { $n { $($f: $d),* } } } } }
+mk!(Conf { a: i32 = 4, b: String = "hi".into(), c: Option<Box<u8>> = Some(Box::new(3)), });
+mod geo { pub mod inner { pub const K: usize = 4; pub fn f(x: usize) -> usize { super::g(x) * K } } fn g(x: usize) -> usize { x + 1 } pub use inner::f as ff; }
+static TABLE: [&str; 3] = ["zero", "one", "two"]; const SQ: [u32; 5] = { let mut a = [0; 5]; let mut i = 0; while i < 5 { a[i] = (i * i) as u32; i += 1; } a };
+fn memo(n: u64, m: &mut BTreeMap<u64, u64>) -> u64 { if n < 2 { return n; } if let Some(&v) = m.get(&n) { return v; } let v = memo(n - 1, m) + memo(n - 2, m); m.insert(n, v); v }
+fn sl(v: &[i32]) -> String { match v { [] => "empty".into(), [x] => format!("one {x}"), [a, .., b] if a == b => format!("same {a}"), [a, rest @ ..] => format!("{a} then {}", rest.len()) } }
+fn cls(n: i32) -> &'static str { match n { i32::MIN..=-1 => "neg", 0 => "zero", x if x % 2 == 0 => "even", 1 | 3 | 5 => "small odd", _ => "odd" } }
+fn main() {
+    for s in ["1 + 2 * 3", "(1+2)*3 - -4", "10/(5-5)", "2 $ 3", "2 *", "100 / 7 / 2"] { match run(s) { Ok(v) => println!("{s} = {v}"), Err(e) => println!("{s}: {e} [{e:>6}] {e:?}") } }
+    println!("{} {:?}", maxm!(3, 9, 4), Conf::default()); println!("{:#?}", Conf::default()); println!("{} {} {} {:?}", geo::ff(2), geo::inner::K, TABLE[2], SQ); println!("{}", memo(80, &mut BTreeMap::new()));
+    for v in [&[][..], &[4], &[1, 2, 1], &[1, 2, 3]] { println!("{}", sl(v)); } for n in [-5, 0, 4, 3, 9] { print!("{} ", cls(n)); } println!();
+    let mut v = vec![5, 3, 8]; v.insert(1, 7); v.extend([1, 2]); v.swap(0, 2); println!("{v:?} {:?} {:?}", v.drain(1..3).collect::<Vec<_>>(), v); v.dedup(); v.truncate(2); println!("{v:?} {:?} {:?}", v.iter().copied().reduce(|a, b| a * b), v.iter().min());
+    let t = (1, ("a", 2.5), [1, 2]); let (a, (b, c), [d, e]) = t; println!("{a}{b}{c}{d}{e} {t:?}"); let mut s = String::from("abc"); s.insert_str(1, "XY"); s.push('!'); println!("{s} {} {:?} {}", s.replace("XY", "-"), s.pop(), s.to_uppercase());
+    let mut o = Some(3); if let Some(x) = o.as_mut() { *x += 1; } println!("{:?} {:?} {:?} {}", o.take(), o, o.or(Some(1)).xor(None), o.map_or(7, |x: i32| x * 2)); println!("{:?}", Some(5).filter(|x| x % 2 == 0).ok_or("odd").unwrap_or_else(|e| e.len() as i32)); println!("{:?}", "  pad me ".trim().splitn(2, ' ').collect::<Vec<_>>());
+    let mut fns: Vec<(&str, fn(f64) -> f64)> = vec![("sqrt", f64::sqrt), ("abs", f64::abs)]; fns.reverse(); for (n, f) in fns { println!("{n} {}", f(16.0)); } let mut cnt = 0; let mut inc = || { cnt += 2; cnt }; inc(); inc(); println!("{cnt}"); println!("{:?}", (1..=3).flat_map(|x| (0..x).map(move |y| x * y)).collect::<Vec<_>>()); println!("{:?}", [3, 1, 2].iter().scan(0, |s, x| { *s += x; Some(*s) }).collect::<Vec<i32>>());
+    println!("{:?}", "line1\nline2\r\n\nx".lines().collect::<Vec<_>>()); println!("{:?}", (0..10).rev().step_by(3).zip("abcd".chars()).collect::<Vec<_>>()); let z = [1, 2, 3]; let idx = z.len(); println!("{}", z.iter().map(|x| x << 2 | 1).sum::<i32>() ^ 0xff); println!("{}", z[idx]);
+}

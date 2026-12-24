@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+use std::fmt::{self, Display, Debug};
+trait Animal { fn name(&self) -> &str; fn speak(&self) -> String { format!("{} speaks", self.name()) } }
+trait Loud: Animal { fn shout(&self) -> String { self.speak().to_uppercase() + "!" } }
+#[derive(Clone)] struct Dog { n: String } impl Animal for Dog { fn name(&self) -> &str { &self.n } } impl Loud for Dog {}
+struct Cat; impl Animal for Cat { fn name(&self) -> &str { "cat" } fn speak(&self) -> String { "meow".to_owned() } } impl Loud for Cat {}
+fn all(v: &[&dyn Loud]) { for a in v { println!("{} / {}", a.shout(), a.name()); } }
+trait Monoid { const ZERO: Self; fn op(self, o: Self) -> Self; } impl Monoid for i64 { const ZERO: i64 = 0; fn op(self, o: i64) -> i64 { self + o } } impl Monoid for String { const ZERO: String = String::new(); fn op(self, o: String) -> String { self + &o } }
+impl<A: Monoid, B: Monoid> Monoid for (A, B) { const ZERO: Self = (A::ZERO, B::ZERO); fn op(self, o: Self) -> Self { (self.0.op(o.0), self.1.op(o.1)) } }
+fn fold<M: Monoid, I: IntoIterator<Item = M>>(i: I) -> M { i.into_iter().fold(M::ZERO, M::op) }
+struct Wrapper<T>(Vec<T>); impl<T: Display> Display for Wrapper<T> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "[")?; for (i, x) in self.0.iter().enumerate() { if i != 0 { write!(f, ", ")?; } write!(f, "{}", x)?; } write!(f, "]") } }
+impl<T> std::ops::Deref for Wrapper<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+trait Visitor { type Out; fn num(&mut self, n: i32) -> Self::Out; fn add(&mut self, a: Self::Out, b: Self::Out) -> Self::Out; }
+enum Ex { N(i32), A(Box<Ex>, Box<Ex>) } impl Ex { fn go<V: Visitor>(&self, v: &mut V) -> V::Out { match self { Ex::N(n) => v.num(*n), Ex::A(a, b) => { let x = a.go(v); let y = b.go(v); v.add(x, y) } } } }
+struct Ev; impl Visitor for Ev { type Out = i32; fn num(&mut self, n: i32) -> i32 { n } fn add(&mut self, a: i32, b: i32) -> i32 { a + b } } struct Pr(usize); impl Visitor for Pr { type Out = String; fn num(&mut self, n: i32) -> String { self.0 += 1; n.to_string() } fn add(&mut self, a: String, b: String) -> String { format!("({a}+{b})") } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] struct Ver { maj: u8, min: u8 } impl std::str::FromStr for Ver { type Err = String; fn from_str(s: &str) -> Result<Self, String> { let (a, b) = s.split_once('.').ok_or_else(|| format!("no dot in {s:?}"))?; Ok(Ver { maj: a.parse().map_err(|e: std::num::ParseIntError| e.to_string())?, min: b.parse().map_err(|e| format!("{e}"))? }) } }
+impl From<(u8, u8)> for Ver { fn from((maj, min): (u8, u8)) -> Self { Self { maj, min } } } fn dbg2<T: Debug + ?Sized>(t: &T) -> String { format!("{:?}", t) }
+struct Countdown(u32); impl Iterator for Countdown { type Item = u32; fn next(&mut self) -> Option<Self::Item> { self.0 = self.0.checked_sub(1)?; Some(self.0) } }
+enum State { Idle { ticks: u32 }, Run(u32, &'static str), Done } impl State { fn step(self) -> State { match self { State::Idle { ticks } if ticks >= 2 => State::Run(ticks * 10, "go"), State::Idle { ticks } => State::Idle { ticks: ticks + 1 }, State::Run(0..=5, _) => State::Done, State::Run(n, s) => State::Run(n - 5, s), d @ State::Done => d } } fn label(&self) -> String { match *self { State::Idle { ticks: t } => format!("idle{t}"), State::Run(n, s) => format!("{s}{n}"), State::Done => String::from("done") } } }
+fn apply<F>(n: usize, mut f: F) where F: FnMut(usize) { for i in 0..n { f(i) } } fn once<F: FnOnce() -> String>(f: F) -> String { f() }
+fn longest<'a>(a: &'a str, b: &'a str) -> &'a str { if b.len() > a.len() { b } else { a } }
+fn main() {
+    let d = Dog { n: "rex".into() }; all(&[&d, &Cat, &d.clone()]); let (n, s) = fold(vec![(1i64, "a".to_string()), (2, "b".to_string())]); println!("{n} {s}");
+    let w = Wrapper(vec![1.5, 2.0]); println!("{w} {} {:>12}|", w.len(), format!("{w}")); let e = Ex::A(Box::new(Ex::N(3)), Box::new(Ex::A(Box::new(Ex::N(4)), Box::new(Ex::N(-5))))); let mut p = Pr(0); println!("{} {} {}", e.go(&mut Ev), e.go(&mut p), p.0);
+    for s in ["1.2", "12", "x.1", "1.999"] { println!("{:?}", s.parse::<Ver>()); } let v: Ver = (3, 4).into(); println!("{v:?} {} {:?}", v > Ver { maj: 3, min: 3 }, v.cmp(&Ver::from((9, 0)))); println!("{} {} {}", dbg2("x"), dbg2(&[Some(1), None]), dbg2(&(1, "z", 2.0, 'c', ())));
+    println!("{:?} {}", Countdown(4).collect::<Vec<_>>(), Countdown(5).map(|x| x * x).sum::<u32>()); let mut st = State::Idle { ticks: 0 }; let mut trail = vec![]; while !matches!(st, State::Done) { trail.push(st.label()); st = st.step(); } println!("{}", trail.join(">"));
+    let mut acc = String::new(); apply(4, |i| acc.push_str(&i.to_string())); let moved = acc.clone(); println!("{} {}", once(move || moved + "?"), acc); println!("{}", longest("ab", "abc")); let mut hist = [0u32; 26]; for b in "hello world".bytes().filter(u8::is_ascii_lowercase) { hist[(b - b'a') as usize] += 1; } println!("{:?}", hist.iter().enumerate().filter(|&(_, &c)| c > 1).map(|(i, &c)| ((b'a' + i as u8) as char, c)).collect::<Vec<_>>());
+    let nested = vec![vec![1, 2], vec![], vec![3]]; println!("{:?} {}", nested.concat(), nested.iter().flatten().count()); let mut m = vec![vec![0; 3]; 2]; m[1][2] = 5; for r in m.iter_mut() { r[0] += 1; } println!("{m:?}"); let t: Vec<Vec<i32>> = (0..3).map(|c| m.iter().map(|r| r[c]).collect()).collect(); println!("{t:?}");
+    let mut v = vec!["pear", "fig", "apple", "kiwi"]; v.sort_by_key(|s| (s.len(), *s)); println!("{v:?}"); v.sort_unstable_by(|a, b| b.cmp(a)); println!("{v:?} {:?}", v.iter().any(|s| s.starts_with("ki"))); println!("{:?}", v.iter().zip(1..).fold(String::new(), |a, (s, i)| a + &s[..1] + &i.to_string()));
+    let opt: Option<&str> = None; println!("{}", opt.map(str::len).unwrap_or_default()); if let Some(x) = Some(3).and_then(|x| if x > 2 { Some(x * 2) } else { None }) { println!("{x}"); } let Some(y) = Some(1u8).zip(Some('c')) else { panic!() }; println!("{y:?}"); let b: Box<dyn Fn(&str) -> String> = Box::new(|s| s.repeat(2)); println!("{}", b("ab")); let r: Result<u8, String> = Err("bad".into()); println!("{:?} {:?} {}", r.as_ref().ok(), r.as_ref().map_err(|e| e.len()), r.clone().unwrap_or(9)); r.expect("boom");
+}

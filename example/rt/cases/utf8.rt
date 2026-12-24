@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+fn main() {
+    let good = "héllo €𝄞\u{10ffff}\u{7ff}\u{800}".as_bytes().to_vec(); println!("{}", String::from_utf8(good.clone()).unwrap()); println!("{:?}", std::str::from_utf8(&good).map(|s| s.chars().count()));
+    let bad: [&[u8]; 14] = [b"ab\xff", b"\xc3", b"\xe2\x82", b"\xe2\x82x", b"\xe2x", b"\xf0\x9d\x84", b"\xf0\x9d\x84\x20z", b"\xc0\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\x80", b"a\xe0\x9f\x80b", b"\xf0\x8f\x80\x80", b"\xf5"];
+    for b in bad { let e = std::str::from_utf8(b); println!("{e:?} {} [{}]", e.unwrap_err(), String::from_utf8_lossy(b)); }
+    match String::from_utf8(vec![65, 200]) { Ok(s) => println!("{s}"), Err(e) => println!("{} {:?} {:?}", e.to_string(), e.utf8_error().valid_up_to(), e.into_bytes()) }
+    println!("{}", std::str::from_utf8(b"plain").unwrap());
+}

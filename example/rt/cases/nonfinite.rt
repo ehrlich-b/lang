@@ -1,0 +1,3 @@
+#![dialect(Rust)]
+fn main() { for x in [f64::NAN, -f64::NAN, f64::INFINITY, -f64::INFINITY, 1.5] {
+ println!("[{:08}] [{:+}] [{:+08}] [{:08?}] [{:+?}] [{:08.2}] [{:<08}] [{:+08e}] [{:+08.1e}] [{:<08e}]", x, x, x, x, x, x, x, x, x, x); } }

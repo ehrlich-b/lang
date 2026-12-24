@@ -1,0 +1,19 @@
+héllo €𝄞􏿿߿ࠀ
+Ok(11)
+Err(Utf8Error { valid_up_to: 2, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 2 [ab�]
+Err(Utf8Error { valid_up_to: 0, error_len: None }) incomplete utf-8 byte sequence from index 0 [�]
+Err(Utf8Error { valid_up_to: 0, error_len: None }) incomplete utf-8 byte sequence from index 0 [�]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(2) }) invalid utf-8 sequence of 2 bytes from index 0 [�x]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [�x]
+Err(Utf8Error { valid_up_to: 0, error_len: None }) incomplete utf-8 byte sequence from index 0 [�]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(3) }) invalid utf-8 sequence of 3 bytes from index 0 [� z]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [��]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [���]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [����]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [�]
+Err(Utf8Error { valid_up_to: 1, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 1 [a���b]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [����]
+Err(Utf8Error { valid_up_to: 0, error_len: Some(1) }) invalid utf-8 sequence of 1 bytes from index 0 [�]
+incomplete utf-8 byte sequence from index 1 1 [65, 200]
+plain
+[status 0]

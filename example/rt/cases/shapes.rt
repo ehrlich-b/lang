@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+use std::rc::Rc; use std::cell::Cell; use std::fmt::{Debug, Display}; use std::ops::*;
+#[derive(Debug, Clone, Copy, PartialEq, Default)] struct V2 { x: f64, y: f64 }
+impl Add for V2 { type Output = V2; fn add(self, o: V2) -> V2 { V2 { x: self.x + o.x, y: self.y + o.y } } }
+impl AddAssign for V2 { fn add_assign(&mut self, o: V2) { self.x += o.x; self.y += o.y; } }
+impl Neg for V2 { type Output = V2; fn neg(self) -> V2 { V2 { x: -self.x, y: -self.y } } }
+impl Mul<f64> for V2 { type Output = V2; fn mul(self, k: f64) -> V2 { V2 { x: self.x * k, ..self } } }
+struct Grid<T, const W: usize, const H: usize> { d: [[T; W]; H] }
+impl<T: Copy + Default, const W: usize, const H: usize> Index<(usize, usize)> for Grid<T, W, H> { type Output = T; fn index(&self, (x, y): (usize, usize)) -> &T { &self.d[y][x] } }
+impl<T: Copy + Default, const W: usize, const H: usize> IndexMut<(usize, usize)> for Grid<T, W, H> { fn index_mut(&mut self, (x, y): (usize, usize)) -> &mut T { &mut self.d[y][x] } }
+trait Shape { fn area(&self) -> f64; fn name(&self) -> String { String::from("shape") } }
+struct Sq(f64); struct Ci { r: f64 }
+impl Shape for Sq { fn area(&self) -> f64 { self.0 * self.0 } fn name(&self) -> String { format!("sq{}", self.0) } }
+impl Shape for Ci { fn area(&self) -> f64 { std::f64::consts::PI * self.r.powi(2) } }
+fn show<T>(items: &[T]) -> String where T: Display { items.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("|") }
+fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C { move |x| g(f(x)) }
+fn boxed(n: i32) -> Box<dyn Fn(i32) -> i32> { if n > 0 { Box::new(move |x| x + n) } else { Box::new(|x| x * 2) } }
+enum Tree<T> { Leaf, Node(Box<Tree<T>>, T, Box<Tree<T>>) }
+impl<T: Ord + Copy + Debug> Tree<T> {
+    fn ins(self, v: T) -> Tree<T> { match self { Tree::Leaf => Tree::Node(Box::new(Tree::Leaf), v, Box::new(Tree::Leaf)), Tree::Node(l, x, r) if v < x => Tree::Node(Box::new(l.ins(v)), x, r), Tree::Node(l, x, r) => Tree::Node(l, x, Box::new(r.ins(v))) } }
+    fn walk(&self, out: &mut Vec<T>) { if let Tree::Node(l, x, r) = self { l.walk(out); out.push(*x); r.walk(out); } }
+    fn depth(&self) -> usize { match self { Tree::Leaf => 0, Tree::Node(l, _, r) => 1 + l.depth().max(r.depth()) } }
+}
+struct Fib { a: u64, b: u64 } impl Iterator for Fib { type Item = u64; fn next(&mut self) -> Option<u64> { let r = self.a; self.a = self.b; self.b += r; Some(r) } }
+fn main() {
+    let mut p = V2 { x: 1.0, y: 2.0 }; p += V2 { x: 0.5, ..Default::default() }; println!("{:?} {:?} {:?}", p, -p * 2.0, p + p == p * 2.0);
+    let mut g = Grid::<u8, 3, 2> { d: [[0; 3]; 2] }; g[(2, 1)] = 7; g[(0, 0)] += 3; println!("{:?} {}", g.d, g[(2, 1)]);
+    let shapes: Vec<Box<dyn Shape>> = vec![Box::new(Sq(2.0)), Box::new(Ci { r: 1.5 })]; for s in &shapes { println!("{} {:.3}", s.name(), s.area()); } println!("{:.4}", shapes.iter().map(|s| s.area()).sum::<f64>());
+    println!("{} {}", show(&[1, 2, 3]), show(&["a", "b"])); println!("{}", compose(|x: i32| x + 1, |y| format!("<{y}>"))(4)); println!("{} {}", boxed(3)(4), boxed(0)(4));
+    let mut t = Tree::Leaf; for v in [5, 2, 8, 1, 9, 3] { t = t.ins(v); } let mut o = vec![]; t.walk(&mut o); println!("{o:?} {}", t.depth());
+    println!("{:?}", Fib { a: 0, b: 1 }.skip(5).step_by(2).take_while(|&x| x < 500).collect::<Vec<_>>());
+    let c = Rc::new(Cell::new(5)); let d = Rc::clone(&c); d.set(c.get() + 1); println!("{} {}", c.get(), Rc::ptr_eq(&c, &d));
+    let words = vec!["apple", "Bob", "cat"]; let (a, b): (Vec<&str>, Vec<&str>) = words.iter().partition(|w| w.len() > 3); println!("{a:?} {b:?}");
+    println!("{:?}", words.iter().map(|w| w.chars().rev().collect::<String>()).collect::<Vec<_>>()); println!("{:?} {:?}", words.iter().position(|&w| w == "cat"), words.iter().max_by_key(|w| w.len()));
+    let mut arr = [3, 1, 2]; arr.sort(); arr.reverse(); println!("{arr:?} {:?} {:?}", arr.iter().rev().skip(1).next(), arr.binary_search_by(|x| 1.cmp(x)));
+    let r: Result<Vec<i32>, _> = "1,2,x".split(',').map(|s| s.parse::<i32>()).collect(); println!("{r:?}"); let r: Option<Vec<u32>> = "123".chars().map(|c| c.to_digit(10)).collect(); println!("{r:?}");
+    println!("{:?}", [1, 2, 3, 4, 5].chunks(2).map(|c| c.iter().sum::<i32>()).collect::<Vec<_>>()); println!("{:?}", "a=1;b=2".split(';').filter_map(|kv| kv.split_once('=')).collect::<Vec<_>>());
+    let x = 'o: loop { let mut i = 0; loop { i += 1; if i == 7 { break 'o i * 2; } } }; println!("{x}"); println!("{}", { let v = [1u8, 2, 255]; v.iter().fold(0u8, |a, b| a.wrapping_add(*b)) });
+    let s = "héllo wörld"; println!("{} {} {:?} {:?}", s.len(), s.chars().count(), s.char_indices().nth(2), s.find('w')); println!("{}", s.bytes().map(|b| format!("{b:02x}")).collect::<Vec<_>>().concat());
+    println!("{:>10}|{:<10}|{:^10}|{:*^9}|{:#x}|{:#010b}|{:e}", "ab", "cd", "ef", "gh", 255, 5, 1234.5); println!("{0} {1} {0} {name}", 1, 2, name = "n"); println!("{:?} {:?}", "tab\t\"q\" \u{1F600} \\", '\'');
+    let i: i32 = "2147483647".parse().unwrap(); let k = i + arr[0]; println!("{k}");
+}

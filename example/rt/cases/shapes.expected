@@ -1,0 +1,27 @@
+V2 { x: 1.5, y: 2.0 } V2 { x: -3.0, y: -2.0 } false
+[[3, 0, 0], [0, 0, 7]] 7
+sq2 4.000
+shape 7.069
+11.0686
+1|2|3 a|b
+<5>
+7 8
+[1, 2, 3, 5, 8, 9] 3
+[5, 13, 34, 89, 233]
+6 true
+["apple"] ["Bob", "cat"]
+["elppa", "boB", "tac"]
+Some(2) Some("apple")
+[3, 2, 1] Some(2) Ok(2)
+Err(ParseIntError { kind: InvalidDigit })
+Some([1, 2, 3])
+[3, 7, 5]
+[("a", "1"), ("b", "2")]
+14
+2
+13 11 Some((3, 'l')) Some(7)
+68c3a96c6c6f2077c3b6726c64
+        ab|cd        |    ef    |***gh****|0xff|0b00000101|1.2345e3
+1 2 1 n
+"tab\t\"q\" 😀 \\" '\''
+[status 132]
