@@ -47,7 +47,7 @@ export -f run_one_test
 export COMPILER="{compiler}" LANGOS=linux
  do_timeout() {{ shift; "$@"; }}
 export -f do_timeout
-printf '%s\\n' "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" | xargs -P"$JOBS" -I{{}} bash -c 'run_one_test "$1"' _ {{}}
+printf '%s\\n' "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" | xargs -P"$JOBS" -I{{}} bash -c 'run_one_test "$@"' _ {{}} "" 0 ""
 """
     for requested in [None, '1', '2', '4', '16']:
         env = dict(PATH=str(tmp) + ':' + os.environ['PATH'])
@@ -57,4 +57,13 @@ printf '%s\\n' "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fixture}" "{fix
     for env in [{'FAKE_COMPILE_EXIT': '7'}, {'FAKE_RUN_EXIT': '124'}]:
         result = run(probe, PATH=str(tmp) + ':' + os.environ['PATH'], **env)
         assert result.returncode != 0 and 'FAIL probe' in result.stdout, result
+
+# The limit counts a program's own CPU time; waiting only counts toward the longer wall limit.
+limit = source[source.index('do_timeout() {'):source.index('export -f do_timeout')]
+spin = "python3 -c 'while True: pass'"
+for command, factor, expected in [('sleep 2', '12', 0), ('bash -c "exit 7"', '12', 7),
+                                  (spin, '600', 124), ('sleep 60', '1', 124)]:
+    result = run(f'{limit}\ndo_timeout 1 {command}', SUITE_WALL_FACTOR=factor)
+    assert result.returncode == expected, (command, factor, result)
+print('PASS CPU limit, wall limit and exit status')
 print('PASS nested workers, explicit integration budget, failure and timeout propagation')

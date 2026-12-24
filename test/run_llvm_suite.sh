@@ -31,16 +31,21 @@ export COMPILER=${COMPILER:-./out/lang}
 
 source "$(dirname "${BASH_SOURCE[0]}")/suite_workers.sh"
 
-# Portable timeout
+# Limit a program to SECS of its own CPU time, so a loaded host cannot fail a
+# program that only waited for a turn. A program that blocks instead of running
+# is still stopped, after SUITE_WALL_FACTOR times as long. Either way: status 124.
 do_timeout() {
-    local secs=$1; shift
+    local secs=$1 wall=() status; shift
     if command -v timeout &>/dev/null; then
-        timeout "$secs" "$@"
+        wall=(timeout "$((secs * ${SUITE_WALL_FACTOR:-12}))")
     elif command -v gtimeout &>/dev/null; then
-        gtimeout "$secs" "$@"
-    else
-        "$@"
+        wall=(gtimeout "$((secs * ${SUITE_WALL_FACTOR:-12}))")
     fi
+    (ulimit -S -t "$secs"; exec "${wall[@]}" "$@")
+    status=$?
+    # 128 + SIGXCPU, which is 24 on both Linux and macOS.
+    if [ "$status" = 152 ]; then return 124; fi
+    return "$status"
 }
 export -f do_timeout
 
