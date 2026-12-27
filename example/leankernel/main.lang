@@ -10,8 +10,38 @@ include "example/leankernel/equal.lang"
 include "example/leankernel/check.lang"
 include "example/leankernel/inductive.lang"
 include "example/leankernel/recursor.lang"
+
+// Called only after record has checked and installed this row. Keep no
+// pointers into the line arena, and let even a trailing table row clear it.
+func terminalTheorem(obj *Json) *Decl {
+    if obj.val != 1 || !streq(obj.child.key,"thm") { return nil; }
+    var d *Decl = get(nameField(obj.child,"name"));
+    if d.kind != THM || !d.value || d.value != termField(obj.child,"value") {
+        fail("expected a checked theorem body");
+    }
+    return d;
+}
+
+func reportTheorem(target *Decl, expected *u8) void {
+    if target == nil || !streq(paths[target.name],expected) { fail("wrong terminal theorem"); }
+    print("theorem "); println(paths[target.name]);
+    var i i64 = 1;
+    var count i64 = 0;
+    while i < nameCount {
+        var d *Decl = env[i];
+        if d != nil && d.kind == AXIOM {
+            print("axiom "); println(paths[i]); count += 1;
+        }
+        i += 1;
+    }
+    print("axioms "); print_int(count); println("");
+}
+
 func main(argc i64, argv **u8) i64 {
-    if argc != 2 { fail("usage - leankernel FILE.ndjson"); }
+    if argc != 2 && (argc != 4 || !streq(argv[2],"--expect")) {
+        fail("usage - leankernel FILE.ndjson [--expect NAME]");
+    }
+    var target *Decl = nil;
     var input *u8 = fopen(argv[1], "r");
     if input == nil { fail("open export"); }
     initExport();
@@ -27,9 +57,11 @@ func main(argc i64, argv **u8) i64 {
         space();
         if cursor != line + n { fail("trailing data"); }
         record(obj);
+        if argc == 4 { target = terminalTheorem(obj); }
     }
     if !feof(input) || ferror(input) { fail("read export"); }
     if !checked { fail("empty export"); }
+    if argc == 4 { reportTheorem(target,argv[3]); }
     print("checked "); print_int(checked); print(" declarations in "); print_int(records); println(" records");
     return 0;
 }

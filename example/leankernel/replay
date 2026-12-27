@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run in a fresh, writable extraction. The bundled metadata identifies the
+# input to this checker. It cannot authenticate the sender or the binaries.
+set -eu
+export LC_ALL=C
+unset LEAN_TRACE
+case $0 in */*) CDPATH='' cd -- "${0%/*}" ;; esac
+ulimit -s 65536
+./decode proof.use > proof.ndjson
+actual=$(sha256sum proof.ndjson)
+digest=${actual%% *}
+printf '%s\n' "$digest" | cmp -s - input.sha256 || {
+    echo 'replay: incorrect input digest' >&2
+    exit 1
+}
+# Treat the name as one literal argument, including backslashes and spaces.
+if ! IFS= read -r name < expected || ! printf '%s\n' "$name" | cmp -s - expected; then
+    echo 'replay: invalid expected name' >&2
+    exit 1
+fi
+./check proof.ndjson --expect "$name"
+printf 'sha256 %s\n' "$digest"

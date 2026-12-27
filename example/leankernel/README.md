@@ -7,6 +7,40 @@ translator. It stops at the first rejection, reporting the source line,
 constant and rule. Axioms are assumptions and get a type check. A successful
 run says nothing about whether those assumptions are appropriate.
 
+## Pack one theorem for offline replay
+
+From a Linux x86-64 checkout with the usual LLVM build tools, Python 3
+with lzma, `sha256sum` and `cmp`, run
+
+```sh
+example/leankernel/pack input.ndjson Nat.add_comm /tmp/add.tar.xz
+```
+
+This runs `make build`, compiles the checker and decoder from the sources
+it ships, replays the package and compares every restored byte before
+writing the archive. Use a safe UTF-8 3.2.0 export with LF-terminated rows,
+printable name components and a final theorem record. The usual kernel
+limits apply. Each encoded column must fit a 32-bit length. Use the exact
+name printed by `LEAN_TRACE` (numeric components start with `#` and literal
+dots, number signs and backslashes are backslash-escaped).
+
+In a fresh writable directory containing only the trusted archive, run
+
+```sh
+tar -xJf add.tar.xz && proof/replay
+```
+
+Replay needs Linux x86-64 with a compatible glibc and loader, tar, xz,
+`/bin/sh`, `sha256sum`, `cmp` and a 64 MiB stack allowance. It restores
+`proof/proof.ndjson`, checks SHA-256 and runs the entire checker from empty
+state with `--expect NAME`. It reports the final checked theorem, all
+declared axioms (including any unused ones), counts and digest. The name
+and digest identify this export under the included checker. Neither
+authenticates a sender or proves the implementation correct. Verify
+provenance separately before extracting or running executables.
+
+Run `test/leankernel/pack.sh` for the standalone regression tests.
+
 ## Reproduce on Linux x86-64
 
 Install Lean `leanprover/lean4:v4.38.0-rc2` with elan and use the repository's

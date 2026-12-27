@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Pack a safe 3.2.0 NDJSON export and its checker for offline Linux x86-64 replay."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+EXAMPLE = Path("example/leankernel")
+MAIN = str(EXAMPLE / "main.lang")
+BINDERS = ("default", "implicit", "strictImplicit", "instImplicit")
+
+
+def encode(source, digest):
+    # USE1 column order is shared with decode.c. Only substitute templates
+    # when serialization is byte-exact. All other rows travel literally.
+    cols = {k: bytearray() for k in
+            "tags fn arg body type binder prefix num string constant levels literal".split()}
+    last = []
+    tick = 0
+    name_id = 1
+
+    def put(column, n):
+        if type(n) is not int or not 0 <= n < 2**32:
+            raise ValueError(f"line {line_no}: expected uint32 in {column}")
+        while n >= 128:
+            cols[column].append(128 | (n & 127))
+            n >>= 7
+        cols[column].append(n)
+
+    def edge(column, index):
+        # Record both definitions and uses. The decoder repeats the same
+        # events and can recover each ID from its distance to the last use.
+        nonlocal tick
+        if type(index) is not int or not 0 <= index < len(last):
+            raise ValueError(f"line {line_no}: invalid expression reference")
+        put(column, tick - 1 - last[index])
+        last[index] = tick
+        tick += 1
+
+    for line_no, line in enumerate(source, 1):
+        digest.update(line)
+        if not line.endswith(b"\n") or b"\0" in line:
+            raise ValueError(f"line {line_no}: expected LF-terminated NDJSON without NUL")
+        row = json.loads(line.decode("utf-8"))
+        if not isinstance(row, dict):
+            raise ValueError(f"line {line_no}: expected an object")
+        canonical = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        use = len(row) == 2 and canonical.encode() + b"\n" == line
+        tag = "R"
+        if "ie" in row:
+            if row["ie"] != len(last):
+                raise ValueError(f"line {line_no}: expression order")
+            tag = "E"
+            if use and "app" in row and row["app"].keys() == {"arg", "fn"}:
+                tag = "A"
+                edge("fn", row["app"]["fn"])
+                edge("arg", row["app"]["arg"])
+            elif use and ("forallE" in row or "lam" in row):
+                binder = row.get("forallE", row.get("lam"))
+                if (binder.keys() == {"binderInfo", "body", "name", "type"}
+                        and binder["binderInfo"] in BINDERS):
+                    tags = "FGHI" if "forallE" in row else "LMNO"
+                    tag = tags[BINDERS.index(binder["binderInfo"])]
+                    edge("body", binder["body"])
+                    edge("type", binder["type"])
+                    put("binder", binder["name"])
+            elif use and "const" in row and row["const"].keys() == {"name", "us"}:
+                tag = "C"
+                put("constant", row["const"]["name"])
+                levels = row["const"]["us"]
+                put("levels", len(levels))
+                for level in levels:
+                    put("levels", level)
+            last.append(tick)
+            tick += 1
+        elif "in" in row:
+            if row["in"] != name_id:
+                raise ValueError(f"line {line_no}: name order")
+            tag = "P"
+            if "str" in row:
+                part = row["str"]
+                if not part["str"].isprintable():
+                    raise ValueError(f"line {line_no}: nonprinting name component")
+                if use and part.keys() == {"str", "pre"}:
+                    tag = "S"
+                    put("prefix", part["pre"])
+                    cols["string"].extend(json.dumps(part["str"], ensure_ascii=False).encode() + b"\0")
+            elif use and "num" in row and row["num"].keys() == {"i", "pre"}:
+                tag = "D"
+                put("prefix", row["num"]["pre"])
+                put("num", row["num"]["i"])
+            name_id += 1
+        cols["tags"].append(ord(tag))
+        if tag in ("E", "P", "R"):
+            cols["literal"].extend(line + b"\0")
+    if any(len(c) >= 2**32 for c in cols.values()):
+        raise ValueError("USE1 column too large")
+    return b"USE1" + struct.pack("<12I", *map(len, cols.values())) + b"".join(cols.values())
+
+
+def build(work):
+    # Use the development build's include walker. Compile the exact copies
+    # going into the archive, including make build's generated libc selector.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from dev_build import dependencies
+    subprocess.run(["make", "build"], check=True)
+    sources = sorted(dependencies([MAIN])) + ["LICENSE", str(EXAMPLE / "pack")]
+    for path in sources:
+        (work / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, work / path)
+    for path in ("decode.c", "replay"):
+        shutil.copyfile(EXAMPLE / path, work / path)
+    env = dict(os.environ, LANGBE="llvm", LANGOS="linux", LANG_ROOT=str(work))
+    subprocess.run([ROOT / "out/lang_next", MAIN, "-o", "check.ll"], cwd=work, env=env, check=True)
+    subprocess.run(["clang", "-O2", "-s", "check.ll", "-o", "check"], cwd=work, check=True)
+    subprocess.run(["clang", "-std=c11", "-O2", "-s", "decode.c", "-o", "decode"],
+                   cwd=work, check=True)
+    return sources
+
+
+def pack(source, expected, output, work):
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        (work / "proof.use").write_bytes(encode(stream, digest))
+    (work / "input.sha256").write_text(digest.hexdigest() + "\n", encoding="ascii")
+    (work / "expected").write_text(expected + "\n", encoding="utf-8")
+    sources = build(work)
+    # Run the actual launcher before publishing anything, then compare every byte.
+    result = subprocess.run(["/bin/sh", "replay"], cwd=work, check=True, stdout=subprocess.PIPE)
+    subprocess.run(["cmp", source, work / "proof.ndjson"], check=True)
+    executables = ["decode", "check", "replay"]
+    members = ["proof.use", "input.sha256", "expected", "decode.c"] + executables + sources
+    archive = work / "archive.tar.xz"
+    with tarfile.open(archive, "w:xz", format=tarfile.USTAR_FORMAT, preset=6) as tar:
+        for path in members:
+            info = tarfile.TarInfo("proof/" + path)
+            info.mode = 0o755 if path in executables else 0o644
+            info.size = (work / path).stat().st_size
+            with (work / path).open("rb") as f:
+                tar.addfile(info, f)
+    archive.replace(output)
+    sys.stdout.buffer.write(result.stdout)
+    print(f"packed {output} ({output.stat().st_size} bytes)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("export", type=Path)
+    parser.add_argument("theorem", help="fully qualified final theorem name in kernel trace syntax")
+    parser.add_argument("archive", type=Path, help="output .tar.xz")
+    args = parser.parse_args()
+    if os.uname().sysname != "Linux" or os.uname().machine != "x86_64":
+        parser.error("requires Linux x86-64")
+    if not args.theorem or not args.theorem.isprintable():
+        parser.error("expected a nonempty printable theorem name")
+    source = args.export.absolute()
+    output = args.archive.absolute()
+    if not source.is_file() or (output.exists() and source.samefile(output)):
+        parser.error("expected a regular input and a separate output")
+    os.chdir(ROOT)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        pack(source, args.theorem, output, Path(tmp))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            subprocess.CalledProcessError) as error:
+        sys.exit(f"pack failed: {error}")
