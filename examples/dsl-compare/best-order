@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Find a minimum-cost covering basket for one Tariff fn bill(units).
+
+Run make build first. On Linux use Python 3.11+ and a built Lake project
+with lean, lake, leanexport (NDJSON 3.2.0) and clang on PATH.
+Each [size, count] buys count separately charged orders of size 1..U.
+Discard surplus for free. At zero demand the basket is empty and the
+single is the cheapest nonempty order.
+
+Supported fragment: nonnegative i64 prices, lets, +, -, affine products,
+if (x > y) with else and explicit returns. Search is bounded. Unsupported
+plans and failed checks return unknown. The proofs concern translated terms.
+Translation, tools, native compilation, local cache storage and this driver
+are trusted. Use only your own private cache and trusted Lake projects.
+"""
+import argparse
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from best_order import audit, emit, ircheck, solve, tariff
+from best_order.tariff import require
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+LANG = ROOT / "out/lang_next"
+READER = "examples/dsl-compare/lang/reader.lang"
+KERNEL = "example/leankernel/main.lang"
+ARTIFACTS = ("plan.tariff", "plan.ast", "plan.ll", "plan.so", "cert.json",
+             "Cert.lean", "Cert.olean", "Cert.ndjson", "checker.ll", "checker", "build.log")
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def identity(source, U, project):
+    require(LANG.is_file(), "run make build first")
+    require((project / ".lake/build/lib/lean").is_dir(), "expected a built Lake project")
+    files = [Path(__file__).resolve(), LANG, Path(sys.executable)]
+    for tool in ("lake", "lean", "leanexport", "clang", "ld"):
+        path = shutil.which(tool)
+        require(path, f"missing {tool}")
+        files.append(Path(path).absolute())
+    # Most of Lean and clang live in shared libraries, not their small drivers.
+    libs = set()
+    for tool in files[1:]:
+        deps = subprocess.run(["ldd", tool.resolve()], text=True, capture_output=True)
+        require("not found" not in deps.stdout, f"missing library for {tool}")
+        libs.update(Path(s).resolve() for s in deps.stdout.split() if s.startswith("/"))
+    files.extend(libs)
+    for folder in ("src", "std", "example/leankernel", "examples/dsl-compare/lang"):
+        files.extend((ROOT / folder).rglob("*.lang"))
+    for pattern in ("*.py", "*.lean", "*.json"):
+        files.extend((HERE / "best_order").glob(pattern))
+    files.extend(project / f for f in ("lakefile.toml", "lakefile.lean", "lake-manifest.json",
+                                      "lean-toolchain") if (project / f).is_file())
+    return dict(source=hashlib.sha256(source).hexdigest(), U=U, project=str(project),
+                files={str(f): digest(f) for f in files},
+                env={k: hashlib.sha256(v.encode()).hexdigest() for k, v in os.environ.items()
+                     if k.startswith(("LEAN", "ELAN", "LAKE", "LD_", "CLANG_", "CCC_"))
+                     or k in ("PATH", "LIBRARY_PATH", "PYTHONPATH")})
+
+
+def certificate(d, source, U):
+    tree = tariff.read_plan((d / "plan.ast").read_text())
+    require(tree == tariff.parse(source), "source and Lang AST differ")
+    rows = tariff.analyze(tree, U)
+    ircheck.check((d / "plan.ll").read_text(), tree)
+    src, data = emit.generate(tree, rows, U)
+    data.update(source=hashlib.sha256(source).hexdigest(), ast=digest(d / "plan.ast"))
+    return tree, src, data
+
+
+def prove(d, source, U, project, log):
+    env = dict(os.environ, LANGBE="llvm", LANGOS="linux", LANG_CACHE=str(d / "lang-cache"))
+    env.pop("LEAN_PATH", None)
+
+    def run(*cmd, cwd=ROOT, output=None):
+        print("+", shlex.join(map(str, cmd)), "in", cwd,
+              ">" + output.name if output else "", file=log, flush=True)
+        subprocess.run(cmd, cwd=cwd, env=env, check=True, stdout=output or log, stderr=log)
+
+    plan = d / "plan.tariff"
+    plan.write_bytes(source)
+    run(LANG, "read", READER, plan, "-o", d / "plan.ast")
+    run(LANG, "--from-ast", d / "plan.ast", "--ast-source", plan, "-o", d / "plan.ll")
+    _, src, data = certificate(d, source, U)
+    (d / "Cert.lean").write_text(src)
+    (d / "cert.json").write_text(json.dumps(data))
+    run("clang", "-O2", "-fPIC", "-shared", "plan.ll", "-o", "plan.so", cwd=d)
+    run(LANG, KERNEL, "-o", d / "checker.ll")
+    run("clang", "-O2", "checker.ll", "-o", "checker", cwd=d)
+    run("lake", "env", "lean", d / "Cert.lean", "-R", d, "-o", d / "Cert.olean", cwd=project)
+    env["LEAN_PATH"] = str(d)
+    print("LEAN_PATH=" + str(d), file=log)
+    export = d / "Cert.ndjson"
+    with export.open("wb") as out:
+        run("leanexport", "Cert", "--", *audit.targets(data), cwd=d, output=out)
+    proof = digest(export)
+    print("+", shlex.join([str(d / "checker"), str(export)]), file=log, flush=True)
+    report = subprocess.check_output([d / "checker", export], cwd=d, stderr=log, text=True)
+    print(report, file=log, end="")
+    stats = audit.check(export, report, source, data)
+    require(digest(export) == proof, "export changed during checks")
+    return dict(targets=audit.targets(data), **stats)
+
+
+def artifacts(d):
+    pins = {f: digest(d / f) for f in ARTIFACTS}
+    for f in (d / "lang-cache").rglob("*"):
+        if f.is_file():
+            pins[str(f.relative_to(d))] = digest(f)
+    return pins
+
+
+def obtain(cache, project, source, U, fresh):
+    # The proof covers *all* n <= U. Never cache an individual quote.
+    inputs = identity(source, U, project)
+    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    pointer = cache / key
+    reused = pointer.exists() and not fresh
+    elapsed = 0
+    if not reused:
+        start = time.monotonic()
+        d = Path(tempfile.mkdtemp(dir=cache, prefix="proof."))
+        try:
+            with (d / "build.log").open("w") as log:
+                stats = prove(d, source, U, project, log)
+        except Exception as e:
+            raise ValueError(f"{e} (see {d / 'build.log'})") from e
+        require(identity(source, U, project) == inputs, "inputs changed during proof")
+        pins = artifacts(d)
+        manifest = d / "checked.json"
+        manifest.write_text(json.dumps(dict(inputs=inputs, pins=pins, **stats), indent=2))
+        tmp = d / "pointer"
+        tmp.write_text(f"{d.name} {digest(manifest)}\n")
+        tmp.replace(pointer)
+        elapsed = time.monotonic() - start
+
+    name, expected = pointer.read_text().split()
+    d = (cache / name).resolve()
+    require(d.parent == cache and digest(d / "checked.json") == expected,
+            "changed cache manifest, use --fresh")
+    receipt = json.loads((d / "checked.json").read_text())
+    require(receipt["inputs"] == inputs, "different proof inputs")
+    require(receipt["pins"] == artifacts(d),
+            "changed proof artifacts, use --fresh")
+    require((d / "plan.tariff").read_bytes() == source, "different tariff")
+    tree, src, data = certificate(d, source, U)
+    require(receipt["targets"] == audit.targets(data) and (d / "Cert.lean").read_text() == src
+            and (d / "cert.json").read_text() == json.dumps(data), "wrong proof or schedule")
+    return d, tree, data, reused, elapsed
+
+
+def reprice(d, tree, data, result):
+    bill = ctypes.CDLL(str(d / "plan.so")).bill
+    bill.argtypes = [ctypes.c_int64]
+    bill.restype = ctypes.c_int64
+
+    def charge(q):
+        require(1 <= q <= data["U"], "illegal order")
+        p = bill(q)
+        require(p == tariff.eval_at(tree, q) == tariff.price(data["pieces"], q),
+                "native repricing mismatch")
+        return p
+
+    basket = result["basket"]
+    require(all(k > 0 for q, k in basket), "invalid multiplicity")
+    require(sum(charge(q)*k for q, k in basket) == result["cents"], "wrong basket cost")
+    require(charge(result["best_single_size"]) == result["best_single_cents"], "wrong single")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--project", required=True, type=Path, help="built Lake project")
+    parser.add_argument("--cache", type=Path, default=ROOT / "out/best-order")
+    parser.add_argument("--fresh", action="store_true", help="regenerate and check the proof")
+    parser.add_argument("file", type=Path)
+    parser.add_argument("U")
+    parser.add_argument("n")
+    args = parser.parse_args()
+    args.U, args.n = int(args.U), int(args.n)
+    start = time.monotonic()
+    require(1 <= args.U <= tariff.I64_MAX, "U must be a positive i64")
+    require(0 <= args.n <= args.U, "demand outside 0..U")
+    with args.file.open("rb") as f:
+        source = f.read(65537)
+    require(0 < len(source) <= 65536 and b"\0" not in source, "invalid length or NUL")
+    tariff.analyze(tariff.parse(source), args.U)
+    cache = args.cache.resolve()
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (cache / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        d, tree, data, reused, elapsed = obtain(cache, args.project.resolve(), source,
+                                                args.U, args.fresh)
+        result = solve.quote(data, args.n)
+        reprice(d, tree, data, result)
+        require(source == args.file.read_bytes(), "tariff changed during query")
+    print(json.dumps(dict(status="checked", U=args.U, **result, source_sha256=data["source"],
+                          evidence=str(d), reused=reused, proof_seconds=round(elapsed, 4),
+                          query_seconds=round(time.monotonic()-start-elapsed, 4))))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(json.dumps(dict(status="unknown", reason=str(exc) or type(exc).__name__)))
+        sys.exit(2)
