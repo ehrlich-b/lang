@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -94,6 +95,128 @@ class BuildOutputTests(unittest.TestCase):
                 self.assertIn(b"output path is the input file", result.stderr)
                 self.assertEqual(self.source.read_bytes(), FIXTURE.read_bytes())
                 self.assertTrue(self.output.is_symlink())
+
+    def run_program(self, text):
+        self.source.write_text("#include <stdio.h>\n" + text)
+        result = self.build(self.source, self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return subprocess.run([self.output], capture_output=True, timeout=3)
+
+    def assert_missing(self, result, name, where):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(result.stderr.decode().startswith(
+            f"{where}: function '{name}' reached its end without returning a value, "
+            "but the caller uses the value\n"), result.stderr)
+        self.assertIn(b"^", result.stderr)
+
+    def test_missing_value_is_reported_when_used(self):
+        positive = "static int f(int n) { if (n > 0) return n; }\n"
+        used = {
+            "direct": "int main(void) { puts(\"before\"); printf(\"%d\\n\", f(-1)); return 0; }",
+            "pointer": "int main(void) { int (*p)(int) = f; puts(\"before\"); return p(-1); }",
+            "wrapper": "int g(void) { return f(-1); }\n"
+                       "int main(void) { puts(\"before\"); int v = g(); return v; }",
+            "comma": "int main(void) { int v = (puts(\"before\"), f(-1)); return v; }",
+            "choice": "int main(void) { puts(\"before\"); int v = 1 ? f(-1) : 2; return v; }",
+        }
+        for name, caller in used.items():
+            with self.subTest(case=name):
+                result = self.run_program(positive + caller + "\n")
+                # The function is on line 2, after the include.
+                self.assert_missing(result, "f", f"{self.source}:2:12")
+                self.assertEqual(result.stdout, b"before\n")
+
+    def test_missing_value_names_the_definition(self):
+        result = self.run_program(
+            "static int f(int n);\nint main(void) { return f(0); }\n"
+            "static int f(int n) { if (n) return 1; }\n")
+        self.assert_missing(result, "f", f"{self.source}:4:12")
+        header = self.directory / "local.h"
+        header.write_text("static int in_header(int n) { if (n) return 1; }\n")
+        result = self.run_program('#include "local.h"\nint main(void) { return in_header(0); }\n')
+        self.assert_missing(result, "in_header", f"{header}:1:12")
+
+    def test_missing_value_in_switch_and_goto(self):
+        for body in ("switch (n) { case 1: return 1; }", "if (n) goto out; return 1; out: ;",
+                     "while (1) { if (n) break; return 1; }"):
+            with self.subTest(body=body):
+                result = self.run_program(
+                    f"static int f(int n) {{ {body} }}\nint main(void) {{ return f(2); }}\n")
+                self.assert_missing(result, "f", f"{self.source}:2:12")
+
+    def test_missing_value_of_a_function_with_no_return(self):
+        result = self.run_program(
+            "static int f(void) { puts(\"in\"); }\nint main(void) { int r = f(); return r; }\n")
+        self.assert_missing(result, "f", f"{self.source}:2:12")
+        self.assertEqual(result.stdout, b"in\n")
+
+    def test_used_call_that_never_runs_is_silent(self):
+        result = self.run_program(
+            "static int f(void) { puts(\"in\"); }\n"
+            "int main(void) { int x = 0, a = 0; if (x) x = f(); a && f(); return x; }\n")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+
+    def test_ignored_missing_value_is_silent(self):
+        result = self.run_program(
+            "static int f(int n) { if (n > 0) return n; }\n"
+            "static int g(void) { return 0; }\n"
+            "int main(void) { int (*p)(int) = f; int (*q)(void) = g; int x = 1;\n"
+            "  f(-1); (void)f(-1); (f(-1), 0); x ? f(-1) : f(-2); p(-1);\n"
+            "  for (f(-1); x < 2; f(-1)) x++;\n"
+            "  return g() + q() + (int)sizeof f(-1) - 4; }\n")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+
+    def test_parser_limit_from_the_environment_applies(self):
+        self.source.write_text("int main(void) { return " + "(" * 40 + "0" + ")" * 40 + "; }\n")
+        self.assertEqual(self.build(self.source, self.output).returncode, 0)
+        for setting, message in (("LANG_PARSER_MAX_DEPTH", b"nesting exceeds the parser depth limit"),
+                                 ("LANG_PARSER_MAX_WORK", b"parser recognition budget exceeded")):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, {setting: "64"}):
+                result = self.build(self.source, self.output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_very_deep_nesting_is_a_located_refusal(self):
+        self.source.write_text("int main(void) { int a = 0; return " + "(int)" * 600 + "a; }\n")
+        result = self.build(self.source, self.output)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"{self.source}:1:1: program nests too deeply".encode(), result.stderr)
+
+    def test_syntax_errors_name_no_grammar_rules(self):
+        for text, expected in (("int main(void) { return (1 + ; }", b"(expected an expression)"),
+                               ("int main(void) { return 0; ", b"(expected a statement or '}')")):
+            with self.subTest(text=text):
+                self.source.write_text(text + "\n")
+                result = self.build(self.source, self.output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_abort_is_not_reaching_the_end(self):
+        result = self.run_program("void abort(void);\nstatic int die(void) { abort(); }\n"
+                                  "int main(void) { int x = 0; if (x) return die(); return 0; }\n")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+
+    def test_refusals_name_the_line(self):
+        for source, expected in (
+            ("static int f(int i, int a[i++]) { return i; }\nint main(void) { int a[1]; return f(0, a); }\n",
+             ":1:27: array parameter size with side effects is unsupported"),
+            ("long llabs(long x) { return x; }\nint main(void) { return 0; }\n",
+             "redefining a C library integer function is unsupported"),
+            ("int missing(int);\nint main(void) { return missing(0); }\n",
+             "undefined function 'missing'"),
+            ("int main(void) { double (*f)(double);\n    double g(int);\n    return g(1) != 0; }\n",
+             "unsupported native function with floating values"),
+            ("int main(void) { double x = 1.0; return x % 2; }\n", "integer operand required"),
+            ("int main(void) { char *p = 0; p = p + 1.5; return 0; }\n",
+             "floating operand with a non-arithmetic operand"),
+            ("int main(void) { char *s = \"\xff\"; return 0; }\n".encode("latin-1"), "source is not UTF-8"),
+        ):
+            with self.subTest(expected=expected):
+                self.source.write_bytes(source if isinstance(source, bytes) else source.encode())
+                result = self.build(self.source, self.output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected.encode(), result.stderr)
+                self.assertIn(b"^", result.stderr)
 
     def test_failed_compile_leaves_output_link_in_place(self):
         self.output.symlink_to(self.source)

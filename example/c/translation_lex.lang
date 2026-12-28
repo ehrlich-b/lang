@@ -32,7 +32,7 @@ func cx_match_at(s *u8, end i64, start i64, spelling *u8) bool {
 
 // Grammar keywords match by text, while identifier positions accept only names.
 func cx_keyword(text *u8, length i64) bool {
-    var words *u8 = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool _Generic ";
+    var words *u8 = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool _Generic __builtin_offsetof ";
     var start i64 = 0;
     var end i64 = 0;
     while *(words + end) != 0 {
@@ -43,6 +43,48 @@ func cx_keyword(text *u8, length i64) bool {
         end = end + 1;
     }
     return false;
+}
+
+// The offset after `((...))` when every attribute in it only advises the
+// compiler. Any other attribute can change meaning, and stays a syntax error.
+func cx_harmless_attribute(text *u8, at i64) i64 {
+    var depth i64 = 0;
+    var i i64 = at;
+    var seen bool = false;
+    while *(text + i) != 0 {
+        var c i64 = *(text + i);
+        if c == 40 { depth = depth + 1; i = i + 1; }
+        else if c == 41 {
+            depth = depth - 1; i = i + 1;
+            if depth == 0 { if seen { return i; } return 0; }
+        } else if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 { i = i + 1; }
+        else if depth == 2 && cx_ident_byte(c) {
+            var end i64 = i;
+            while cx_ident_byte(*(text + end)) { end = end + 1; }
+            var from i64 = i;
+            var to i64 = end;
+            if to - from > 4 && str_eq_n(text + from, 2, "__", 2) && str_eq_n(text + to - 2, 2, "__", 2) {
+                from = from + 2; to = to - 2;
+            }
+            var word *u8 = str_dup_n(text + from, to - from);
+            if !cx_listed("noinline noclone noipa unused used const pure nothrow cold hot always_inline noreturn format malloc ", word) { return 0; }
+            seen = true;
+            i = end;
+            // format(printf, 1, 2) takes arguments that only describe the call.
+            if streq(word, "format") || streq(word, "malloc") {
+                while *(text + i) == 32 { i = i + 1; }
+                if *(text + i) == 40 {
+                    var inner i64 = 0;
+                    while *(text + i) != 0 {
+                        if *(text + i) == 40 { inner = inner + 1; }
+                        if *(text + i) == 41 { inner = inner - 1; if inner == 0 { i = i + 1; break; } }
+                        i = i + 1;
+                    }
+                }
+            }
+        } else { return 0; }
+    }
+    return 0;
 }
 
 func cx_tokens(text *u8) *u8 {
@@ -96,6 +138,14 @@ func cx_tokens(text *u8) *u8 {
             // <c_xor> matches by kind, so only a bare caret may keep that kind.
             if kind == TOK_C_XOR { kind = TOK_C_XOR_ASSIGN; }
             end = start + 2;
+        }
+        if kind == TOK_IDENT && cx_match_at(text, end, start, "__attribute__") && end == start + 13 {
+            var after i64 = cx_harmless_attribute(text, end);
+            if after > 0 {
+                tok_next(scan);
+                while !tok_eof(scan) && tok_start_offset(scan) < after { tok_next(scan); }
+                continue;
+            }
         }
         if kind == TOK_IDENT && cx_keyword(text + start, end - start) { kind = TOK_C_KEYWORD; }
         tok_stream_push(result, kind, start, end - start, nil);

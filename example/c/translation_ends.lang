@@ -1,0 +1,165 @@
+// Which functions can reach their end without returning a value.
+//
+// cx_completes asks whether control can reach the end of a statement. When the
+// syntax does not settle it, the answer is yes: that only adds a run-time check.
+
+func cx_calls_exit(n *PNode) bool {
+    // An expression statement that is exactly a call of the library's exit.
+    var value *PNode = pnode_get(n, "value");
+    if value == nil || vec_len(pnode_require(value, "rest").children) != 0 { return false; }
+    var assignment *PNode = pnode_require(value, "first");
+    if pnode_get(assignment, "tail") != nil { return false; }
+    var expr *PNode = pnode_require(assignment, "head");
+    if pnode_get(expr, "choice") != nil || vec_len(pnode_require(expr, "rest").children) != 0 { return false; }
+    var unary *PNode = pnode_require(expr, "first");
+    if !pnode_is(unary, "postfix") { return false; }
+    var ops *PNode = pnode_require(unary, "ops");
+    if vec_len(ops.children) != 1 || !pnode_is(pnode_child(ops, 0), "call") { return false; }
+    var base *PNode = pnode_require(unary, "base");
+    return pnode_is(base, "name") && streq(base.text, "exit") && cx_is_library("exit");
+}
+
+func cx_is_library(name *u8) bool {
+    var b *CxBinding = cx_find(cx_globals, name);
+    return b != nil && b.typ.kind == CX_FUNC && b.defined == 0;
+}
+
+// Parentheses around a nonzero integer literal.
+func cx_literal_true(n *PNode) bool {
+    if vec_len(pnode_require(n, "rest").children) != 0 { return false; }
+    var assignment *PNode = pnode_require(n, "first");
+    if pnode_get(assignment, "tail") != nil { return false; }
+    var expr *PNode = pnode_require(assignment, "head");
+    if pnode_get(expr, "choice") != nil || vec_len(pnode_require(expr, "rest").children) != 0 { return false; }
+    var unary *PNode = pnode_require(expr, "first");
+    if !pnode_is(unary, "postfix") || vec_len(pnode_require(unary, "ops").children) != 0 { return false; }
+    var base *PNode = pnode_require(unary, "base");
+    if pnode_is(base, "paren") { return cx_literal_true(pnode_require(base, "value")); }
+    if !pnode_is(base, "number") || cx_is_float_literal(base.text) { return false; }
+    var digit *u8 = base.text;
+    if *digit == 48 && (*(digit + 1) == 120 || *(digit + 1) == 88) { digit = digit + 2; }
+    while cx_digit(*digit) < 16 {
+        if *digit != 48 { return true; }
+        digit = digit + 1;
+    }
+    return false;
+}
+
+func cx_is_loop(n *PNode) bool { return pnode_is(n, "while") || pnode_is(n, "do") || pnode_is(n, "for"); }
+
+// Whether a statement with this tag is inside n and belongs to the loop or
+// switch that n is the body of.
+func cx_reaches(n *PNode, tag *u8) bool {
+    if n == nil { return false; }
+    if pnode_is(n, tag) { return true; }
+    if cx_is_loop(n) && !streq(tag, "default") { return false; }
+    if pnode_is(n, "switch") { return false; }
+    if n.children == nil { return false; }
+    var i i64 = 0;
+    while i < vec_len(n.children) {
+        if cx_reaches(pnode_child(n, i), tag) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether control can enter somewhere inside n other than at its start.
+func cx_has_target(n *PNode) bool {
+    if n == nil { return false; }
+    if pnode_is(n, "label") || pnode_is(n, "case") || pnode_is(n, "default") { return true; }
+    if n.children == nil { return false; }
+    var i i64 = 0;
+    while i < vec_len(n.children) {
+        if cx_has_target(pnode_child(n, i)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func cx_block_completes(n *PNode) bool {
+    var items *PNode = pnode_require(n, "items");
+    var reached bool = true;
+    var i i64 = 0;
+    while i < vec_len(items.children) {
+        var item *PNode = pnode_child(items, i);
+        if cx_has_target(item) { reached = cx_completes(item); }
+        else if reached { reached = cx_completes(item); }
+        i = i + 1;
+    }
+    return reached;
+}
+
+func cx_completes(n *PNode) bool {
+    if pnode_is(n, "block") { return cx_block_completes(n); }
+    if pnode_is(n, "ret") || pnode_is(n, "jump") || pnode_is(n, "break") || pnode_is(n, "continue") { return false; }
+    if pnode_is(n, "if") {
+        var alt *PNode = pnode_get(n, "alt");
+        if alt == nil { return true; }
+        return cx_completes(pnode_require(n, "body")) || cx_completes(pnode_require(alt, "body"));
+    }
+    if cx_is_loop(n) {
+        var cond *PNode = pnode_get(n, "cond");
+        if cond != nil && !cx_literal_true(cond) { return true; }
+        return cx_reaches(pnode_require(n, "body"), "break");
+    }
+    if pnode_is(n, "switch") {
+        var body *PNode = pnode_require(n, "body");
+        return !cx_reaches(body, "default") || cx_reaches(body, "break") || cx_completes(body);
+    }
+    if pnode_is(n, "label") || pnode_is(n, "case") || pnode_is(n, "default") {
+        return cx_completes(pnode_require(n, "body"));
+    }
+    if pnode_is(n, "expr") { return !cx_calls_exit(n); }
+    return true;
+}
+
+func cx_function_binding(n *PNode) *CxBinding {
+    return cx_find(cx_globals, cx_declarator_name(pnode_require(n, "head")).text);
+}
+
+func cx_find_falls(nodes *u8) void {
+    var i i64 = 0;
+    while i < vec_len(nodes) {
+        var n *PNode = vec_get(nodes, i);
+        i = i + 1;
+        if !pnode_is(n, "function") { continue; }
+        var b *CxBinding = cx_function_binding(n);
+        // Reaching the end of main returns 0.
+        if streq(b.name, "main") || b.typ.elem.kind == CX_VOID { continue; }
+        var tail *PNode = pnode_require(n, "tail");
+        if !cx_block_completes(tail) { continue; }
+        b.falls = 1;
+        cx_some_fall = 1;
+    }
+    if cx_some_fall != 0 {
+        ast_push(cx_declarations, ast_var("__c_missing", ast_type_i64(), ast_int(0)));
+    }
+}
+
+// The driver finds this name in the generated IR and defines it, using the
+// offset to report the function's own file and line.
+func cx_no_value_stub(b *CxBinding) *u8 {
+    var name *u8 = str_concat("__c_no_value_", cx_decimal(b.at.start));
+    if cx_find(cx_imports, name) == nil {
+        var ret *CxType = cx_type_new(CX_VOID, "void", 0, 1);
+        vec_push(cx_imports, cx_binding(name, name, ret, nil));
+        ast_push(cx_declarations, cx_extern(name, 0, ret));
+    }
+    return name;
+}
+
+// A call through a pointer only knows the address it called.
+func cx_report_indirect(nodes *u8) void {
+    var body *u8 = ast_vec();
+    var i i64 = 0;
+    while i < vec_len(nodes) {
+        var n *PNode = vec_get(nodes, i);
+        i = i + 1;
+        if !pnode_is(n, "function") { continue; }
+        var b *CxBinding = cx_function_binding(n);
+        if b.falls == 0 { continue; }
+        var same *u8 = ast_eq(ast_ident("__c_missing"), cx_word(ast_addr(ast_ident(b.native))));
+        ast_push(body, ast_if(same, ast_block1(ast_expr_stmt(ast_call0(cx_no_value_stub(b)))), nil));
+    }
+    ast_push(cx_declarations, ast_func("__c_missing_call", ast_vec(), ast_type_void(), ast_block(body)));
+}

@@ -10,7 +10,16 @@ char *strchr(const char *, int);
 char *strrchr(const char *, int);
 char *strstr(const char *, const char *);
 char *strcat(char *, const char *);
+char *strncat(char *, const char *, size_t);
+size_t strspn(const char *, const char *);
+size_t strcspn(const char *, const char *);
+char *strpbrk(const char *, const char *);
+char *strtok(char *, const char *);
+char *strdup(const char *);
+char *strerror(int);
 int memcmp(const void *, const void *, size_t);
 void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
 void *memset(void *, int, size_t);
 #endif

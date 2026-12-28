@@ -1,12 +1,26 @@
 struct CxExpr {
     typ *CxType; code *u8; address *u8; binding *CxBinding;
-    constant i64; value i64; bytes *u8;
+    constant i64; value i64; bytes *u8; lazy *CxLazy;
+    literal i64;  // a floating literal, with its value as f64 bits in value
 }
+// A value that is only checked if the program uses it: a call that might not
+// return one, or a comma or ?: that ends in such a call.
+struct CxLazy {
+    kind i64; at *PNode; function *CxBinding; callee *u8; cond *u8; statements *u8;
+    yes *CxExpr; no *CxExpr;
+}
+var CX_LAZY_CALL i64 = 1;
+var CX_LAZY_COMMA i64 = 2;
+var CX_LAZY_CHOICE i64 = 3;
+var cx_some_fall i64 = 0;
+var cx_some_indirect_check i64 = 0;
+var cx_unevaluated i64 = 0;
+
 var cx_precedence *PrecTable = nil;
 var cx_imports *u8 = nil;
 
 func cx_expr(typ *CxType, code *u8) *CxExpr {
-    var value *CxExpr = alloc(56);
+    var value *CxExpr = alloc(72);
     value.typ = typ; value.code = code;
     return value;
 }
@@ -31,7 +45,7 @@ func cx_ast_cast(typ *u8, value *u8) *u8 {
 }
 
 func cx_convert(typ *CxType, value *u8) *u8 {
-    if typ.kind != CX_INT || typ.size == 8 { return value; }
+    if (typ.kind != CX_INT && typ.kind != CX_FLOAT) || typ.size == 8 { return value; }
     return cx_ast_cast(cx_storage_type(typ), cx_word(value));
 }
 
@@ -55,8 +69,7 @@ func cx_decay(e *CxExpr) *CxExpr {
         if e.binding != nil {
             var name *u8 = e.binding.native;
             if e.binding.defined == 0 {
-                if e.typ.variadic != 0 { cx_error(e.binding.at, "address of variadic native function is unsupported"); }
-                name = cx_import(e.binding, vec_len(e.typ.params), e.binding.at);
+                name = cx_import(e.binding, vec_len(e.typ.params) + e.typ.variadic, e.binding.at);
             }
             address = ast_addr(ast_ident(name));
         }
@@ -65,27 +78,164 @@ func cx_decay(e *CxExpr) *CxExpr {
     return e;
 }
 
+func cx_lazy(kind i64, at *PNode) *CxLazy {
+    var lazy *CxLazy = alloc(64);
+    lazy.kind = kind; lazy.at = at;
+    return lazy;
+}
+
+func cx_deferred(typ *CxType, lazy *CxLazy) *CxExpr {
+    var e *CxExpr = cx_expr(typ, nil);
+    e.lazy = lazy;
+    return e;
+}
+
+// The value of a deferred expression, in a program that uses it.
+func cx_lazy_value(e *CxExpr) *u8 {
+    var lazy *CxLazy = e.lazy;
+    if lazy.kind == CX_LAZY_COMMA {
+        return ast_block_expr(lazy.statements, cx_value(lazy.yes, lazy.at));
+    }
+    if lazy.kind == CX_LAZY_CHOICE { return cx_choose(e.typ, lazy.cond, lazy.yes, lazy.no, lazy.at); }
+    var statements *u8 = lazy.statements;
+    if statements == nil { statements = ast_vec(); }
+    if cx_unevaluated != 0 { return ast_block_expr(statements, lazy.cond); }
+    var missing *u8 = ast_ident("__c_missing");
+    var result *u8 = nil;
+    var failed *u8 = nil;
+    var report *u8 = "__c_missing_call";
+    if lazy.function != nil {
+        result = cx_save_word(statements, lazy.cond);
+        failed = ast_ne(missing, ast_int(0));
+        report = cx_no_value_stub(lazy.function);
+    } else {
+        cx_some_indirect_check = 1;
+        result = cx_save_word(statements, lazy.cond);
+        failed = ast_eq(missing, lazy.callee);
+    }
+    ast_push(statements, ast_if(failed, ast_block1(ast_expr_stmt(ast_call0(report))), nil));
+    return ast_block_expr(statements, result);
+}
+
+// What to emit where C ignores the value.
+func cx_discard(e *CxExpr, at *PNode) *u8 {
+    var lazy *CxLazy = e.lazy;
+    if lazy == nil { return cx_value(e, at); }
+    if lazy.kind == CX_LAZY_COMMA {
+        return ast_block_expr(lazy.statements, cx_discard(lazy.yes, lazy.at));
+    }
+    if lazy.kind == CX_LAZY_CHOICE {
+        var body *u8 = ast_vec();
+        ast_push(body, ast_if(lazy.cond, ast_block1(ast_expr_stmt(cx_discard(lazy.yes, lazy.at))),
+                              ast_block1(ast_expr_stmt(cx_discard(lazy.no, lazy.at)))));
+        return ast_block_expr(body, ast_int(0));
+    }
+    if lazy.statements != nil { return ast_block_expr(lazy.statements, lazy.cond); }
+    return lazy.cond;
+}
+
 func cx_value(e *CxExpr, at *PNode) *u8 {
     e = cx_decay(e);
-    if e.typ.kind == CX_AGGREGATE { return e.address; }
+    if e.lazy != nil { return cx_convert(e.typ, cx_lazy_value(e)); }
+    if e.typ.kind == CX_AGGREGATE {
+        if e.address == nil { cx_error(at, "unsupported aggregate value"); }
+        return e.address;
+    }
     if e.code != nil { return cx_convert(e.typ, e.code); }
     return cx_convert(e.typ, cx_target(e.typ, e.address));
 }
 
 func cx_scalar(e *CxExpr, at *PNode) *u8 {
     e = cx_decay(e);
+    if e.typ.kind == CX_FLOAT { cx_error(at, "integer or pointer operand required"); }
     if e.typ.kind != CX_INT && e.typ.kind != CX_PTR { cx_error(at, "scalar operand required"); }
     return cx_value(e, at);
 }
 
+// Floating values travel as integer bits and become f32 or f64 only inside an operation.
+func cx_bits_name(t *u8) *u8 {
+    if streq(t, "f32") { return "u32"; }
+    return "u64";
+}
+
+func cx_numeric1(op *u8, dst *u8, src *u8, value *u8) *u8 {
+    var args *u8 = ast_vec();
+    ast_push(args, value);
+    return ast_numeric(op, dst, src, args);
+}
+
+func cx_from_bits(t *u8, bits *u8) *u8 { return cx_numeric1("bitcast", t, cx_bits_name(t), cx_word(bits)); }
+
+func cx_to_bits(t *u8, value *u8) *u8 { return cx_numeric1("bitcast", cx_bits_name(t), t, value); }
+
+func cx_float_op(op *u8, dst *u8, t *u8, l *u8, r *u8) *u8 {
+    var args *u8 = ast_vec();
+    ast_push(args, cx_from_bits(t, l));
+    ast_push(args, cx_from_bits(t, r));
+    return ast_numeric(op, dst, t, args);
+}
+
+func cx_runtime(name *u8, count i64, returns *CxType) *u8 {
+    if cx_find(cx_imports, name) == nil {
+        vec_push(cx_imports, cx_binding(name, name, returns, nil));
+        ast_push(cx_declarations, cx_extern(name, count, returns));
+    }
+    return name;
+}
+
+// The one place that converts a value to another scalar type.
+func cx_to(typ *CxType, e *CxExpr, at *PNode) *u8 {
+    e = cx_decay(e);
+    if typ.kind == CX_FLOAT {
+        var dst *u8 = cx_float_name(typ);
+        if e.typ.kind == CX_FLOAT {
+            var v *u8 = cx_value(e, at);
+            if e.typ.size == typ.size { return v; }
+            var src *u8 = cx_float_name(e.typ);
+            return cx_to_bits(dst, cx_numeric1("convert", dst, src, cx_from_bits(src, v)));
+        }
+        if e.typ.kind != CX_INT { cx_error(at, "unsupported floating conversion"); }
+        var from *u8 = "i64";
+        if e.typ.size == 8 && e.typ.unsigned != 0 { from = "u64"; }
+        return cx_to_bits(dst, cx_numeric1("convert", dst, from, cx_word(cx_value(e, at))));
+    }
+    if e.typ.kind == CX_FLOAT {
+        if typ.kind != CX_INT { cx_error(at, "unsupported floating conversion"); }
+        // The core's own conversion traps out of range. These match gcc on x86-64.
+        var name *u8 = "__c_to_i32";
+        if typ.size == 8 || (typ.size == 4 && typ.unsigned != 0) { name = "__c_to_i64"; }
+        if typ.size == 8 && typ.unsigned != 0 { name = "__c_to_u64"; }
+        cx_runtime(name, 1, cx_integer(8, 0));
+        return cx_convert(typ, ast_call1(name, cx_to(cx_float(8), e, at)));
+    }
+    return cx_convert(typ, cx_scalar(e, at));
+}
+
+// Truth is a comparison with zero for a float: the bits of -0.0 are not zero.
+func cx_truth(e *CxExpr, at *PNode) *u8 {
+    e = cx_decay(e);
+    if e.typ.kind == CX_FLOAT {
+        var t *u8 = cx_float_name(e.typ);
+        return cx_float_op("ne", "i64", t, cx_value(e, at), ast_int(0));
+    }
+    return cx_scalar(e, at);
+}
+
+// The default argument promotions.
+func cx_promoted_argument(e *CxExpr, at *PNode) *u8 {
+    e = cx_decay(e);
+    if e.typ.kind == CX_FLOAT { return cx_to(cx_float(8), e, at); }
+    return cx_scalar(e, at);
+}
+
 func cx_as(typ *CxType, e *CxExpr, at *PNode) *u8 {
     e = cx_decay(e);
-    if typ.kind != CX_INT && typ.kind != CX_PTR { cx_error(at, "unsupported value conversion"); }
+    if !cx_scalar_type(typ) { cx_error(at, "unsupported value conversion"); }
     if (e.typ.kind == CX_PTR && typ.kind == CX_INT) ||
        (e.typ.kind == CX_INT && typ.kind == CX_PTR && (e.constant == 0 || e.value != 0)) {
         cx_error(at, "implicit pointer/integer conversion");
     }
-    return cx_convert(typ, cx_scalar(e, at));
+    return cx_to(typ, e, at);
 }
 
 func cx_digit(c i64) i64 {
@@ -95,8 +245,76 @@ func cx_digit(c i64) i64 {
     return 16;
 }
 
+extern func strtod(s *u8, end *u8) f64;
+extern func strtof(s *u8, end *u8) f32;
+
+func cx_is_float_literal(text *u8) bool {
+    var hex bool = *text == 48 && (*(text + 1) == 120 || *(text + 1) == 88);
+    var i i64 = 0;
+    while *(text + i) != 0 {
+        var c i64 = *(text + i);
+        if c == 46 { return true; }
+        if hex && (c == 112 || c == 80) { return true; }
+        if !hex && (c == 101 || c == 69) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func cx_float_literal(at *PNode) *CxExpr {
+    var text *u8 = at.text;
+    var end *u8 = nil;
+    var hex bool = *text == 48 && (*(text + 1) == 120 || *(text + 1) == 88);
+    var exponent bool = false;
+    var i i64 = 0;
+    while *(text + i) != 0 {
+        if *(text + i) == 112 || *(text + i) == 80 { exponent = true; }
+        i = i + 1;
+    }
+    if hex && !exponent { cx_error(at, "hexadecimal floating literal needs an exponent"); }
+    var value f64 = strtod(text, &end);
+    if end == text { cx_error(at, "invalid floating literal"); }
+    var suffix i64 = *end;
+    if suffix == 76 || suffix == 108 { cx_error(at, "long double is unsupported"); }
+    if suffix == 102 || suffix == 70 {
+        // Rounding the decimal text once: through a double would round twice.
+        if *(end + 1) != 0 { cx_error(at, "invalid floating literal"); }
+        var single f32 = strtof(text, nil);
+        value = __core_numeric("convert", "f64", "f32", single);
+        return cx_known_float(cx_expr(cx_float(4), ast_int(cx_single_bits(text))), value);
+    }
+    if suffix != 0 { cx_error(at, "invalid floating literal"); }
+    return cx_known_float(cx_expr(cx_float(8), ast_int(bitcast(i64, value))), value);
+}
+
+func cx_known_float(e *CxExpr, value f64) *CxExpr {
+    e.literal = 1; e.value = bitcast(i64, value);
+    return e;
+}
+
+// A cast of a floating literal to an integer type is an integer constant.
+func cx_literal_cast(t *CxType, literal *CxExpr, result *CxExpr) void {
+    // Worked out from the bits: the core's own conversion needs libm, which a
+    // reader is not linked with. A literal has no sign.
+    var shift i64 = (literal.value >> 52) - 1075;
+    var whole i64 = (literal.value & 4503599627370495) | 4503599627370496;
+    // Out of range is undefined, so leave it to the conversion at run time.
+    if shift > 10 { return; }
+    if shift >= 0 { whole = whole << shift; }
+    else if shift > -53 { whole = whole >> (-shift); }
+    else { whole = 0; }
+    if cx_integer_value(t, whole) != whole { return; }
+    result.constant = 1; result.value = whole;
+}
+
+func cx_single_bits(text *u8) i64 {
+    var value f32 = strtof(text, nil);
+    return __core_numeric("bitcast", "u32", "f32", value);
+}
+
 func cx_literal(at *PNode) *CxExpr {
     var text *u8 = at.text;
+    if cx_is_float_literal(text) { return cx_float_literal(at); }
     var i i64 = 0;
     var radix i64 = 10;
     if *text == 48 {
@@ -123,7 +341,7 @@ func cx_literal(at *PNode) *CxExpr {
         var byte i64 = *suffix;
         if byte == 76 || byte == 108 { longs = longs + 1; }
         else if (byte == 85 || byte == 117) && uns == 0 { uns = 1; }
-        else { cx_error(at, "floating-point or invalid integer literal"); }
+        else { cx_error(at, "invalid integer literal"); }
         suffix = suffix + 1;
     }
     if longs > 2 { cx_error(at, "invalid integer suffix"); }
@@ -268,6 +486,11 @@ func cx_primary(n *PNode) *CxExpr {
     if pnode_is(n, "strings") { return cx_strings(n); }
     if pnode_is(n, "paren") { return cx_comma(pnode_require(n, "value")); }
     var b *CxBinding = cx_lookup(n.text);
+    if b == nil && streq(n.text, "__builtin_va_slots") {
+        if cx_va_slots == nil { cx_error(n, "va_start outside a variadic function"); }
+        return cx_expr(cx_ptr(cx_type_new(CX_VOID, "void", 0, 1)), cx_va_slots);
+    }
+    if b == nil && str_starts_with(n.text, "__builtin_") { b = cx_builtin(n); }
     if b == nil { cx_error(n, "undeclared identifier"); }
     if b.constant != 0 { return cx_number(b.typ, b.value); }
     var expr *CxExpr = cx_ref(b.typ, nil);
@@ -275,12 +498,12 @@ func cx_primary(n *PNode) *CxExpr {
     if b.typ.kind != CX_FUNC {
         if b.defined == 0 && cx_find(cx_globals, b.name) == b { cx_error(n, "external object storage is unsupported"); }
         expr.address = cx_object_address(b.typ, b.native);
-        if b.typ.kind == CX_INT || b.typ.kind == CX_PTR { expr.code = ast_ident(b.native); }
+        if cx_scalar_type(b.typ) { expr.code = ast_ident(b.native); }
     }
     return expr;
 }
 
-func cx_scalar_type(t *CxType) bool { return t.kind == CX_INT || t.kind == CX_PTR; }
+func cx_scalar_type(t *CxType) bool { return t.kind == CX_INT || t.kind == CX_PTR || t.kind == CX_FLOAT; }
 
 func cx_promotion(t *CxType) *CxType {
     if t.kind == CX_INT && t.size < 4 { return cx_int(); }
@@ -290,6 +513,8 @@ func cx_promotion(t *CxType) *CxType {
 func cx_common(a *CxType, b *CxType) *CxType {
     if a.kind == CX_PTR { return a; }
     if b.kind == CX_PTR { return b; }
+    if a.kind == CX_FLOAT && (b.kind != CX_FLOAT || a.size >= b.size) { return a; }
+    if b.kind == CX_FLOAT { return b; }
     a = cx_promotion(a); b = cx_promotion(b);
     if a.size > b.size { return a; }
     if b.size > a.size { return b; }
@@ -392,12 +617,14 @@ func cx_ptr_offset(ptr *u8, index *u8, size i64) *u8 {
 
 func cx_binary(op *u8, l *CxExpr, r *CxExpr, at *PNode) *CxExpr {
     l = cx_decay(l); r = cx_decay(r);
-    var left *u8 = cx_scalar(l, at);
-    var right *u8 = cx_scalar(r, at);
     if streq(op, "&&") || streq(op, "||") {
-        return cx_expr(cx_int(), ast_binop(op, left, right));
+        var first *u8 = cx_truth(l, at);
+        return cx_expr(cx_int(), ast_binop(op, first, cx_truth(r, at)));
     }
     var cmp bool = cx_comparison(op);
+    if l.typ.kind == CX_FLOAT || r.typ.kind == CX_FLOAT { return cx_float_binary(op, l, r, at); }
+    var left *u8 = cx_scalar(l, at);
+    var right *u8 = cx_scalar(r, at);
     if l.typ.kind == CX_PTR && r.typ.kind == CX_PTR && streq(op, "-") {
         if l.typ.elem.size == 0 || !cx_same_type(l.typ.elem, r.typ.elem) { cx_error(at, "incompatible pointer subtraction"); }
         return cx_expr(cx_integer(8, 0), ast_div(ast_sub(cx_word(left), cx_word(right)), ast_int(l.typ.elem.size)));
@@ -429,6 +656,24 @@ func cx_binary(op *u8, l *CxExpr, r *CxExpr, at *PNode) *CxExpr {
     return e;
 }
 
+func cx_float_binary(op *u8, l *CxExpr, r *CxExpr, at *PNode) *CxExpr {
+    if (l.typ.kind != CX_FLOAT && l.typ.kind != CX_INT) || (r.typ.kind != CX_FLOAT && r.typ.kind != CX_INT) {
+        cx_error(at, "floating operand with a non-arithmetic operand");
+    }
+    var typ *CxType = cx_common(l.typ, r.typ);
+    var t *u8 = cx_float_name(typ);
+    var left *u8 = cx_to(typ, l, at);
+    var right *u8 = cx_to(typ, r, at);
+    if cx_comparison(op) { return cx_expr(cx_int(), cx_float_op(cx_op_name(op, at), "i64", t, left, right)); }
+    var name *u8 = nil;
+    if streq(op, "+") { name = "add"; }
+    else if streq(op, "-") { name = "sub"; }
+    else if streq(op, "*") { name = "mul"; }
+    else if streq(op, "/") { name = "div"; }
+    else { cx_error(at, "integer operand required"); }
+    return cx_expr(typ, cx_to_bits(t, cx_float_op(name, t, t, left, right)));
+}
+
 func cx_operators() *PrecTable {
     var t *PrecTable = prec_new();
     prec_left(t, "||");
@@ -458,6 +703,16 @@ func cx_climb(left *CxExpr, tail *PNode, index *i64, minimum i64) *CxExpr {
     return left;
 }
 
+func cx_choose(typ *CxType, cond *u8, yes *CxExpr, no *CxExpr, at *PNode) *u8 {
+    var name *u8 = cx_temp();
+    var target *u8 = ast_ident(name);
+    var body *u8 = ast_vec();
+    cx_local_var(name, cx_storage_type(typ));
+    ast_push(body, ast_if(cond, ast_block1(ast_assign(target, cx_as(typ, yes, at))),
+                          ast_block1(ast_assign(target, cx_as(typ, no, at)))));
+    return ast_block_expr(body, target);
+}
+
 func cx_conditional(n *PNode) *CxExpr {
     var index i64 = 0;
     var left *CxExpr = cx_unary(pnode_require(n, "first"));
@@ -468,14 +723,12 @@ func cx_conditional(n *PNode) *CxExpr {
     var no *CxExpr = cx_decay(cx_conditional(pnode_require(choice, "no")));
     if !cx_scalar_type(yes.typ) || !cx_scalar_type(no.typ) { cx_error(choice, "conditional arms require scalar values"); }
     var typ *CxType = cx_common(yes.typ, no.typ);
-    var name *u8 = cx_temp();
-    var target *u8 = ast_ident(name);
-    var body *u8 = ast_vec();
-    ast_push(body, ast_var(name, cx_storage_type(typ), nil));
-    ast_push(body, ast_if(cx_scalar(left, n),
-                         ast_block1(ast_assign(target, cx_as(typ, yes, choice))),
-                         ast_block1(ast_assign(target, cx_as(typ, no, choice)))));
-    var result *CxExpr = cx_expr(typ, ast_block_expr(body, target));
+    if yes.lazy != nil || no.lazy != nil {
+        var arms *CxLazy = cx_lazy(CX_LAZY_CHOICE, choice);
+        arms.cond = cx_truth(left, n); arms.yes = yes; arms.no = no;
+        return cx_deferred(typ, arms);
+    }
+    var result *CxExpr = cx_expr(typ, cx_choose(typ, cx_truth(left, n), yes, no, choice));
     if left.constant != 0 && yes.constant != 0 && no.constant != 0 {
         result.constant = 1;
         result.value = cx_integer_value(typ, no.value);
@@ -484,17 +737,21 @@ func cx_conditional(n *PNode) *CxExpr {
     return result;
 }
 
-// Place expression temporaries at function entry so repeated CFG edges do
-// not grow the native stack. File-scope initializers run once before main.
+// Every local object and temporary lives at function entry: LLVM allocates a
+// variable declared inside a loop again on each iteration, and frees none of
+// them before the function returns. Outside a function this is file-scope
+// initialization, which is __c_init_globals.
+func cx_local_var(name *u8, typ *u8) void {
+    var storage *u8 = cx_function_storage;
+    if storage == nil { storage = cx_init_storage; }
+    ast_push(storage, ast_var(name, typ, nil));
+}
+
 func cx_save_word(statements *u8, value *u8) *u8 {
     var name *u8 = cx_temp();
     var saved *u8 = ast_ident(name);
-    if cx_function_storage == nil {
-        ast_push(statements, ast_var(name, ast_type_i64(), value));
-    } else {
-        ast_push(cx_function_storage, ast_var(name, ast_type_i64(), nil));
-        ast_push(statements, ast_assign(saved, value));
-    }
+    cx_local_var(name, ast_type_i64());
+    ast_push(statements, ast_assign(saved, value));
     return saved;
 }
 
@@ -518,6 +775,12 @@ func cx_store(l *CxExpr, r *CxExpr, op *u8, post bool, at *PNode) *CxExpr {
     }
     if !streq(op, "=") {
         var base *u8 = str_dup_n(op, strlen(op) - 1);
+        // A call on the right may not come between the read and the write, and
+        // it may change the object: finish the right operand first.
+        r = cx_decay(r);
+        if r.constant == 0 && cx_scalar_type(r.typ) {
+            r = cx_expr(r.typ, cx_save_word(statements, cx_word(cx_value(r, at))));
+        }
         r = cx_binary(base, cx_expr(l.typ, cx_convert(l.typ, old)), r, at);
     }
     ast_push(statements, ast_assign(target, cx_as(l.typ, r, at)));
@@ -539,32 +802,164 @@ func cx_comma(n *PNode) *CxExpr {
     var statements *u8 = ast_vec();
     var i i64 = 0;
     while i < vec_len(rest.children) {
-        ast_push(statements, ast_expr_stmt(cx_value(e, n)));
+        ast_push(statements, ast_expr_stmt(cx_discard(e, n)));
         e = cx_decay(cx_assignment(pnode_require(pnode_child(rest, i), "item")));
         i = i + 1;
     }
+    if e.lazy != nil {
+        var last *CxLazy = cx_lazy(CX_LAZY_COMMA, n);
+        last.statements = statements; last.yes = e;
+        return cx_deferred(e.typ, last);
+    }
+    // A struct or union travels as its address.
+    if e.typ.kind == CX_AGGREGATE { return cx_ref(e.typ, ast_block_expr(statements, cx_value(e, n))); }
     return cx_expr(e.typ, ast_block_expr(statements, cx_value(e, n)));
 }
 
+func cx_offsetof(n *PNode) *CxExpr {
+    var t *CxType = cx_type_name(pnode_require(n, "type"));
+    var name *PNode = pnode_require(n, "member");
+    var offset i64 = 0;
+    var path *PNode = pnode_require(n, "path");
+    var i i64 = 0 - 1;
+    var member bool = true;
+    while i < vec_len(path.children) {
+        if member {
+            if t.kind != CX_AGGREGATE || t.fields == nil { cx_error(name, "member access requires a complete aggregate"); }
+            var field *CxBinding = cx_member(t, name);
+            if field == nil { cx_error(name, "unknown aggregate member"); }
+            offset = offset + field.offset;
+            t = field.typ;
+        }
+        i = i + 1;
+        if i >= vec_len(path.children) { break; }
+        var step *PNode = pnode_child(path, i);
+        member = pnode_is(step, "field");
+        if member { name = pnode_require(step, "name"); }
+        else {
+            if t.kind != CX_ARRAY { cx_error(step, "subscript requires an array member"); }
+            t = t.elem;
+            var index *CxExpr = cx_comma(pnode_require(step, "index"));
+            if index.constant == 0 || index.typ.kind != CX_INT { cx_error(step, "offsetof index must be constant"); }
+            offset = offset + t.size * index.value;
+        }
+    }
+    return cx_number(cx_integer(8, 1), offset);
+}
+
+// A __builtin_ name is the library function of that name. The signature is the
+// result and then the parameters; 'v' is void, and a trailing '.' is variadic.
+func cx_builtin(n *PNode) *CxBinding {
+    var name *u8 = n.text + 10;
+    var known *CxBinding = cx_find(cx_globals, name);
+    if known != nil {
+        if known.typ.kind != CX_FUNC || known.defined != 0 { cx_error(n, "builtin of a redefined function is unsupported"); }
+        return known;
+    }
+    var table *u8 = "abort:v exit:vi memcpy:pppU memmove:pppU memset:ppiU memcmp:ippU strlen:Up strcmp:ipp strncmp:ippU strcpy:ppp strncpy:pppU strchr:ppi strcat:ppp malloc:pU calloc:pUU free:vp abs:ii labs:ll llabs:ll puts:ip putchar:ii printf:ip. sprintf:ipp. snprintf:ippU. sqrt:dd fabs:dd floor:dd ceil:dd sin:dd cos:dd exp:dd log:dd pow:ddd fabsf:ff sqrtf:ff copysign:ddd copysignf:fff fmin:ddd fmax:ddd ";
+    var length i64 = strlen(name);
+    var start i64 = 0;
+    var end i64 = 0;
+    while *(table + end) != 0 {
+        if *(table + end) == 32 {
+            var colon i64 = start;
+            while *(table + colon) != 58 { colon = colon + 1; }
+            if str_eq_n(name, length, table + start, colon - start) {
+                return cx_register_builtin(name, str_dup_n(table + colon + 1, end - colon - 1), n);
+            }
+            start = end + 1;
+        }
+        end = end + 1;
+    }
+    return nil;
+}
+
+func cx_signature_type(letter i64) *CxType {
+    if letter == 'i' { return cx_int(); }
+    if letter == 'l' { return cx_integer(8, 0); }
+    if letter == 'U' { return cx_integer(8, 1); }
+    if letter == 'd' { return cx_float(8); }
+    if letter == 'f' { return cx_float(4); }
+    var empty *CxType = cx_type_new(CX_VOID, "void", 0, 1);
+    if letter == 112 { return cx_ptr(empty); }
+    return empty;
+}
+
+func cx_register_builtin(name *u8, signature *u8, at *PNode) *CxBinding {
+    var typ *CxType = cx_type_new(CX_FUNC, nil, 0, 1);
+    typ.elem = cx_signature_type(*signature); typ.params = vec_new(4);
+    var i i64 = 1;
+    while *(signature + i) != 0 {
+        if *(signature + i) == 46 { typ.variadic = 1; }
+        else { vec_push(typ.params, cx_binding(nil, cx_temp(), cx_signature_type(*(signature + i)), at)); }
+        i = i + 1;
+    }
+    var b *CxBinding = cx_binding(name, name, typ, at);
+    vec_push(cx_globals, b);
+    return b;
+}
+
+// Builtins that are not calls of a library function.
+func cx_special_call(name *u8, n *PNode) *CxExpr {
+    var items *u8 = cx_argument_nodes(n);
+    var count i64 = vec_len(items);
+    var bits i64 = 0;
+    var size i64 = 8;
+    if streq(name, "__builtin_expect") {
+        if count != 2 { cx_error(n, "builtin takes two arguments"); }
+        var typ *CxType = cx_integer(8, 0);
+        var value *u8 = cx_as(typ, cx_assignment(vec_get(items, 0)), n);
+        var statements *u8 = ast_vec();
+        var saved *u8 = cx_save_word(statements, value);
+        ast_push(statements, ast_expr_stmt(cx_discard(cx_assignment(vec_get(items, 1)), n)));
+        return cx_expr(typ, ast_block_expr(statements, saved));
+    }
+    if streq(name, "__builtin_inf") || streq(name, "__builtin_huge_val") { bits = 9218868437227405312; }
+    else if streq(name, "__builtin_inff") || streq(name, "__builtin_huge_valf") { bits = 2139095040; size = 4; }
+    else if streq(name, "__builtin_nan") { bits = 9221120237041090560; }
+    else if streq(name, "__builtin_nanf") { bits = 2143289344; size = 4; }
+    else { return nil; }
+    var wanted i64 = 0;
+    if streq(name, "__builtin_nan") || streq(name, "__builtin_nanf") {
+        wanted = 1;
+        if count == 1 {
+            var text *CxExpr = cx_assignment(vec_get(items, 0));
+            if text.bytes == nil || vec_len(text.bytes) != 1 { cx_error(n, "NaN payloads are unsupported"); }
+        }
+    }
+    if count != wanted { cx_error(n, "wrong number of builtin arguments"); }
+    return cx_expr(cx_float(size), ast_int(bits));
+}
+
 func cx_unary(n *PNode) *CxExpr {
+    if pnode_is(n, "offset") { return cx_offsetof(n); }
     if pnode_is(n, "postfix") { return cx_postfix(n); }
     if pnode_is(n, "size_type") || pnode_is(n, "size_value") {
         var t *CxType = nil;
         if pnode_is(n, "size_type") { t = cx_type_name(pnode_require(n, "type")); }
-        else { t = cx_unary(pnode_require(n, "value")).typ; }
+        else {
+            cx_unevaluated = cx_unevaluated + 1;
+            t = cx_unary(pnode_require(n, "value")).typ;
+            cx_unevaluated = cx_unevaluated - 1;
+        }
         if t.size == 0 { cx_error(n, "sizeof requires a complete object type"); }
         return cx_number(cx_integer(8, 1), t.size);
     }
     var operand *CxExpr = cx_unary(pnode_require(n, "value"));
     if pnode_is(n, "cast") {
         var t *CxType = cx_type_name(pnode_require(n, "type"));
-        if t.kind == CX_VOID { return cx_expr(t, cx_value(operand, n)); }
+        if t.kind == CX_VOID { return cx_expr(t, cx_discard(operand, n)); }
         if !cx_scalar_type(t) { cx_error(n, "cast requires a scalar type"); }
-        var value *CxExpr = cx_expr(t, cx_convert(t, cx_scalar(operand, n)));
+        operand = cx_decay(operand);
+        if (t.kind == CX_PTR && operand.typ.kind == CX_FLOAT) || (t.kind == CX_FLOAT && operand.typ.kind != CX_FLOAT && operand.typ.kind != CX_INT) {
+            cx_error(n, "unsupported floating conversion");
+        }
+        var value *CxExpr = cx_expr(t, cx_to(t, operand, n));
         if t.kind == CX_INT && operand.typ.kind == CX_INT && operand.constant != 0 {
             value.constant = 1;
             value.value = cx_integer_value(t, operand.value);
         }
+        if t.kind == CX_INT && operand.literal != 0 { cx_literal_cast(t, operand, value); }
         return value;
     }
     var op *u8 = pnode_require(n, "op").text;
@@ -579,6 +974,15 @@ func cx_unary(n *PNode) *CxExpr {
         return cx_expr(cx_ptr(operand.typ), operand.address);
     }
     operand = cx_decay(operand);
+    if operand.typ.kind == CX_FLOAT {
+        if streq(op, "!") { return cx_expr(cx_int(), ast_not(cx_truth(operand, n))); }
+        if streq(op, "+") { return cx_expr(operand.typ, cx_value(operand, n)); }
+        if !streq(op, "-") { cx_error(n, "integer or pointer operand required"); }
+        // Flip the sign bit: 0 - x would turn -0.0's negation into +0.0.
+        var sign i64 = 2147483648;
+        if operand.typ.size == 8 { sign = -9223372036854775807 - 1; }
+        return cx_expr(operand.typ, cx_numeric("xor", "u64", "u64", cx_value(operand, n), ast_int(sign)));
+    }
     var code *u8 = cx_scalar(operand, n);
     if streq(op, "*") {
         if operand.typ.kind != CX_PTR || (operand.typ.elem.size == 0 && operand.typ.elem.kind != CX_FUNC) { cx_error(n, "dereference requires a pointer to a complete object"); }
@@ -597,41 +1001,103 @@ func cx_unary(n *PNode) *CxExpr {
     return cx_expr(typ, code);
 }
 
+// The arguments of a call as the source lists them.
+func cx_argument_nodes(n *PNode) *u8 {
+    var items *u8 = vec_new(8);
+    var item *PNode = pnode_get(n, "first");
+    var rest *PNode = pnode_require(n, "rest");
+    var i i64 = 0;
+    while item != nil {
+        vec_push(items, item);
+        item = nil;
+        if i < vec_len(rest.children) { item = pnode_require(pnode_child(rest, i), "item"); }
+        i = i + 1;
+    }
+    return items;
+}
+
 func cx_call(n *PNode, target *CxExpr) *CxExpr {
     var t *CxType = target.typ;
     var indirect *u8 = nil;
     if t.kind == CX_PTR && t.elem.kind == CX_FUNC { t = t.elem; indirect = cx_scalar(target, n); }
     else if t.kind == CX_FUNC && target.binding == nil { indirect = target.address; }
     else if t.kind != CX_FUNC { cx_error(n, "call requires a function or function pointer"); }
-    if indirect != nil && t.variadic != 0 { cx_error(n, "indirect variadic calls are unsupported"); }
     var args *u8 = ast_vec();
-    var item *PNode = pnode_get(n, "first");
-    var rest *PNode = pnode_require(n, "rest");
-    var count i64 = 0;
-    while item != nil {
+    var items *u8 = cx_argument_nodes(n);
+    var count i64 = vec_len(items);
+    var fixed i64 = vec_len(t.params);
+    if count < fixed { cx_error(n, "too few call arguments"); }
+    var setup *u8 = nil;
+    var slots *u8 = nil;
+    var i i64 = 0;
+    while i < count {
+        var item *PNode = vec_get(items, i);
         var value *CxExpr = cx_assignment(item);
-        if count < vec_len(t.params) {
-            var b *CxBinding = vec_get(t.params, count);
+        if i < fixed {
+            var b *CxBinding = vec_get(t.params, i);
             ast_push(args, cx_as(b.typ, value, item));
-        } else if t.variadic != 0 || t.unprototyped != 0 { ast_push(args, cx_scalar(value, item)); }
+        } else if t.variadic != 0 {
+            // A variadic argument is one 8-byte slot of an array passed last.
+            if slots == nil {
+                setup = ast_vec();
+                slots = cx_slot_array(count - fixed, n);
+            }
+            var cell *u8 = cx_target(cx_integer(8, 0), cx_addr_plus(slots, (i - fixed) * 8));
+            ast_push(setup, ast_assign(cell, cx_promoted_argument(value, item)));
+        } else if t.unprototyped != 0 { ast_push(args, cx_promoted_argument(value, item)); }
         else { cx_error(item, "too many call arguments"); }
-        item = nil;
-        if count < vec_len(rest.children) { item = pnode_require(pnode_child(rest, count), "item"); }
-        count = count + 1;
+        i = i + 1;
     }
-    if count < vec_len(t.params) { cx_error(n, "too few call arguments"); }
+    if t.variadic != 0 {
+        if slots == nil { slots = cx_slot_array(0, n); }
+        ast_push(args, slots);
+    }
     if indirect != nil {
-        return cx_expr(t.elem, ast_span(ast_call(cx_word(indirect), args), n.start, n.end));
+        if cx_some_fall == 0 || !cx_scalar_type(t.elem) {
+            var plain *u8 = ast_span(ast_call(cx_word(indirect), args), n.start, n.end);
+            if setup != nil { plain = ast_block_expr(setup, plain); }
+            return cx_expr(t.elem, plain);
+        }
+        // Keep the address: the check after the call has to name the callee.
+        var through *CxLazy = cx_lazy(CX_LAZY_CALL, n);
+        through.statements = setup;
+        if setup == nil { through.statements = ast_vec(); }
+        through.callee = cx_save_word(through.statements, cx_word(indirect));
+        through.cond = ast_span(ast_call(through.callee, args), n.start, n.end);
+        return cx_deferred(t.elem, through);
     }
     var name *u8 = target.binding.native;
-    if target.binding.defined == 0 { name = cx_import(target.binding, count, n); }
-    return cx_expr(t.elem, ast_span(ast_call_named(name, args), n.start, n.end));
+    if target.binding.defined == 0 { name = cx_import(target.binding, ast_vec_len(args), n); }
+    var code *u8 = ast_span(ast_call_named(name, args), n.start, n.end);
+    if target.binding.falls == 0 || !cx_scalar_type(t.elem) {
+        if setup != nil { code = ast_block_expr(setup, code); }
+        return cx_expr(t.elem, code);
+    }
+    var direct *CxLazy = cx_lazy(CX_LAZY_CALL, n);
+    direct.function = target.binding; direct.cond = code; direct.statements = setup;
+    return cx_deferred(t.elem, direct);
+}
+
+func cx_slot_array(count i64, at *PNode) *u8 {
+    if count == 0 { return ast_int(0); }
+    if cx_function_storage == nil { cx_error(at, "variadic call outside a function"); }
+    var name *u8 = cx_temp();
+    var typ *CxType = cx_array(cx_integer(8, 0), count);
+    ast_push(cx_function_storage, ast_var(name, cx_storage_type(typ), nil));
+    return cx_word(cx_object_address(typ, name));
 }
 
 func cx_postfix(n *PNode) *CxExpr {
-    var e *CxExpr = cx_primary(pnode_require(n, "base"));
+    var base *PNode = pnode_require(n, "base");
     var ops *PNode = pnode_require(n, "ops");
     var i i64 = 0;
+    var e *CxExpr = nil;
+    if pnode_is(base, "name") && str_starts_with(base.text, "__builtin_") && cx_lookup(base.text) == nil &&
+       vec_len(ops.children) > 0 && pnode_is(pnode_child(ops, 0), "call") {
+        e = cx_special_call(base.text, pnode_child(ops, 0));
+        if e != nil { i = 1; }
+    }
+    if e == nil { e = cx_primary(base); }
     while i < vec_len(ops.children) {
         var op *PNode = pnode_child(ops, i);
         if pnode_is(op, "update") {

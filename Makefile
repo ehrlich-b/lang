@@ -473,9 +473,9 @@ endif
 out/c-reader: $(C_READER_SOURCES) $(filter-out std/os.lang,$(wildcard std/*.lang)) $(C_LANG)
 	LANGBE=llvm "$(C_LANG)" compiler c example/c/translation_unit.lang -o $@
 
-out/c-runtime.o: example/c/native.S
+out/c-runtime.o: example/c/native.c
 	@mkdir -p out
-	$(CLANG) -c $< -o $@
+	$(CLANG) -O2 -fno-builtin -c $< -o $@
 
 c-reader: out/c-reader out/c-runtime.o
 

@@ -27,6 +27,16 @@ BAD_PROCESS = re.compile(
     re.IGNORECASE,
 )
 TIMEOUT = 10
+# A syntax error lists what could come next, sometimes as the grammar's rule names.
+RULE_NAMES = {
+    "cx_unary": "an expression", "cx_stmt": "a statement", "cx_postfix_op": "an operator",
+    "cx_storage": "a type or declaration", "cx_external": "a declaration",
+}
+RULE_NAME = re.compile(r"\bcx_\w+")
+# A function the reader could not show returns a value calls one of these, by the
+# byte offset of its name, when a caller uses a value it did not return.
+NO_VALUE = re.compile(rb"@__c_no_value_(\d+)\b")
+UNDEFINED = re.compile(r"undefined reference to [`'](\w+)'")
 
 
 @dataclass
@@ -35,6 +45,12 @@ class Rejection(Exception):
     diagnostic: str
     crash: bool = False
     unexpected: bool = False
+
+
+def readable(message):
+    head, expected, tail = message.partition("(expected ")
+    name = lambda match: RULE_NAMES.get(match[0], match[0][3:].replace("_", " "))
+    return head + expected + RULE_NAME.sub(name, tail)
 
 
 def error(path, line, column, message):
@@ -99,6 +115,35 @@ def map_diagnostic(source, mapping, line, column, message):
     return error(file, number, column, message)
 
 
+def c_string(data):
+    return '"' + "".join(chr(b) if 32 <= b < 127 and b not in b'"\\?' else f"\\{b:03o}" for b in data) + '"'
+
+
+def no_value_stubs(source, mapping, text, ir):
+    """C definitions that report, at the function's own line, a missing return value."""
+    stubs = ["#include <stdio.h>", "#include <stdlib.h>"]
+    for offset in sorted({int(match) for match in NO_VALUE.findall(ir)}):
+        line = text[:offset].count(b"\n") + 1
+        column = offset - (text.rfind(b"\n", 0, offset) + 1) + 1
+        name = os.fsdecode(re.match(rb"\w*", text[offset:])[0])
+        report = map_diagnostic(source, mapping, line, column,
+                                f"function '{name}' reached its end without returning a value, "
+                                "but the caller uses the value")
+        literal = c_string(os.fsencode(report) + b"\n")
+        stubs.append(f"void __c_no_value_{offset}(void) {{ fflush(stdout); "
+                     f"fputs({literal}, stderr); abort(); }}")
+    return "\n".join(stubs) + "\n" if len(stubs) > 2 else None
+
+
+def undefined_function(source, mapping, text, name):
+    """A diagnostic at the first use of a function that neither the program nor libc defines."""
+    use = re.search(rb"\b" + os.fsencode(name) + rb"\b", text)
+    offset = use.start() if use else 0
+    line = text[:offset].count(b"\n") + 1
+    column = offset - (text.rfind(b"\n", 0, offset) + 1) + 1
+    return map_diagnostic(source, mapping, line, column, f"undefined function '{name}'")
+
+
 def compile_c(args, source, directory, output):
     guest = directory / "translation.c"
     ir = directory / "translation.ll"
@@ -106,8 +151,17 @@ def compile_c(args, source, directory, output):
         text, mapping = preprocess(source, args.clang, directory)
         if b"\x00" in text:
             raise Rejection("reader", error(source, 1, 1, "NUL byte in input"))
+        try:
+            text.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            before = text[:exc.start]
+            raise Rejection("reader", map_diagnostic(source, mapping, before.count(b"\n") + 1,
+                                                     len(before.rsplit(b"\n", 1)[-1]) + 1,
+                                                     "source is not UTF-8"))
         guest.write_bytes(text)
         result = run([args.reader, guest, "--emit=llvm", "-o", ir], directory)
+        if result.returncode == 0 and getattr(args, "save_ir", None):
+            shutil.copyfile(ir, args.save_ir)
         if result.returncode:
             stderr = os.fsdecode(result.stderr)
             crash = result.returncode < 0 or bool(BAD_PROCESS.search(stderr))
@@ -115,21 +169,31 @@ def compile_c(args, source, directory, output):
                 match = READER_SPAN.fullmatch(row)
                 if match and match[1] in (str(guest), "c"):
                     _, line, column, message = match.groups()
-                    raise Rejection("reader", map_diagnostic(source, mapping, int(line), int(column), message),
-                                    crash)
+                    raise Rejection("reader", map_diagnostic(source, mapping, int(line), int(column),
+                                                             readable(message)), crash)
+            if "(code ast-depth)" in stderr:
+                raise Rejection("reader", error(source, 1, 1, "program nests too deeply"), crash)
             budget = BUDGET_OFFSET.search(stderr)
             if budget and budget[1] == str(guest):
                 before = text[:int(budget[2])]
                 line = before.count(b"\n") + 1
                 column = len(before.rsplit(b"\n", 1)[-1]) + 1
-                raise Rejection("reader", map_diagnostic(source, mapping, line, column,
-                                                         "parser recognition budget exceeded"),
-                                crash)
+                message = ("nesting exceeds the parser depth limit" if "parser-depth-budget" in stderr
+                           else "parser recognition budget exceeded")
+                raise Rejection("reader", map_diagnostic(source, mapping, line, column, message), crash)
             raise Rejection("reader", error(source, 1, 1, stderr.strip() or "reader failed"),
                             crash, True)
-        result = run([args.clang, "-Wno-override-module", ir, args.runtime, "-o", output], directory)
+        objects = [ir, args.runtime]
+        stubs = no_value_stubs(source, mapping, text, ir.read_bytes())
+        if stubs:
+            objects.append(directory / "no_value.c")
+            objects[-1].write_text(stubs)
+        result = run([args.clang, "-Wno-override-module", *objects, "-o", output, "-lm"], directory)
         if result.returncode:
             stderr = os.fsdecode(result.stderr)
+            missing = UNDEFINED.search(stderr)
+            if missing:
+                raise Rejection("link", undefined_function(source, mapping, text, missing[1]))
             crash = result.returncode < 0 or bool(BAD_PROCESS.search(stderr))
             message = stderr.strip()
             raise Rejection("link", error(source, 1, 1, message), crash, True)
@@ -191,6 +255,7 @@ def main():
     build = subparsers.add_parser("build")
     build.add_argument("source", type=Path)
     build.add_argument("-o", "--output", type=Path, required=True)
+    build.add_argument("--save-ir", type=lambda p: Path(p).resolve(), help="keep the reader's LLVM IR")
     score = subparsers.add_parser("score")
     score.add_argument("suite", type=Path)
     score.add_argument("--jobs", type=int, default=2)
@@ -199,6 +264,8 @@ def main():
     fixtures.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
+    # The host accepts deeper syntax trees than its default, for deep C expressions.
+    os.environ.setdefault("LANG_HOST_MAX_DEPTH", "1024")
     os.environ.setdefault("LANG_CACHE", str(args.work / "cache"))
     os.environ.setdefault("TMPDIR", str(args.work))
     if args.mode == "build":

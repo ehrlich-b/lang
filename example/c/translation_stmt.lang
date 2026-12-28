@@ -3,12 +3,15 @@ struct CxLoop {
 }
 var cx_loop *CxLoop = nil;
 var cx_return_type *CxType = nil;
+var cx_current *CxBinding = nil;
 var cx_initializers *u8 = nil;
 var cx_scope_start i64 = 0;
 var cx_function_storage *u8 = nil;
+var cx_init_storage *u8 = nil;  // the same, for __c_init_globals
+var cx_va_slots *u8 = nil;
 
 func cx_carrier_type(t *CxType) *u8 {
-    if t.kind == CX_INT || t.kind == CX_PTR { return ast_type_i64(); }
+    if cx_scalar_type(t) { return ast_type_i64(); }
     return cx_storage_type(t);
 }
 
@@ -24,13 +27,77 @@ func cx_extern(name *u8, count i64, returns *CxType) *u8 {
     return str_concat("(extern_", code + 1);
 }
 
+// The result type and then each parameter, one letter each.
+func cx_signature_of(t *CxType) *u8 {
+    var sb *StringBuilder = sb_new();
+    sb_char(sb, cx_signature_letter(t.elem));
+    var i i64 = 0;
+    while i < vec_len(t.params) {
+        var p *CxBinding = vec_get(t.params, i);
+        sb_char(sb, cx_signature_letter(p.typ));
+        i = i + 1;
+    }
+    return sb_finish(sb);
+}
+
+func cx_signature_letter(t *CxType) i64 {
+    if t.kind == CX_FLOAT && t.size == 8 { return 'd'; }
+    if t.kind == CX_FLOAT { return 'f'; }
+    if t.kind == CX_PTR { return 'p'; }
+    if t.kind == CX_INT && t.size == 4 { return 'i'; }
+    if t.kind == CX_INT && t.size == 8 { return 'l'; }
+    return 'v';
+}
+
+func cx_uses_float(t *CxType) bool {
+    if t.elem.kind == CX_FLOAT { return true; }
+    var i i64 = 0;
+    while i < vec_len(t.params) {
+        var p *CxBinding = vec_get(t.params, i);
+        if p.typ.kind == CX_FLOAT { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether the space-separated table has exactly this entry.
+func cx_listed(table *u8, entry *u8) bool {
+    var length i64 = strlen(entry);
+    var start i64 = 0;
+    var end i64 = 0;
+    while *(table + end) != 0 {
+        if *(table + end) == 32 {
+            if str_eq_n(entry, length, table + start, end - start) { return true; }
+            start = end + 1;
+        }
+        end = end + 1;
+    }
+    return false;
+}
+
+// libc takes floating values in other registers than the carrier, so each of
+// these calls goes through a wrapper in native.c. Any other signature with a
+// float would pass the wrong registers.
+func cx_float_library(name *u8, signature *u8) bool {
+    var entry *u8 = str_concat(str_concat(name, ":"), signature);
+    return cx_listed("sin:dd cos:dd tan:dd asin:dd acos:dd atan:dd sinh:dd cosh:dd tanh:dd exp:dd exp2:dd expm1:dd log:dd log2:dd log10:dd log1p:dd sqrt:dd cbrt:dd fabs:dd floor:dd ceil:dd trunc:dd round:dd rint:dd nearbyint:dd logb:dd asinh:dd acosh:dd atanh:dd erf:dd erfc:dd tgamma:dd lgamma:dd ", entry) ||
+        cx_listed("sinf:ff cosf:ff tanf:ff asinf:ff acosf:ff atanf:ff sinhf:ff coshf:ff tanhf:ff expf:ff exp2f:ff expm1f:ff logf:ff log2f:ff log10f:ff log1pf:ff sqrtf:ff cbrtf:ff fabsf:ff floorf:ff ceilf:ff truncf:ff roundf:ff rintf:ff nearbyintf:ff logbf:ff asinhf:ff acoshf:ff atanhf:ff erff:ff erfcf:ff tgammaf:ff lgammaf:ff ", entry) ||
+        cx_listed("atan2:ddd pow:ddd hypot:ddd fmod:ddd remainder:ddd copysign:ddd fmin:ddd fmax:ddd fdim:ddd nextafter:ddd atan2f:fff powf:fff hypotf:fff fmodf:fff remainderf:fff copysignf:fff fminf:fff fmaxf:fff fdimf:fff nextafterf:fff fma:dddd fmaf:ffff ", entry) ||
+        cx_listed("ldexp:ddi ldexpf:ffi scalbn:ddi scalbnf:ffi frexp:ddp frexpf:ffp modf:ddp modff:ffp ilogb:id ilogbf:if lrint:ld llrint:ld lround:ld llround:ld lrintf:lf llrintf:lf lroundf:lf llroundf:lf strtod:dpp strtof:fpp atof:dp __lang_isnan:id __lang_isinf:id __lang_isfinite:id __lang_signbit:id __lang_isnormal:idi __lang_fpclassify:idi ", entry);
+}
+
 func cx_import(b *CxBinding, count i64, at *PNode) *u8 {
     var name *u8 = b.native;
     if b.typ.variadic != 0 {
-        if (!streq(name, "printf") && !streq(name, "sprintf")) || count > 12 {
+        if !cx_listed("printf fprintf sprintf snprintf dprintf scanf fscanf sscanf ", name) {
             cx_error(at, "unsupported variadic native call");
         }
-        name = str_concat(str_concat("__c_", name), cx_decimal(count));
+        name = str_concat("__c_v_", name);
+    } else if cx_uses_float(b.typ) {
+        if !cx_float_library(name, cx_signature_of(b.typ)) {
+            cx_error(at, "unsupported native function with floating values");
+        }
+        name = str_concat("__c_f_", name);
     }
     if cx_find(cx_imports, name) == nil {
         vec_push(cx_imports, cx_binding(name, name, b.typ, at));
@@ -78,7 +145,8 @@ func cx_zero(items *u8, addr *u8, size i64) void {
     var byte *u8 = ast_add(cx_word(addr), i);
     ast_push(body, ast_assign(cx_target(cx_integer(1, 1), byte), ast_int(0)));
     ast_push(body, ast_assign(i, ast_add(i, ast_int(1))));
-    ast_push(items, ast_var(index, ast_type_i64(), ast_int(0)));
+    cx_local_var(index, ast_type_i64());
+    ast_push(items, ast_assign(i, ast_int(0)));
     ast_push(items, ast_while(ast_lt(i, ast_int(size)), ast_block(body)));
 }
 
@@ -229,7 +297,8 @@ func cx_object_decl(storage *u8, initializers *u8, b *CxBinding, static_storage 
         else { cx_error(b.at, "object requires a complete type"); }
     }
     var address *u8 = cx_object_address(t, b.native);
-    ast_push(storage, ast_var(b.native, cx_carrier_type(t), nil));
+    if static_storage { ast_push(storage, ast_var(b.native, cx_carrier_type(t), nil)); }
+    else { cx_local_var(b.native, cx_carrier_type(t)); }
     if b.init != nil {
         if !static_storage && !cx_scalar_type(t) { cx_zero(initializers, address, t.size); }
         cx_initialize(initializers, t, address, b.init);
@@ -269,8 +338,15 @@ func cx_locals_decl(out *u8, storage *u8, base *CxType, n *PNode, spec *PNode) v
         }
         if spec != nil && cx_has(spec, "extern") { cx_error(b.at, "block-scope extern is unsupported"); }
         vec_push(cx_locals, b);
-        if spec != nil && cx_has(spec, "static") { cx_object_decl(cx_declarations, cx_initializers, b, true); }
-        else { cx_object_decl(storage, out, b, false); }
+        if spec != nil && cx_has(spec, "static") {
+            // The initializer runs in __c_init_globals, not in this function.
+            var function_storage *u8 = cx_function_storage;
+            cx_function_storage = nil;
+            cx_object_decl(cx_declarations, cx_initializers, b, true);
+            cx_function_storage = function_storage;
+        } else {
+            cx_object_decl(storage, out, b, false);
+        }
         i = i + 1;
     }
 }
@@ -307,13 +383,13 @@ func cx_enter_loop() *CxLoop {
 
 func cx_condition(n *PNode) *u8 {
     if n == nil { return ast_int(1); }
-    return cx_scalar(cx_comma(n), n);
+    return cx_truth(cx_comma(n), n);
 }
 
 func cx_expression_statement(n *PNode, out *u8) void {
     if n == nil { return; }
     var value *CxExpr = cx_comma(n);
-    ast_push(out, ast_expr_stmt(cx_value(value, n)));
+    ast_push(out, ast_expr_stmt(cx_discard(value, n)));
 }
 
 func cx_loop_statement(n *PNode) *u8 {
@@ -329,7 +405,8 @@ func cx_loop_statement(n *PNode) *u8 {
         cx_expression_statement(pnode_get(n, "step"), step);
         if ast_vec_len(step) > 0 {
             var first *u8 = cx_temp();
-            ast_push(statements, ast_var(first, ast_type_i64(), ast_int(1)));
+            cx_local_var(first, ast_type_i64());
+            ast_push(statements, ast_assign(ast_ident(first), ast_int(1)));
             ast_push(body, ast_if(ast_ident(first),
                 ast_block1(ast_assign(ast_ident(first), ast_int(0))), ast_block(step)));
             ast_push(body, ast_if(ast_not(cx_condition(condition)), ast_block1(ast_break(loop.label)), nil));
@@ -337,7 +414,8 @@ func cx_loop_statement(n *PNode) *u8 {
         }
     } else if pnode_is(n, "do") {
         var first *u8 = cx_temp();
-        ast_push(statements, ast_var(first, ast_type_i64(), ast_int(1)));
+        cx_local_var(first, ast_type_i64());
+        ast_push(statements, ast_assign(ast_ident(first), ast_int(1)));
         cond = ast_or(ast_ident(first), cx_condition(condition));
         ast_push(body, ast_assign(ast_ident(first), ast_int(0)));
     }
@@ -383,7 +461,17 @@ func cx_statement(n *PNode, out *u8, storage *u8) void {
         var value *PNode = pnode_get(n, "value");
         if value == nil && cx_return_type.kind == CX_VOID { code = ast_return_void(); }
         else if value == nil || cx_return_type.kind == CX_VOID { cx_error(n, "return value disagrees with function type"); }
-        else { code = ast_return(cx_as(cx_return_type, cx_comma(value), n)); }
+        else {
+            var result *u8 = cx_as(cx_return_type, cx_comma(value), n);
+            if cx_current.falls != 0 {
+                // The value may contain calls, so compute it before clearing the mark.
+                var statements *u8 = ast_vec();
+                var saved *u8 = cx_save_word(statements, result);
+                ast_push(statements, ast_assign(ast_ident("__c_missing"), ast_int(0)));
+                result = ast_block_expr(statements, saved);
+            }
+            code = ast_return(result);
+        }
     }
     ast_push(out, ast_span(code, n.start, n.end));
 }
@@ -400,6 +488,7 @@ func cx_define(n *PNode) void {
     var prior i64 = cx_tag_scope;
     cx_tag_scope = tags;
     cx_return_type = b.typ.elem;
+    cx_current = b;
     var i i64 = 0;
     while i < vec_len(b.typ.params) {
         var p *CxBinding = vec_get(b.typ.params, i);
@@ -407,6 +496,12 @@ func cx_define(n *PNode) void {
         vec_push(cx_locals, p);
         ast_push(params, ast_param(p.native, cx_carrier_type(p.typ)));
         i = i + 1;
+    }
+    cx_va_slots = nil;
+    if b.typ.variadic != 0 {
+        var slots *u8 = cx_temp();
+        ast_push(params, ast_param(slots, ast_type_i64()));
+        cx_va_slots = ast_ident(slots);
     }
     if streq(b.name, "main") {
         if b.typ.elem.kind != CX_INT || vec_len(b.typ.params) > 2 { cx_error(name, "unsupported main signature"); }
@@ -419,11 +514,13 @@ func cx_define(n *PNode) void {
     else { cx_block_items(tail, statements); }
     ast_push(body, ast_block(statements));
     cx_function_storage = nil;
-    // The core sees the dispatcher loop's exit as reachable. A C caller
-    // cannot use a value from a non-void function that fell off its end.
-    if streq(b.name, "main") || (dispatch && b.typ.elem.kind != CX_VOID) {
-        ast_push(body, ast_return(ast_int(0)));
+    cx_va_slots = nil;
+    // C lets control reach the end of a function, and only a caller that uses
+    // the value may not. Record which function did, for the caller to check.
+    if b.falls != 0 {
+        ast_push(body, ast_assign(ast_ident("__c_missing"), cx_word(ast_addr(ast_ident(b.native)))));
     }
+    if b.typ.elem.kind != CX_VOID { ast_push(body, ast_return(ast_int(0))); }
     var function *u8 = ast_func(b.native, params, cx_carrier_type(b.typ.elem), ast_block(body));
     ast_push(cx_declarations, ast_span(function, n.start, n.end));
     while vec_len(cx_tags) > tags { vec_pop(cx_tags); }

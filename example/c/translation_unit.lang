@@ -7,6 +7,7 @@ include "std/prec.lang"
 include "example/c/translation_lex.lang"
 
 #parser{
+    !first;
     cx_external = aggregate:cx_aggregate_decl | enumeration:cx_enum_decl | forward:cx_forward | function:cx_function | objects:cx_decl
     cx_function = spec:cx_spec head:cx_declarator tail:cx_block
     cx_params = first:cx_param? rest:cx_more_param* variadic:cx_variadic?
@@ -45,8 +46,8 @@ include "example/c/translation_lex.lang"
     cx_qual = 'const' | 'volatile' | 'restrict'
     cx_base = aggregate:cx_struct_type | enumeration:cx_enum_type | integer:cx_integer | alias:<c_typename> | other:cx_other_type
     cx_integer = cx_int_word+
-    cx_int_word = 'char' | 'short' | 'int' | 'long' | 'signed' | 'unsigned' | '_Bool'
-    cx_other_type = 'void' | 'float' | 'double'
+    cx_int_word = 'char' | 'short' | 'int' | 'long' | 'signed' | 'unsigned' | '_Bool' | 'float' | 'double'
+    cx_other_type = 'void'
     cx_struct_type = kind:cx_aggregate_kind tag:cx_identifier
     cx_aggregate_kind = 'struct' | 'union'
     cx_enum_type = 'enum' tag:cx_identifier
@@ -86,7 +87,10 @@ include "example/c/translation_lex.lang"
     cx_bin_tail = op:cx_bin_op right:cx_unary
     cx_bin_op = '||' | '&&' | '|' | <c_xor> | '&' | '==' | '!=' | '<' | '>' | '<=' | '>=' | '<<' | '>>' | '+' | '-' | '*' | '/' | '%'
     cx_choice = '?' yes:cx_comma ':' no:cx_expr
-    cx_unary = size_type:cx_size_type | size_value:cx_size_value | cast:cx_cast | prefix:cx_prefix | postfix:cx_postfix
+    cx_unary = offset:cx_offsetof | size_type:cx_size_type | size_value:cx_size_value | cast:cx_cast | prefix:cx_prefix | postfix:cx_postfix
+    cx_offsetof = '__builtin_offsetof' '(' type:cx_type ',' member:cx_identifier path:cx_offset_step* ')'
+    cx_offset_step = field:cx_offset_field | index:cx_index
+    cx_offset_field = '.' name:cx_identifier
     cx_size_type = 'sizeof' '(' type:cx_type ')'
     cx_size_value = 'sizeof' value:cx_unary
     cx_cast = '(' type:cx_type ')' value:cx_unary
@@ -110,6 +114,24 @@ include "example/c/translation_types.lang"
 include "example/c/translation_expr.lang"
 include "example/c/translation_stmt.lang"
 include "example/c/translation_flow.lang"
+include "example/c/translation_ends.lang"
+
+// The toolkit's defaults are sized for small readers. C asks a reader for 63
+// levels of parentheses, and each costs about seven nested rules here. A limit
+// that the host or the environment sets still applies.
+func cx_unset_limit(host i64, name *u8) bool {
+    var configured *u8 = getenv(name);
+    return host == 0 && (configured == nil || *configured == 0);
+}
+
+func cx_parser_limits(tokens *Tokenizer) void {
+    if cx_unset_limit(phase_recognition_depth, "LANG_PARSER_MAX_DEPTH") { tokens.parser_depth_limit = 4096; }
+    if !cx_unset_limit(phase_recognition_work, "LANG_PARSER_MAX_WORK") { return; }
+    // Work grows linearly with the input, about 25 steps per token.
+    var work i64 = tokens.stream_count * 256;
+    if work > 1000000000 { work = 1000000000; }
+    if work > tokens.parser_work_limit { tokens.parser_work_limit = work; }
+}
 
 reader c(text *u8) *u8 {
     cx_source = text;
@@ -121,14 +143,21 @@ reader c(text *u8) *u8 {
     cx_loop = nil;
     cx_imports = vec_new(8);
     cx_initializers = ast_vec();
+    cx_init_storage = ast_vec();
     cx_alias_count = 0;
     cx_scope_start = 0;
     cx_tag_scope = 0;
     cx_serial = 0;
+    cx_some_fall = 0;
+    cx_some_indirect_check = 0;
+    cx_unevaluated = 0;
+    cx_va_slots = nil;
+    cx_function_storage = nil;
     cx_precedence = cx_operators();
     var nodes *u8 = vec_new(32);
     var stream *u8 = cx_tokens(text);
     var tokens *Tokenizer = tok_new_stream(text, stream);
+    cx_parser_limits(tokens);
     while !tok_eof(tokens) {
         var n *PNode = parse_cx_external(tokens);
         if n == nil { cx_syntax(tokens); }
@@ -148,11 +177,15 @@ reader c(text *u8) *u8 {
         if b.typ.kind != CX_FUNC && b.defined != 0 { cx_object_decl(cx_declarations, cx_initializers, b, true); }
         i = i + 1;
     }
+    // Callers can come before the functions they call, so decide this first.
+    cx_find_falls(nodes);
     i = 0;
     while i < vec_len(nodes) {
         cx_define(vec_get(nodes, i));
         i = i + 1;
     }
-    ast_push(cx_declarations, ast_func("__c_init_globals", ast_vec(), ast_type_void(), ast_block(cx_initializers)));
+    if cx_some_indirect_check != 0 { cx_report_indirect(nodes); }
+    ast_push(cx_init_storage, ast_block(cx_initializers));
+    ast_push(cx_declarations, ast_func("__c_init_globals", ast_vec(), ast_type_void(), ast_block(cx_init_storage)));
     return ast_program(cx_declarations);
 }
