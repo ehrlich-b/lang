@@ -483,6 +483,7 @@ ifeq ($(UNAME)/$(ARCH),Linux/x86_64)
 c-reader-test: c-reader
 	python3 -B example/c/driver.py --clang "$(CLANG)" fixtures --jobs "$(C_JOBS)"
 	C_LANG="$(C_LANG)" CLANG="$(CLANG)" python3 -B example/c/test_driver.py
+	python3 -B test/c-diff/run.py --clang "$(CLANG)" --features loops --seeds 578:582 --jobs 1 --fresh
 else
 c-reader-test:
 	@echo 'SKIP C reader fixtures (requires Linux x86-64)'
