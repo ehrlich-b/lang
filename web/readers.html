@@ -39,12 +39,12 @@
     SHA-256 before extracting, then keep the extracted SDK directory intact.
     You do not need Git, make, Python or a Lang source checkout.</p>
   <pre class="command" id="sdk-setup"><code>set -eu
-curl --fail --location --output lang-0.1.0+e5b90e2f0538-x86_64-linux.tar.xz \
-  'https://lang.ehrlich.dev/releases/lang-0.1.0+e5b90e2f0538-x86_64-linux.tar.xz'
-printf '%s  %s\n' '310c6467386ca7f5375b3136d807e3acf7b669bfcd9d740f048f5f6aa80a0424' \
-  'lang-0.1.0+e5b90e2f0538-x86_64-linux.tar.xz' | sha256sum --check -
-tar -xJf lang-0.1.0+e5b90e2f0538-x86_64-linux.tar.xz
-export SDK="$PWD/lang-0.1.0+e5b90e2f0538-x86_64-linux"
+curl --fail --location --output lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz \
+  'https://lang.ehrlich.dev/releases/lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz'
+printf '%s  %s\n' 'd6bf842b212f6f72a14d97ff19d370c8640f4449d4abfc16bbcf7855fbf7280d' \
+  'lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz' | sha256sum --check -
+tar -xJf lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz
+export SDK="$PWD/lang-0.1.0+10f1a4dd46ae-x86_64-linux"
 mkdir 'my first reader'
 cd 'my first reader'</code></pre>
 

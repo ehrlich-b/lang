@@ -20,8 +20,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-ARCHIVE = 'lang-0.1.0+e5b90e2f0538-x86_64-linux.tar.xz'
-SHA256 = '310c6467386ca7f5375b3136d807e3acf7b669bfcd9d740f048f5f6aa80a0424'
+ARCHIVE = 'lang-0.1.0+10f1a4dd46ae-x86_64-linux.tar.xz'
+SHA256 = 'd6bf842b212f6f72a14d97ff19d370c8640f4449d4abfc16bbcf7855fbf7280d'
 URL = 'https://lang.ehrlich.dev/releases/' + ARCHIVE
 
 
